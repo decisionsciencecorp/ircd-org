@@ -1,0 +1,9 @@
+{
+  "workspace": "Org chat",
+  "ircUrl": "/irc",
+  "apiUrl": "/api",
+  "defaultChannels": ["#general"],
+  "allowInsecure": false,
+  "apiEnabled": true,
+  "sendLimit": 24
+}

@@ -1,0 +1,1382 @@
+// Browser entry point. Wires the core controller and the sidecar features to
+// the DOM. Keep logic in core/; this file only renders state and forwards
+// user intent.
+
+import { createApi } from '../core/api.js';
+import { createClient } from '../core/client.js';
+import { normalizeConfig } from '../core/config.js';
+import { createFeatures, NOTICES } from '../core/features.js';
+import { casefold } from '../core/irc.js';
+import { COMMON_REACTIONS, convLabel, dividerBefore, threadItems } from '../core/meta.js';
+import { highlightTerms, SEARCH_HINTS } from '../core/search.js';
+import { isValidNick } from '../core/text.js';
+import {
+  activeConversation,
+  canEditTopic,
+  channelList,
+  dmList,
+  memberList,
+  userAway,
+  userOffline,
+} from '../core/state.js';
+import { createComposer } from './composer.js';
+import { $, clear, h, setText } from './dom.js';
+import { hydrateIcons, icon } from './icons.js';
+import { renderMessages } from './messages-view.js';
+import { renderActivity, renderFiles, renderPins, renderSaves, renderSearch } from './panels.js';
+
+const NARROW = window.matchMedia('(max-width: 768px)');
+
+function safeStorage() {
+  try {
+    const k = '__ircd_chat_probe__';
+    window.localStorage.setItem(k, '1');
+    window.localStorage.removeItem(k);
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+async function loadConfig() {
+  try {
+    const res = await fetch('/config.json', { cache: 'no-store', credentials: 'same-origin' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return normalizeConfig(await res.json());
+  } catch (e) {
+    console.warn('config.json unavailable, using defaults:', e.message);
+    return normalizeConfig({});
+  }
+}
+
+async function main() {
+  hydrateIcons();
+  const config = await loadConfig();
+  const client = createClient({
+    config,
+    location: window.location,
+    createSocket: (url, protocols) => new WebSocket(url, protocols),
+    storage: safeStorage(),
+  });
+  const api = config.apiEnabled ? createApi({ baseUrl: config.apiUrl }) : null;
+  const features = createFeatures({
+    client,
+    api,
+    location: window.location,
+    isVisible: () => !document.hidden, // the conversation view is the first view
+  });
+  const { state } = client;
+  const side = () => state.side;
+
+  // ---------------------------------------------------------------- view state
+  const ui = {
+    sidebarMode: 'home', // 'home' | 'dms'
+    view: 'conversation', // 'conversation' | 'activity' | 'later' | 'search'
+    tab: 'messages', // 'messages' | 'files' | 'pins'
+    tabKey: null,
+    membersOpen: !NARROW.matches,
+    drawerOpen: false,
+    renderedSig: null,
+    renderedKey: null,
+    threadSig: null,
+    viewSig: null,
+    paneSig: null,
+    scrolledHighlight: 0,
+    scrolledThreadHighlight: 0,
+    toastTimers: new Map(),
+    unseenMention: false,
+    editing: null, // {key, id, where}
+    editor: null,
+    editorInput: null,
+    focusEditor: false,
+    focusThread: false,
+    toolsFor: null,
+  };
+
+  document.title = config.workspace;
+  setText($('login-workspace'), config.workspace);
+  setText($('workspace-name'), config.workspace);
+
+  // ---------------------------------------------------------------- login
+  const loginForm = $('login-form');
+  const accountInput = $('login-account');
+  const passwordInput = $('login-password');
+  loginForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const password = passwordInput.value;
+    // Do not leave the password sitting in the DOM.
+    passwordInput.value = '';
+    features.signIn(accountInput.value, password);
+  });
+
+  // ---------------------------------------------------------------- shell controls
+  const app = $('app');
+  function setDrawer(open) {
+    ui.drawerOpen = open;
+    app.classList.toggle('drawer-open', open);
+    $('scrim').hidden = !(open && NARROW.matches);
+    $('drawer-toggle').setAttribute('aria-expanded', String(open));
+  }
+  $('drawer-toggle').addEventListener('click', () => setDrawer(!ui.drawerOpen));
+  $('view-drawer-toggle').addEventListener('click', () => setDrawer(!ui.drawerOpen));
+  $('scrim').addEventListener('click', () => setDrawer(false));
+  NARROW.addEventListener('change', () => {
+    setDrawer(false);
+    ui.membersOpen = !NARROW.matches;
+    app.classList.remove('search-open');
+    schedule();
+  });
+
+  function setMode(mode) {
+    ui.sidebarMode = mode;
+    app.classList.toggle('mode-dms', mode === 'dms');
+  }
+
+  function setView(view, { keepDrawer = false } = {}) {
+    if (ui.view === 'activity' && view !== 'activity') features.closeActivity();
+    const changed = ui.view !== view;
+    ui.view = view;
+    if (changed && view === 'activity') features.openActivity();
+    if (changed && view === 'later') features.loadSaves();
+    if (view !== 'search') {
+      app.classList.remove('search-open');
+      if (changed) $('search-input').value = '';
+    }
+    // Messages arriving while Activity, Later, or Search covers the
+    // conversation are not read yet.
+    if (changed) features.setVisible(conversationSeen());
+    closePopover();
+    if (NARROW.matches && !keepDrawer) setDrawer(false);
+    schedule();
+  }
+
+  $('rail-home').addEventListener('click', () => {
+    setMode('home');
+    setView('conversation', { keepDrawer: true });
+  });
+  $('rail-dms').addEventListener('click', () => {
+    setMode('dms');
+    setView('conversation', { keepDrawer: true });
+  });
+  $('rail-activity').addEventListener('click', () => setView('activity'));
+  $('rail-later').addEventListener('click', () => setView('later'));
+
+  function selectConversation(name) {
+    client.setActive(name);
+    setView('conversation');
+    if (NARROW.matches) setDrawer(false);
+    composer.focus();
+  }
+
+  // User menu / away
+  const userMenu = $('user-menu');
+  $('user-menu-button').addEventListener('click', () => {
+    userMenu.hidden = !userMenu.hidden;
+    $('user-menu-button').setAttribute('aria-expanded', String(!userMenu.hidden));
+    if (!userMenu.hidden) $('away-message').focus();
+  });
+  document.addEventListener('click', (e) => {
+    if (!userMenu.hidden && !userMenu.contains(e.target) && !$('user-menu-button').contains(e.target)) {
+      userMenu.hidden = true;
+    }
+  });
+  $('away-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (state.self.away) client.setAway(null);
+    else client.setAway($('away-message').value || 'Away');
+    userMenu.hidden = true;
+  });
+  $('sign-out').addEventListener('click', () => {
+    userMenu.hidden = true;
+    stopEdit();
+    closePopover();
+    ui.view = 'conversation';
+    features.setVisible(conversationSeen());
+    features.signOut();
+  });
+  // Revoke the sidecar token when the page goes away (reload, close).
+  window.addEventListener('pagehide', () => features.pageHide());
+  window.addEventListener('beforeunload', (e) => {
+    if (client.hasUnsent()) e.preventDefault();
+  });
+
+  // Members panel
+  function toggleMembers(open = !ui.membersOpen) {
+    ui.membersOpen = open;
+    if (open && side().thread) features.closeThread();
+    schedule();
+  }
+  $('member-count').addEventListener('click', () => toggleMembers());
+  $('members-close').addEventListener('click', () => toggleMembers(false));
+
+  // Dialogs
+  function wireDialog(dialog) {
+    for (const b of dialog.querySelectorAll('[data-close]')) b.addEventListener('click', () => dialog.close());
+  }
+  for (const id of ['create-dialog', 'invite-dialog', 'dm-dialog', 'topic-dialog']) wireDialog($(id));
+
+  function confirmDialog(text, okLabel = 'Delete') {
+    return new Promise((resolve) => {
+      const d = $('confirm-dialog');
+      setText($('confirm-message'), text);
+      setText(d.querySelector('[data-testid="confirm-ok"]'), okLabel);
+      d.returnValue = '';
+      d.addEventListener('close', () => resolve(d.returnValue === 'ok'), { once: true });
+      d.showModal();
+    });
+  }
+
+  $('create-channel').addEventListener('click', () => {
+    $('create-name').value = '';
+    $('create-private').checked = false;
+    $('create-dialog').showModal();
+  });
+  $('create-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const name = client.createChannel($('create-name').value, { isPrivate: $('create-private').checked });
+    if (name) {
+      $('create-dialog').close();
+      setView('conversation');
+      if (NARROW.matches) setDrawer(false);
+    }
+  });
+
+  // New DM: the sidecar's people list, so offline people can be messaged.
+  function renderPeople() {
+    const ul = $('dm-people');
+    const people = side().people;
+    if (!people) {
+      ul.hidden = true;
+      return;
+    }
+    const filter = casefold($('dm-nick').value.trim().replace(/^@/, ''));
+    const selfKey = casefold(state.self.nick || '');
+    const matches = people.filter((p) => casefold(p) !== selfKey && (!filter || casefold(p).includes(filter)));
+    ul.hidden = false;
+    ul.replaceChildren(
+      ...matches.map((p) =>
+        h(
+          'li',
+          {},
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'person',
+              dataset: { testid: 'dm-person', nick: p },
+              onclick: () => openDmFromDialog(p),
+            },
+            h('span', { class: presenceClass(p) }),
+            h('span', {}, p),
+          ),
+        ),
+      ),
+    );
+    if (!matches.length) ul.appendChild(h('li', { class: 'muted', dataset: { testid: 'dm-people-empty' } }, 'No one by that name.'));
+  }
+  function openDmFromDialog(nick) {
+    // Errors go in the dialog: a toast would sit behind the modal.
+    if (!String(nick || '').trim()) {
+      setText($('dm-error'), 'Enter a name.');
+      $('dm-error').hidden = false;
+      return;
+    }
+    if (!isValidNick(String(nick).trim().replace(/^@/, ''), 50)) {
+      setText($('dm-error'), 'That is not a valid name.');
+      $('dm-error').hidden = false;
+      return;
+    }
+    if (client.openDm(nick)) {
+      $('dm-dialog').close();
+      setView('conversation');
+      if (NARROW.matches) setDrawer(false);
+      composer.focus();
+    }
+  }
+  $('new-dm').addEventListener('click', () => {
+    $('dm-nick').value = '';
+    $('dm-error').hidden = true;
+    renderPeople();
+    client.refreshPresence();
+    $('dm-dialog').showModal();
+  });
+  $('dm-nick').addEventListener('input', () => {
+    $('dm-error').hidden = true;
+    renderPeople();
+  });
+  $('dm-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    openDmFromDialog($('dm-nick').value);
+  });
+
+  function inviteDialog() {
+    const conv = activeConversation(state);
+    if (!conv) return;
+    setText($('invite-title'), `Invite to ${conv.name}`);
+    $('invite-nick').value = '';
+    $('invite-dialog').showModal();
+  }
+  $('invite-button').addEventListener('click', inviteDialog);
+  $('invite-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const conv = activeConversation(state);
+    if (conv && client.invite($('invite-nick').value, conv.name)) $('invite-dialog').close();
+  });
+
+  $('conversation-topic').addEventListener('click', () => {
+    const conv = activeConversation(state);
+    if (!conv || !canEditTopic(state, conv)) return;
+    $('topic-input').value = conv.topic || '';
+    $('topic-dialog').showModal();
+  });
+  $('topic-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const conv = activeConversation(state);
+    if (conv) client.setTopic(conv.name, $('topic-input').value);
+    $('topic-dialog').close();
+  });
+
+  function leaveActive() {
+    const conv = activeConversation(state);
+    if (conv) client.leave(conv.name);
+  }
+  $('leave-channel').addEventListener('click', leaveActive);
+
+  const browseDialog = $('browse-dialog');
+  $('browse-channels').addEventListener('click', () => {
+    $('browse-filter').value = '';
+    client.listChannels();
+    browseDialog.showModal();
+    renderDirectory();
+  });
+  $('browse-filter').addEventListener('input', () => renderDirectory());
+  // Enter in the filter would submit the dialog form (its first button closes it).
+  $('browse-filter').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') e.preventDefault();
+  });
+
+  // ---------------------------------------------------------------- popover (menus, reaction picker)
+  const pop = $('popover');
+  let popAnchor = null;
+  function closePopover() {
+    if (pop.hidden) return;
+    pop.hidden = true;
+    clear(pop);
+    popAnchor = null;
+  }
+  function openPopover(anchor, content) {
+    pop.replaceChildren(content);
+    pop.hidden = false;
+    popAnchor = anchor;
+    const r = anchor.getBoundingClientRect();
+    const pw = pop.offsetWidth;
+    const ph = pop.offsetHeight;
+    const left = Math.max(8, Math.min(r.right - pw, window.innerWidth - pw - 8));
+    let top = r.bottom + 4;
+    if (top + ph > window.innerHeight - 8) top = Math.max(8, r.top - ph - 4);
+    pop.style.setProperty('left', `${left}px`);
+    pop.style.setProperty('top', `${top}px`);
+    pop.querySelector('button')?.focus();
+  }
+  document.addEventListener('mousedown', (e) => {
+    if (!pop.hidden && !pop.contains(e.target) && !(popAnchor && popAnchor.contains(e.target))) closePopover();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !pop.hidden) {
+      const anchor = popAnchor;
+      closePopover();
+      anchor?.focus?.();
+    }
+  });
+
+  function menuItem(testid, iconName, label, fn, danger = false) {
+    return h(
+      'button',
+      {
+        type: 'button',
+        role: 'menuitem',
+        class: danger ? 'menu-item danger' : 'menu-item',
+        dataset: { testid },
+        onclick: () => {
+          closePopover();
+          fn();
+        },
+      },
+      icon(iconName, { size: 16 }),
+      h('span', {}, label),
+    );
+  }
+
+  function openReactionPicker(conv, msg, anchor) {
+    const box = h(
+      'div',
+      { class: 'reaction-picker', role: 'menu', 'aria-label': 'Add reaction', dataset: { testid: 'reaction-picker' } },
+      COMMON_REACTIONS.map((emoji) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            role: 'menuitem',
+            class: 'reaction-option',
+            title: `React with ${emoji}`,
+            'aria-label': `React with ${emoji}`,
+            dataset: { testid: 'reaction-option', emoji },
+            onclick: () => {
+              closePopover();
+              features.toggleReaction(conv.name, msg, emoji);
+            },
+          },
+          emoji,
+        ),
+      ),
+    );
+    openPopover(anchor, box);
+  }
+
+  function openMessageMenu(conv, msg, anchor, where) {
+    const own = features.isOwn(msg);
+    const items = [];
+    if (where === 'main') items.push(menuItem('msg-menu-reply', 'thread', 'Reply in thread', () => openThread(conv, msg.msgid)));
+    if (own) items.push(menuItem('msg-menu-edit', 'edit', 'Edit message', () => startEdit(conv, msg, where)));
+    items.push(
+      menuItem('msg-menu-pin', 'pin', msg.pinned ? 'Unpin from conversation' : 'Pin to conversation', () =>
+        features.setPinned(conv.name, msg, !msg.pinned),
+      ),
+    );
+    items.push(menuItem('msg-menu-save', 'bookmark', 'Save for later', () => features.saveForLater(msg)));
+    if (where === 'main') items.push(menuItem('msg-menu-unread', 'unread', 'Mark unread', () => features.markUnread(conv.name, msg)));
+    if (own) items.push(menuItem('msg-menu-delete', 'trash', 'Delete message', () => confirmDelete(conv, msg), true));
+    openPopover(anchor, h('div', { class: 'menu-list', role: 'menu', dataset: { testid: 'message-menu' } }, items));
+  }
+
+  async function confirmDelete(conv, msg) {
+    if (await confirmDialog('Delete this message? This cannot be undone.')) features.deleteMessage(conv.name, msg);
+  }
+
+  $('header-more').addEventListener('click', (e) => {
+    const conv = activeConversation(state);
+    if (!conv) return;
+    const isChan = conv.type === 'channel';
+    const items = [];
+    items.push(menuItem('header-menu-members', 'members', ui.membersOpen ? 'Hide members' : 'Show members', () => toggleMembers()));
+    if (isChan && conv.joined) items.push(menuItem('header-menu-invite', 'plus', 'Invite people', inviteDialog));
+    items.push(menuItem('header-menu-leave', 'close', isChan ? 'Leave channel' : 'Close conversation', leaveActive, isChan));
+    openPopover(e.currentTarget, h('div', { class: 'menu-list', role: 'menu', dataset: { testid: 'header-menu' } }, items));
+  });
+
+  // ---------------------------------------------------------------- editing
+  function stopEdit() {
+    ui.editing = null;
+    ui.editor = null;
+    ui.editorInput = null;
+    schedule();
+  }
+
+  function startEdit(conv, msg, where) {
+    const input = h('textarea', { class: 'edit-input', rows: '2', 'aria-label': 'Edit message', dataset: { testid: 'edit-input' } });
+    input.value = msg.text;
+    const save = () => {
+      if (!input.value.trim()) return;
+      if (features.editMessage(conv.name, msg, input.value)) stopEdit();
+    };
+    input.addEventListener('keydown', (e) => {
+      if (e.isComposing) return;
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        save();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        stopEdit();
+      }
+    });
+    const form = h(
+      'form',
+      {
+        class: 'msg-editor',
+        dataset: { testid: 'message-editor' },
+        onsubmit: (e) => {
+          e.preventDefault();
+          save();
+        },
+      },
+      input,
+      h(
+        'div',
+        { class: 'editor-actions' },
+        h('span', { class: 'muted editor-hint' }, 'Enter to save · Escape to cancel'),
+        h('button', { type: 'button', class: 'btn btn-small', dataset: { testid: 'edit-cancel' }, onclick: stopEdit }, 'Cancel'),
+        h('button', { type: 'submit', class: 'btn btn-small btn-primary', dataset: { testid: 'edit-save' } }, 'Save'),
+      ),
+    );
+    ui.editing = { key: conv.key, id: msg.id, where };
+    ui.editor = form;
+    ui.editorInput = input;
+    ui.focusEditor = true;
+    schedule();
+  }
+
+  // ---------------------------------------------------------------- threads
+  function openThread(conv, root) {
+    if (NARROW.matches) ui.membersOpen = false;
+    features.openThread(conv.name, root);
+    ui.focusThread = !NARROW.matches;
+    schedule();
+  }
+  $('thread-close').addEventListener('click', () => features.closeThread());
+
+  // ---------------------------------------------------------------- files
+  async function downloadFile(file) {
+    try {
+      const blob = await features.fetchFile(file);
+      const url = URL.createObjectURL(blob);
+      const a = h('a', { href: url, download: file.name, hidden: true });
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch {
+      client.toast(`Could not download ${file.name}.`);
+    }
+  }
+
+  function uploadTo(files) {
+    const conv = activeConversation(state);
+    if (!conv || !files.length) return;
+    features.uploadFiles(conv.name, files);
+  }
+  $('composer-attach').addEventListener('click', () => $('file-input').click());
+  $('file-input').addEventListener('change', (e) => {
+    const files = [...(e.currentTarget.files || [])];
+    e.currentTarget.value = '';
+    uploadTo(files);
+  });
+  const mainPane = $('conversation');
+  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+  mainPane.addEventListener('dragover', (e) => {
+    if (!features.isOk() || !hasFiles(e) || !activeConversation(state)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    $('drop-hint').hidden = false;
+  });
+  mainPane.addEventListener('dragleave', (e) => {
+    if (!e.relatedTarget || !mainPane.contains(e.relatedTarget)) $('drop-hint').hidden = true;
+  });
+  mainPane.addEventListener('drop', (e) => {
+    $('drop-hint').hidden = true;
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    uploadTo([...e.dataTransfer.files]);
+  });
+  $('composer-input').addEventListener('paste', (e) => {
+    const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
+    if (!files.length || !features.isOk()) return;
+    e.preventDefault();
+    uploadTo(files);
+  });
+
+  // ---------------------------------------------------------------- search
+  const searchInput = $('search-input');
+  const hints = $('search-hints');
+  const HINT_INSERT = { 'in:#channel': 'in:#', 'in:@person': 'in:@', 'from:@person': 'from:@', 'on:YYYY-MM-DD': 'on:', 'before:YYYY-MM-DD': 'before:', 'after:YYYY-MM-DD': 'after:' };
+  hints.replaceChildren(
+    h('div', { class: 'hints-title muted' }, 'Narrow your search'),
+    ...SEARCH_HINTS.map((hint) =>
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'search-hint',
+          dataset: { testid: 'search-hint', token: hint.token },
+          onmousedown: (e) => {
+            e.preventDefault(); // keep focus in the input
+            const v = searchInput.value;
+            searchInput.value = `${v}${v && !v.endsWith(' ') ? ' ' : ''}${HINT_INSERT[hint.token]}`;
+            searchInput.focus();
+          },
+        },
+        h('code', {}, hint.token),
+        h('span', { class: 'muted' }, ` ${hint.text}`),
+      ),
+    ),
+  );
+  searchInput.addEventListener('focus', () => {
+    hints.hidden = false;
+  });
+  searchInput.addEventListener('blur', () => {
+    hints.hidden = true;
+  });
+  searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      hints.hidden = true;
+      if (NARROW.matches) closeSearch();
+    }
+  });
+  $('search-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    hints.hidden = true;
+    features.search(searchInput.value);
+    setView('search');
+    if (NARROW.matches) app.classList.add('search-open');
+  });
+  function openSearch() {
+    app.classList.add('search-open');
+    if (NARROW.matches) setDrawer(false);
+    searchInput.focus();
+  }
+  function closeSearch() {
+    app.classList.remove('search-open');
+    searchInput.blur();
+    if (ui.view === 'search') setView('conversation');
+  }
+  $('header-search').addEventListener('click', openSearch);
+  $('view-search').addEventListener('click', openSearch);
+  $('drawer-search').addEventListener('click', openSearch);
+  $('search-close').addEventListener('click', closeSearch);
+
+  /** Open a message from a list (search, Activity, Later, Pins). */
+  function jump(label, msgid) {
+    ui.tab = 'messages';
+    setView('conversation');
+    features.jumpTo(label, msgid);
+  }
+
+  // Message list: load older history near the top.
+  const list = $('message-list');
+  list.addEventListener('scroll', () => {
+    if (list.scrollTop < 80) {
+      const conv = activeConversation(state);
+      if (conv && !conv.contextView) features.loadOlder(conv.name);
+    }
+  });
+  // Inline images grow after render; stay at the bottom if we were there.
+  for (const pane of [list, $('thread-list')]) {
+    pane.addEventListener(
+      'load',
+      (e) => {
+        if (e.target.tagName !== 'IMG') return;
+        const gap = pane.scrollHeight - pane.scrollTop - pane.clientHeight;
+        if (gap - e.target.offsetHeight < 48) pane.scrollTop = pane.scrollHeight;
+      },
+      true,
+    );
+  }
+  $('jump-latest').addEventListener('click', () => {
+    const conv = activeConversation(state);
+    if (conv) features.jumpToLatest(conv.name);
+    ui.renderedSig = null;
+    ui.renderedKey = null; // scroll to the bottom on the next render
+  });
+
+  for (const b of document.querySelectorAll('.conv-tab')) {
+    b.addEventListener('click', () => {
+      const conv = activeConversation(state);
+      if (!conv) return;
+      ui.tab = b.dataset.tab;
+      ui.tabKey = conv.key;
+      ui.paneSig = null;
+      features.setTab(conv.name, ui.tab);
+      schedule();
+    });
+  }
+
+  function candidates() {
+    const conv = activeConversation(state);
+    const self = state.self.nick ? casefold(state.self.nick) : null;
+    return memberList(state, conv)
+      .map((m) => m.nick)
+      .filter((n) => casefold(n) !== self);
+  }
+
+  const composer = createComposer({
+    form: $('composer'),
+    input: $('composer-input'),
+    list: $('mention-suggestions'),
+    getCandidates: candidates,
+    onSend: (text) => {
+      const conv = activeConversation(state);
+      if (!conv) return false;
+      return client.sendMessage(conv.name, text) > 0;
+    },
+  });
+
+  const threadComposer = createComposer({
+    form: $('thread-composer'),
+    input: $('thread-input'),
+    list: $('thread-mentions'),
+    getCandidates: candidates,
+    onSend: (text) => features.replyInThread(text) > 0,
+  });
+
+  // Mentions: flag the tab title when hidden.
+  client.subscribe((_s, ev) => {
+    if (ev.type === 'mention' && document.hidden) {
+      ui.unseenMention = true;
+      document.title = `● ${config.workspace}`;
+    }
+  });
+  function conversationSeen() {
+    return !document.hidden && ui.view === 'conversation';
+  }
+  document.addEventListener('visibilitychange', () => {
+    features.setVisible(conversationSeen());
+    if (!document.hidden && ui.unseenMention) {
+      ui.unseenMention = false;
+      document.title = config.workspace;
+    }
+  });
+
+  // ---------------------------------------------------------------- rendering
+  let frame = null;
+  function schedule() {
+    if (frame !== null) return;
+    frame = requestAnimationFrame(() => {
+      frame = null;
+      render();
+    });
+  }
+  client.subscribe((_s, ev) => {
+    if (ev.type === 'change') schedule();
+  });
+
+  function presenceClass(nick) {
+    if (userOffline(state, nick)) return 'presence offline';
+    const u = state.users.get(casefold(nick));
+    return u?.away ? 'presence away' : 'presence';
+  }
+
+  function msgActions(conv, where) {
+    return {
+      react: (msg, anchor) => openReactionPicker(conv, msg, anchor),
+      reply: (msg) => openThread(conv, msg.msgid),
+      more: (msg, anchor) => openMessageMenu(conv, msg, anchor, where),
+      toggleReaction: (msg, emoji) => features.toggleReaction(conv.name, msg, emoji),
+      openThread: (msg) => openThread(conv, msg.msgid),
+      download: (file) => downloadFile(file),
+      blobUrl: (file) => features.blobUrl(file),
+      blobFailed: (file) => features.blobFailed(file),
+      toggleTools: (msg) => {
+        ui.toolsFor = ui.toolsFor === msg.id ? null : msg.id;
+        schedule();
+      },
+    };
+  }
+
+  function renderLogin() {
+    const status = state.connection.status;
+    const busy = ['connecting', 'authenticating', 'registering'].includes(status);
+    const err = status === 'failed' ? state.connection.error : null;
+    $('login-error').hidden = !err;
+    setText($('login-error'), err || '');
+    $('login-status').hidden = !busy;
+    setText($('login-status'), busy ? 'Signing in…' : '');
+    $('login-submit').disabled = busy;
+  }
+
+  function unreadBadge(c) {
+    if (c.mentions > 0) {
+      return h('span', { class: 'count-badge mention', dataset: { testid: 'unread-mentions' }, title: `${c.mentions} mention${c.mentions === 1 ? '' : 's'}` }, String(c.mentions));
+    }
+    if (c.unread > 0) {
+      return h('span', { class: 'count-badge', dataset: { testid: 'unread-count' }, title: `${c.unread} unread` }, String(c.unread));
+    }
+    return null;
+  }
+
+  function renderSidebar() {
+    const active = ui.view === 'conversation' ? state.activeKey : null;
+    const chans = channelList(state);
+    const chanList = $('channel-list');
+    clear(chanList);
+    for (const c of chans) {
+      const isPrivate = c.modes.has('i');
+      const unread = c.unread > 0 || c.mentions > 0;
+      chanList.appendChild(
+        h(
+          'li',
+          {},
+          h(
+            'button',
+            {
+              class: `side-item${c.key === active ? ' active' : ''}${c.joined ? '' : ' dim'}${unread ? ' unread' : ''}`,
+              dataset: { testid: 'channel-item', channel: c.name, private: String(isPrivate), unread: String(unread) },
+              'aria-current': c.key === active ? 'page' : null,
+              onclick: () => selectConversation(c.name),
+            },
+            h('span', { class: 'hash', 'aria-hidden': 'true' }, '#'),
+            h('span', { class: 'name' }, c.name.replace(/^#/, '')),
+            isPrivate ? h('span', { class: 'lock', dataset: { testid: 'channel-lock' }, title: 'Private' }, icon('lock', { size: 12 })) : null,
+            unreadBadge(c),
+          ),
+        ),
+      );
+    }
+    const dms = $('dm-list');
+    clear(dms);
+    for (const d of dmList(state)) {
+      const away = userAway(state, d.name);
+      const unread = d.unread > 0 || d.mentions > 0;
+      dms.appendChild(
+        h(
+          'li',
+          {},
+          h(
+            'button',
+            {
+              class: `side-item${d.key === active ? ' active' : ''}${unread ? ' unread' : ''}`,
+              dataset: { testid: 'dm-item', nick: d.name, away: String(away), unread: String(unread) },
+              'aria-current': d.key === active ? 'page' : null,
+              onclick: () => selectConversation(d.name),
+            },
+            h('span', { class: presenceClass(d.name), dataset: { testid: 'dm-presence' }, 'aria-label': userOffline(state, d.name) ? 'offline' : away ? 'away' : 'active' }),
+            h('span', { class: 'name' }, d.name),
+            unreadBadge(d),
+          ),
+        ),
+      );
+    }
+    setText($('self-user'), state.self.nick || '');
+    $('self-presence').className = state.self.away ? 'presence away' : 'presence';
+    $('self-presence').dataset.away = String(state.self.away);
+    setText($('self-status'), state.self.away ? state.self.awayMessage || 'Away' : '');
+    setText($('away-toggle'), state.self.away ? 'Set yourself active' : 'Set yourself away');
+    $('away-message').hidden = state.self.away;
+  }
+
+  function renderRail() {
+    const on = features.enabled;
+    $('rail-activity').hidden = !on;
+    $('rail-later').hidden = !on;
+    $('topbar').hidden = !on;
+    $('header-search').hidden = !on;
+    $('view-search').hidden = !on;
+    $('drawer-search').hidden = !on;
+    $('rail-home').classList.toggle('active', ui.view === 'conversation' && ui.sidebarMode === 'home');
+    $('rail-dms').classList.toggle('active', ui.view === 'conversation' && ui.sidebarMode === 'dms');
+    $('rail-activity').classList.toggle('active', ui.view === 'activity');
+    $('rail-later').classList.toggle('active', ui.view === 'later');
+    const n = side().activityUnread;
+    const badge = $('activity-badge');
+    badge.hidden = !(n > 0);
+    setText(badge, n > 99 ? '99+' : String(n));
+    badge.dataset.count = String(n);
+    const notice = $('api-notice');
+    notice.hidden = !(features.enabled && side().status === 'down');
+    setText(notice, NOTICES.down);
+  }
+
+  function renderHeader(conv) {
+    const isChan = conv?.type === 'channel';
+    setText($('conversation-title'), conv ? conv.name : '');
+    $('lock-icon').hidden = !(isChan && conv.modes.has('i'));
+    const topicEl = $('conversation-topic');
+    const editable = isChan && canEditTopic(state, conv);
+    let topicText = '';
+    if (isChan) topicText = conv.topic || (editable ? 'Add a topic' : '');
+    else if (conv) topicText = userAway(state, conv.name) ? `Away: ${state.users.get(casefold(conv.name))?.awayMessage || ''}` : 'Direct message';
+    setText(topicEl, topicText);
+    topicEl.classList.toggle('editable', editable);
+    topicEl.disabled = !editable;
+    topicEl.title = editable ? 'Edit topic' : topicText;
+    $('invite-button').hidden = !(isChan && conv.joined);
+    $('leave-channel').hidden = !conv;
+    setText($('leave-channel'), isChan ? 'Leave' : 'Close');
+    $('member-count').hidden = !conv;
+    $('header-more').hidden = !conv;
+    const members = memberList(state, conv);
+    setText($('member-count-n'), String(members.length));
+    $('member-count').setAttribute('aria-expanded', String(ui.membersOpen));
+    const noun = members.length === 1 ? 'member' : 'members';
+    setText($('member-count-label'), ` ${noun}`);
+    $('member-count').title = `${members.length} ${noun}`;
+    const tabs = $('conv-tabs');
+    tabs.hidden = !(conv && features.enabled);
+    const tab = currentTab(conv);
+    for (const b of tabs.querySelectorAll('.conv-tab')) {
+      const on = b.dataset.tab === tab;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', String(on));
+    }
+  }
+
+  function currentTab(conv) {
+    return conv && ui.tabKey === conv.key ? ui.tab : 'messages';
+  }
+
+  function renderMembers(conv, threadShown) {
+    const panel = $('member-panel');
+    panel.hidden = !(conv && ui.membersOpen && !threadShown && ui.view === 'conversation');
+    if (panel.hidden) return;
+    const ul = $('member-list');
+    clear(ul);
+    const selfKey = state.self.nick ? casefold(state.self.nick) : null;
+    for (const m of memberList(state, conv)) {
+      const isSelfMember = casefold(m.nick) === selfKey;
+      ul.appendChild(
+        h(
+          'li',
+          {},
+          h(
+            'button',
+            {
+              class: 'member',
+              dataset: { testid: 'member-item', nick: m.nick, away: String(m.away), op: String(m.op) },
+              title: isSelfMember ? 'You' : `Message ${m.nick}`,
+              onclick: () => {
+                if (isSelfMember) return;
+                client.openDm(m.nick);
+                if (NARROW.matches) ui.membersOpen = false;
+                composer.focus();
+              },
+            },
+            h('span', { class: m.away ? 'presence away' : 'presence', dataset: { testid: 'member-presence' } }),
+            h('span', { class: 'member-name' }, m.nick, isSelfMember ? ' (you)' : ''),
+            m.away && m.awayMessage ? h('span', { class: 'away-text' }, m.awayMessage) : null,
+            m.op ? h('span', { class: 'badge', title: 'Channel operator' }, 'op') : null,
+          ),
+        ),
+      );
+    }
+  }
+
+  function historyTop(conv) {
+    if (!conv || conv.contextView) return null;
+    if (conv.type === 'dm' && !conv.log.apiLoaded) return null;
+    if (conv.log.loadingOlder) return h('div', { class: 'history-top', dataset: { testid: 'history-loading' } }, 'Loading older messages…');
+    if (features.canLoadOlder(conv.name)) {
+      return h(
+        'div',
+        { class: 'history-top' },
+        h('button', { class: 'btn btn-small', dataset: { testid: 'load-older' }, onclick: () => features.loadOlder(conv.name) }, 'Load older messages'),
+      );
+    }
+    if (conv.log.reachedStart) {
+      const what = conv.type === 'channel' ? conv.name : `your conversation with ${conv.name}`;
+      return h('div', { class: 'history-top', dataset: { testid: 'history-start' } }, `This is the beginning of ${what}.`);
+    }
+    return null;
+  }
+
+  function highlightFor(conv, where) {
+    const hl = side().highlight;
+    return hl && conv && hl.key === conv.key && hl.where === where ? hl : null;
+  }
+
+  function editorFor(conv, where) {
+    const e = ui.editing;
+    return e && conv && e.key === conv.key && e.where === where ? e.id : null;
+  }
+
+  function renderUploads(conv) {
+    const ul = $('uploads');
+    const items = conv ? side().uploads.filter((u) => u.key === conv.key) : [];
+    ul.replaceChildren(
+      ...items.map((u) =>
+        h(
+          'li',
+          { class: `upload ${u.status}`, role: u.status === 'error' ? 'alert' : 'status', dataset: { testid: 'upload-item', status: u.status } },
+          icon(u.status === 'error' ? 'close' : 'attach', { size: 14 }),
+          h('span', { class: 'upload-text' }, u.status === 'error' ? u.error : `Uploading ${u.name}…`),
+          u.status === 'error'
+            ? h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Dismiss', dataset: { testid: 'upload-dismiss' }, onclick: () => features.dismissUpload(u.id) }, icon('close', { size: 14 }))
+            : null,
+        ),
+      ),
+    );
+  }
+
+  function renderTabPane(conv, tab) {
+    const filesPane = $('files-pane');
+    const pinsPane = $('pins-pane');
+    filesPane.hidden = tab !== 'files';
+    pinsPane.hidden = tab !== 'pins';
+    if (tab === 'messages') {
+      ui.paneSig = null;
+      return;
+    }
+    const which = tab === 'files' ? side().files : side().pins;
+    const data = which.key === conv.key ? which : { items: [], loading: true, error: null, loaded: false };
+    const sig = `${tab}|${conv.key}|${data.items.map((x) => x.id || x.message?.msgid).join(',')}|${data.loading}|${data.error}|${data.loaded}`;
+    if (sig === ui.paneSig) return;
+    ui.paneSig = sig;
+    if (tab === 'files') {
+      renderFiles(filesPane, data, {
+        now: Date.now(),
+        selfAccount: state.self.account,
+        onDownload: downloadFile,
+        onDelete: async (f) => {
+          if (await confirmDialog(`Delete "${f.name}"? It is removed for everyone.`)) features.deleteFile(f);
+        },
+      });
+    } else {
+      renderPins(pinsPane, data, {
+        now: Date.now(),
+        onJump: (p) => jump(convLabel(conv), p.message.msgid),
+        onUnpin: (p) => features.setPinned(conv.name, p.message, false),
+      });
+    }
+  }
+
+  function renderConversation(conv) {
+    $('empty-state').hidden = Boolean(conv);
+    const tab = currentTab(conv);
+    const showList = Boolean(conv) && tab === 'messages';
+    list.hidden = !showList;
+    $('composer').hidden = Boolean(conv) && tab !== 'messages';
+    $('uploads').hidden = !showList;
+    $('composer-attach').hidden = !features.enabled;
+    composer.setEnabled(Boolean(conv) && client.isReady());
+    composer.setPlaceholder(conv ? `Message ${conv.name}` : 'Message');
+    $('context-bar').hidden = !(showList && conv.contextView);
+    renderUploads(conv);
+    if (!conv) {
+      renderTabPane(null, 'messages');
+      ui.renderedKey = null;
+      ui.renderedSig = null;
+      return;
+    }
+    renderTabPane(conv, tab);
+    if (!showList) {
+      ui.renderedSig = null;
+      return;
+    }
+    const canOlder = features.canLoadOlder(conv.name);
+    const hl = highlightFor(conv, 'main');
+    const editingId = editorFor(conv, 'main');
+    const ctx = conv.contextView;
+    const sig = [
+      conv.key, conv.log.rev, state.self.nick, conv.log.loadingOlder, canOlder, hl?.seq, editingId,
+      JSON.stringify(conv.divider), side().blobRev, features.threadsOn(), ctx?.anchor, ui.toolsFor, side().status,
+      client.isReady(),
+    ].join('|');
+    if (sig === ui.renderedSig) return;
+    const same = ui.renderedKey === conv.key;
+    const prevHeight = list.scrollHeight;
+    const prevTop = list.scrollTop;
+    const atBottom = prevHeight - prevTop - list.clientHeight < 48;
+    const prevFirst = list.querySelector('[data-testid="message"]')?.dataset.id || null;
+    const editorFocused = Boolean(ui.editor && ui.editor.contains(document.activeElement));
+
+    const items = ctx
+      ? ctx.msgids.map((id) => conv.log.byMsgid.get(id)).filter((m) => m && !m.replyTo)
+      : features.timeline(conv);
+    const dividerId = ctx ? null : dividerBefore(items, conv.divider, state.self.nick);
+    renderMessages(list, items, {
+      selfNick: state.self.nick,
+      selfAccount: state.self.account,
+      now: Date.now(),
+      top: historyTop(conv),
+      dividerId,
+      highlightMsgid: hl?.msgid || null,
+      toolsOn: features.threadsOn() && client.isReady(),
+      threadsOn: features.threadsOn(),
+      actions: msgActions(conv, 'main'),
+      editingId,
+      editor: editingId ? ui.editor : null,
+      toolsFor: ui.toolsFor,
+    });
+    if ((editorFocused || ui.focusEditor) && editingId && ui.editorInput) {
+      ui.focusEditor = false;
+      ui.editorInput.focus();
+      ui.editorInput.setSelectionRange(ui.editorInput.value.length, ui.editorInput.value.length);
+    }
+
+    const first = list.querySelector('[data-testid="message"]')?.dataset.id || null;
+    if (hl && hl.seq !== ui.scrolledHighlight) {
+      const el = list.querySelector(`[data-msgid="${CSS.escape(hl.msgid)}"]`);
+      if (el) {
+        el.scrollIntoView({ block: 'center' });
+        ui.scrolledHighlight = hl.seq;
+      }
+    } else if (!same) {
+      const divider = list.querySelector('[data-testid="new-messages-divider"]');
+      if (divider) divider.scrollIntoView({ block: 'center' });
+      else list.scrollTop = list.scrollHeight;
+    } else if (prevFirst && first !== prevFirst && !ctx) {
+      // Older messages were prepended: keep the same messages in view.
+      list.scrollTop = prevTop + (list.scrollHeight - prevHeight);
+    } else if (atBottom) {
+      list.scrollTop = list.scrollHeight;
+    } else {
+      list.scrollTop = prevTop;
+    }
+    ui.renderedKey = conv.key;
+    ui.renderedSig = sig;
+
+    // If the history does not fill the view, keep paging back.
+    if (!ctx && canOlder && !conv.log.loadingOlder && list.scrollHeight <= list.clientHeight + 8) {
+      features.loadOlder(conv.name);
+    }
+  }
+
+  function renderThread(conv) {
+    const t = side().thread;
+    const show = Boolean(t && conv && t.key === conv.key && ui.view === 'conversation');
+    const panel = $('thread-panel');
+    panel.hidden = !show;
+    app.classList.toggle('thread-open', show);
+    if (!show) {
+      ui.threadSig = null;
+      return false;
+    }
+    setText($('thread-conv'), conv.type === 'channel' ? conv.name : conv.name);
+    const tlist = $('thread-list');
+    const root = conv.log.byMsgid.get(t.root) || null;
+    const replies = threadItems(conv.log, t.root);
+    const hl = highlightFor(conv, 'thread');
+    const editingId = editorFor(conv, 'thread');
+    const sig = [
+      t.root, conv.log.rev, t.loading, t.error, hl?.seq, editingId, side().blobRev, ui.toolsFor, state.self.nick,
+      client.isReady(), side().status,
+    ].join('|');
+    threadComposer.setEnabled(client.isReady() && Boolean(root) && !root.deleted);
+    if (sig === ui.threadSig) return true;
+    const wasThread = ui.threadSig && ui.threadSig.startsWith(`${t.root}|`);
+    ui.threadSig = sig;
+    const atBottom = tlist.scrollHeight - tlist.scrollTop - tlist.clientHeight < 48;
+    const prevTop = tlist.scrollTop;
+    const editorFocused = Boolean(ui.editor && ui.editor.contains(document.activeElement));
+    let top = null;
+    if (t.error) top = h('p', { class: 'list-status error', role: 'alert', dataset: { testid: 'thread-error' } }, t.error);
+    else if (t.loading && !root) top = h('p', { class: 'list-status muted', dataset: { testid: 'thread-loading' } }, 'Loading thread…');
+    const items = root ? [root, ...replies] : replies;
+    renderMessages(tlist, items, {
+      selfNick: state.self.nick,
+      selfAccount: state.self.account,
+      now: Date.now(),
+      top,
+      highlightMsgid: hl?.msgid || null,
+      toolsOn: client.isReady() && features.isOk(),
+      threadsOn: true,
+      inThread: true,
+      actions: msgActions(conv, 'thread'),
+      editingId,
+      editor: editingId ? ui.editor : null,
+      toolsFor: ui.toolsFor,
+    });
+    if (root) {
+      const rootEl = tlist.querySelector(`[data-msgid="${CSS.escape(root.msgid)}"]`);
+      const n = replies.length;
+      rootEl?.after(
+        h('div', { class: 'thread-sep', role: 'separator', dataset: { testid: 'thread-reply-count', count: String(n) } }, h('span', {}, `${n} ${n === 1 ? 'reply' : 'replies'}`)),
+      );
+    }
+    if ((editorFocused || ui.focusEditor) && editingId && ui.editorInput) {
+      ui.focusEditor = false;
+      ui.editorInput.focus();
+    }
+    if (hl && hl.seq !== ui.scrolledThreadHighlight) {
+      const el = tlist.querySelector(`[data-msgid="${CSS.escape(hl.msgid)}"]`);
+      if (el) {
+        el.scrollIntoView({ block: 'center' });
+        ui.scrolledThreadHighlight = hl.seq;
+      }
+    } else if (!wasThread || atBottom) {
+      tlist.scrollTop = tlist.scrollHeight;
+    } else {
+      tlist.scrollTop = prevTop;
+    }
+    if (ui.focusThread) {
+      ui.focusThread = false;
+      threadComposer.focus();
+    }
+    return true;
+  }
+
+  function renderView() {
+    const showView = ui.view !== 'conversation';
+    $('conversation').hidden = showView;
+    $('view-pane').hidden = !showView;
+    if (!showView) {
+      ui.viewSig = null;
+      return;
+    }
+    const titles = { activity: 'Activity', later: 'Later', search: 'Search' };
+    setText($('view-title'), titles[ui.view]);
+    $('view-pane').dataset.view = ui.view;
+    const body = $('view-body');
+    const now = Date.now();
+    if (ui.view === 'activity') {
+      const a = side().activity;
+      const sig = `a|${a.items.map((i) => `${i.id}:${i.read}`).join(',')}|${a.loading}|${a.error}|${a.hasMore}|${a.loaded}`;
+      if (sig === ui.viewSig) return;
+      ui.viewSig = sig;
+      renderActivity(body, a, {
+        now,
+        onJump: (it) => jump(it.conv, it.msgid),
+        onMore: () => features.loadActivity({ more: true }),
+      });
+    } else if (ui.view === 'later') {
+      const s = side().saves;
+      const sig = `l|${s.items.map((i) => `${i.id}:${i.done}`).join(',')}|${s.loading}|${s.error}|${s.hasMore}|${s.loaded}`;
+      if (sig === ui.viewSig) return;
+      ui.viewSig = sig;
+      renderSaves(body, s, {
+        now,
+        onJump: (it) => jump(it.conv, it.message.msgid),
+        onDone: (it, done) => features.setSaveDone(it, done),
+        onRemove: (it) => features.removeSave(it),
+        onMore: () => features.loadSaves({ more: true }),
+      });
+    } else {
+      const s = side().search;
+      const sig = `s|${s.query}|${s.results.length}|${s.loading}|${s.error}|${s.hasMore}`;
+      if (sig === ui.viewSig) return;
+      ui.viewSig = sig;
+      renderSearch(body, s, {
+        now,
+        terms: highlightTerms(s.query),
+        onJump: (r) => jump(r.conv, r.message.msgid),
+        onMore: () => features.search(null, { more: true }),
+      });
+    }
+  }
+
+  function renderInvites() {
+    const box = $('invites');
+    clear(box);
+    for (const inv of state.invites) {
+      box.appendChild(
+        h(
+          'div',
+          { class: 'invite', dataset: { testid: 'invite-notice', channel: inv.channel } },
+          h('span', { class: 'invite-text' }, `${inv.from || 'Someone'} invited you to ${inv.channel}`),
+          h('button', { class: 'btn btn-small btn-primary', dataset: { testid: 'invite-accept' }, onclick: () => client.acceptInvite(inv.id) }, 'Join'),
+          h('button', { class: 'btn btn-small', dataset: { testid: 'invite-dismiss' }, onclick: () => client.dismissInvite(inv.id) }, 'Dismiss'),
+        ),
+      );
+    }
+  }
+
+  function renderStatus() {
+    const bar = $('status-bar');
+    const s = state.connection.status;
+    if (s === 'reconnecting') {
+      const secs = state.connection.retryInMs ? Math.ceil(state.connection.retryInMs / 1000) : null;
+      setText(bar, secs ? `Connection lost. Reconnecting in about ${secs}s…` : 'Connection lost. Reconnecting…');
+      bar.hidden = false;
+    } else if (s === 'authenticating' || s === 'registering' || s === 'connecting') {
+      setText(bar, 'Reconnecting…');
+      bar.hidden = false;
+    } else {
+      bar.hidden = true;
+    }
+  }
+
+  function renderToasts() {
+    const box = $('toasts');
+    clear(box);
+    for (const t of state.toasts) {
+      if (!ui.toastTimers.has(t.id)) {
+        ui.toastTimers.set(t.id, setTimeout(() => {
+          ui.toastTimers.delete(t.id);
+          client.dismissToast(t.id);
+        }, 8000));
+      }
+      box.appendChild(
+        h(
+          'div',
+          { class: `toast ${t.level}`, role: t.level === 'error' ? 'alert' : 'status', dataset: { testid: 'toast', level: t.level } },
+          h('span', { class: 'toast-text' }, t.text),
+          h('button', { class: 'icon-btn', 'aria-label': 'Dismiss', onclick: () => client.dismissToast(t.id) }, icon('close', { size: 14 })),
+        ),
+      );
+    }
+  }
+
+  function renderDirectory() {
+    if (!browseDialog.open) return;
+    const filter = casefold($('browse-filter').value.trim());
+    const ul = $('browse-list');
+    clear(ul);
+    const items = state.directory.items.filter(
+      (i) => !filter || casefold(i.channel).includes(filter) || casefold(i.topic).includes(filter),
+    );
+    setText(
+      $('browse-status'),
+      state.directory.loading ? 'Loading channels…' : items.length ? `${items.length} channel${items.length === 1 ? '' : 's'}` : 'No channels found.',
+    );
+    for (const item of items) {
+      const conv = state.conversations.get(casefold(item.channel));
+      const joined = Boolean(conv && conv.joined);
+      ul.appendChild(
+        h(
+          'li',
+          { class: 'browse-item', dataset: { testid: 'browse-item', channel: item.channel } },
+          h(
+            'div',
+            { class: 'browse-info' },
+            h('div', { class: 'browse-name' }, item.channel, h('span', { class: 'muted' }, ` · ${item.users} member${item.users === 1 ? '' : 's'}`)),
+            item.topic ? h('div', { class: 'browse-topic' }, item.topic) : null,
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: joined ? 'btn btn-small' : 'btn btn-small btn-primary',
+              dataset: { testid: 'browse-join' },
+              onclick: () => {
+                client.join(item.channel, { focus: true });
+                browseDialog.close();
+                setView('conversation');
+                if (NARROW.matches) setDrawer(false);
+              },
+            },
+            joined ? 'View' : 'Join',
+          ),
+        ),
+      );
+    }
+  }
+
+  let lastActiveKey = null;
+  function render() {
+    const signedIn = state.registeredOnce;
+    $('login').hidden = signedIn;
+    app.hidden = !signedIn;
+    if (!signedIn) {
+      ui.renderedKey = null;
+      ui.renderedSig = null;
+      ui.threadSig = null;
+      ui.viewSig = null;
+      renderLogin();
+      if (state.connection.status === 'failed' || state.connection.status === 'idle') {
+        if (!accountInput.value && state.self.account) accountInput.value = state.self.account;
+      }
+      renderToasts();
+      return;
+    }
+    const conv = activeConversation(state);
+    if (state.activeKey !== lastActiveKey) {
+      // Switching conversations ends an edit and any open toolbar.
+      lastActiveKey = state.activeKey;
+      ui.toolsFor = null;
+      if (ui.editing && ui.editing.key !== state.activeKey) {
+        ui.editing = null;
+        ui.editor = null;
+        ui.editorInput = null;
+      }
+    }
+    renderRail();
+    renderSidebar();
+    renderView();
+    renderHeader(conv);
+    const threadShown = renderThread(conv);
+    renderMembers(conv, threadShown);
+    renderInvites();
+    renderStatus();
+    if (ui.view === 'conversation') renderConversation(conv);
+    renderToasts();
+    renderDirectory();
+    if (!$('dm-dialog').open) return;
+    renderPeople();
+  }
+
+  setMode('home');
+  render();
+  accountInput.focus();
+  window.__chat = { ready: true }; // e2e probe: app booted (no state or secrets exposed)
+}
+
+main().catch((e) => {
+  console.error('chat failed to start', e);
+});

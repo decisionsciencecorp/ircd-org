@@ -1,0 +1,22 @@
+Copyright (c) 2026 Decision Science Corp
+
+This repository is dual-licensed.
+
+Program source
+  GNU Affero General Public License, version 3 only (AGPL-3.0-only).
+  Full text: LICENSE-AGPL-3.0
+
+  This covers the program and its build, test, and automation source:
+  crates/, fuzz/, tools/, .github/, Cargo.toml, Cargo.lock, and tarpaulin.toml.
+
+Everything else
+  Creative Commons Attribution-ShareAlike 4.0 International (CC-BY-SA-4.0).
+  Full text: LICENSE-CC-BY-SA-4.0
+  https://creativecommons.org/licenses/by-sa/4.0/
+
+  This covers all other material in the repository, including the README,
+  docs/, and config.example.toml.
+
+The AGPL and CC license texts are the license instruments themselves.
+Upstream projects named in docs/REFERENCE.md keep their own licenses.
+This tree does not include their source.

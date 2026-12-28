@@ -1,0 +1,280 @@
+// Message list rendering. Builds nodes with textContent only.
+
+import { formatSize, isInlineImage } from '../core/files.js';
+import { buildRows, formatFull, formatTime, initials, nickHue } from '../core/format.js';
+import { casefold } from '../core/irc.js';
+import { tokenize } from '../core/text.js';
+import { h } from './dom.js';
+import { icon } from './icons.js';
+
+/** Render tokenized text: links get rel="noopener noreferrer", mentions a highlight. */
+export function renderText(text, selfNick) {
+  const frag = document.createDocumentFragment();
+  let mentionsSelf = false;
+  for (const seg of tokenize(text, selfNick)) {
+    if (seg.type === 'link') {
+      frag.appendChild(
+        h('a', { href: seg.href, target: '_blank', rel: 'noopener noreferrer', dataset: { testid: 'message-link' } }, seg.text),
+      );
+    } else if (seg.type === 'mention') {
+      if (seg.self) mentionsSelf = true;
+      frag.appendChild(
+        h(
+          'span',
+          {
+            class: seg.self ? 'mention mention-self' : 'mention',
+            dataset: { testid: seg.self ? 'mention-self' : 'mention', nick: seg.nick },
+          },
+          seg.text,
+        ),
+      );
+    } else {
+      frag.appendChild(document.createTextNode(seg.text));
+    }
+  }
+  return { frag, mentionsSelf };
+}
+
+function toolButton(name, label, testid, onclick) {
+  return h(
+    'button',
+    { type: 'button', class: 'tool-btn', title: label, 'aria-label': label, dataset: { testid }, onclick },
+    icon(name, { size: 16 }),
+  );
+}
+
+/** Attachment: an inline image (via a blob URL) or a card with a download button. */
+export function fileNode(file, actions) {
+  if (isInlineImage(file)) {
+    const url = actions.blobUrl ? actions.blobUrl(file) : null;
+    let body;
+    if (url) {
+      body = h('img', { class: 'file-image', src: url, alt: file.name, dataset: { testid: 'file-image', fileId: file.id } });
+    } else if (actions.blobFailed && actions.blobFailed(file)) {
+      body = h('div', { class: 'file-image-loading', dataset: { testid: 'file-image-failed' } }, 'Image unavailable');
+    } else {
+      body = h('div', { class: 'file-image-loading', dataset: { testid: 'file-image-loading' } }, 'Loading image…');
+    }
+    return h(
+      'div',
+      { class: 'file-image-wrap', dataset: { testid: 'file-attachment', fileId: file.id, mime: file.mime } },
+      body,
+      h(
+        'div',
+        { class: 'file-caption' },
+        h('span', { class: 'file-name', dataset: { testid: 'file-name' } }, file.name),
+        h(
+          'button',
+          { type: 'button', class: 'tool-btn', title: `Download ${file.name}`, 'aria-label': `Download ${file.name}`, dataset: { testid: 'file-download' }, onclick: () => actions.download(file) },
+          icon('download', { size: 16 }),
+        ),
+      ),
+    );
+  }
+  return h(
+    'div',
+    { class: 'file-card', dataset: { testid: 'file-card', fileId: file.id, mime: file.mime } },
+    h('span', { class: 'file-icon' }, icon('file', { size: 28 })),
+    h(
+      'div',
+      { class: 'file-info' },
+      h('div', { class: 'file-name', dataset: { testid: 'file-name' } }, file.name),
+      h('div', { class: 'file-size muted', dataset: { testid: 'file-size' } }, formatSize(file.size)),
+    ),
+    h(
+      'button',
+      { type: 'button', class: 'btn btn-small', dataset: { testid: 'file-download' }, onclick: () => actions.download(file) },
+      icon('download', { size: 14 }),
+      ' Download',
+    ),
+  );
+}
+
+function reactionsNode(msg, opts) {
+  const { actions, selfAccount, toolsOn } = opts;
+  if (!msg.reactions.length) return null;
+  const me = selfAccount ? casefold(selfAccount) : null;
+  const chips = msg.reactions.map((r) => {
+    const mine = me !== null && r.accounts.some((a) => casefold(a) === me);
+    return h(
+      'button',
+      {
+        type: 'button',
+        class: mine ? 'reaction-chip mine' : 'reaction-chip',
+        title: `${r.accounts.join(', ')} reacted with ${r.reaction}`,
+        'aria-pressed': String(mine),
+        disabled: !toolsOn,
+        dataset: { testid: 'reaction-chip', emoji: r.reaction, count: String(r.count), mine: String(mine) },
+        onclick: () => actions.toggleReaction(msg, r.reaction),
+      },
+      h('span', { class: 'reaction-emoji' }, r.reaction),
+      h('span', { class: 'reaction-count' }, String(r.count)),
+    );
+  });
+  return h(
+    'div',
+    { class: 'reactions', dataset: { testid: 'reactions' } },
+    chips,
+    toolsOn
+      ? h(
+          'button',
+          { type: 'button', class: 'reaction-chip reaction-add', title: 'Add reaction', 'aria-label': 'Add reaction', dataset: { testid: 'reaction-add' }, onclick: (e) => actions.react(msg, e.currentTarget) },
+          icon('smile', { size: 14 }),
+          h('span', { class: 'reaction-count' }, '+'),
+        )
+      : null,
+  );
+}
+
+/** True when the text of a file message is just its URL (shown as the attachment instead). */
+function textIsFileUrl(msg) {
+  return Boolean(msg.fileId && /^https?:\/\/\S+$/.test(msg.text) && msg.text.endsWith(msg.fileId));
+}
+
+export function messageNode(msg, header, opts) {
+  const { selfNick, actions = {}, inThread = false } = opts;
+  const kind = msg.kind || 'privmsg';
+  const classes = ['msg', kind];
+  if (header) classes.push('header');
+  if (msg.pending) classes.push('pending');
+  if (msg.failed) classes.push('failed');
+  if (msg.deleted) classes.push('deleted');
+  if (msg.pinned) classes.push('pinned');
+  const highlighted = Boolean(msg.msgid && opts.highlightMsgid === msg.msgid);
+  if (highlighted) classes.push('highlight');
+  if (opts.toolsFor === msg.id) classes.push('tools-open');
+
+  const actionable = Boolean(
+    opts.toolsOn && msg.msgid && !msg.pending && !msg.failed && !msg.deleted && (kind === 'privmsg' || kind === 'action'),
+  );
+  const editing = actionable && opts.editingId === msg.id && opts.editor;
+
+  let textNode = null;
+  let mentionsSelf = false;
+  if (kind === 'system') {
+    textNode = h('div', { class: 'msg-text', dataset: { testid: 'message-text' } }, msg.text);
+  } else if (msg.deleted) {
+    textNode = h('div', { class: 'msg-text msg-deleted', dataset: { testid: 'message-deleted' } }, 'This message was deleted.');
+  } else if (editing) {
+    textNode = opts.editor;
+  } else if (!(textIsFileUrl(msg) && (msg.file || msg.pending))) {
+    const r = renderText(kind === 'action' ? `${msg.author} ${msg.text}` : msg.text, selfNick);
+    mentionsSelf = r.mentionsSelf && msg.author !== selfNick;
+    textNode = h(
+      'div',
+      { class: 'msg-text', dataset: { testid: 'message-text' } },
+      r.frag,
+      msg.edited ? h('span', { class: 'msg-edited', dataset: { testid: 'message-edited' } }, ' (edited)') : null,
+    );
+  } else if (msg.edited) {
+    textNode = h('span', { class: 'msg-edited', dataset: { testid: 'message-edited' } }, '(edited)');
+  }
+  if (mentionsSelf) classes.push('mentions-self');
+
+  let attachment = null;
+  if (!msg.deleted && msg.file) attachment = fileNode(msg.file, actions);
+  else if (!msg.deleted && msg.fileId && !msg.pending) {
+    attachment = h('div', { class: 'file-pending muted', dataset: { testid: 'file-pending' } }, 'Loading attachment…');
+  }
+
+  const time = h('time', { class: 'msg-time', datetime: new Date(msg.time).toISOString(), title: formatFull(msg.time) }, formatTime(msg.time));
+  const state = msg.pending
+    ? h('span', { class: 'msg-state', dataset: { testid: 'message-state' } }, 'Sending…')
+    : msg.failed
+      ? h('span', { class: 'msg-state', dataset: { testid: 'message-state' } }, 'Not delivered')
+      : null;
+
+  const showHeader = header && kind !== 'system';
+  const left = showHeader
+    ? h('div', { class: 'msg-avatar', 'aria-hidden': 'true', style: { '--hue': String(nickHue(msg.author)) } }, initials(msg.author))
+    : h('div', { class: 'msg-gutter' }, kind === 'system' ? '' : formatTime(msg.time));
+
+  const pinned = msg.pinned
+    ? h('div', { class: 'msg-pinned', dataset: { testid: 'pinned-marker' } }, icon('pin', { size: 12 }), ' Pinned')
+    : null;
+
+  const threadLink =
+    !inThread && opts.threadsOn && msg.replyCount > 0 && msg.msgid
+      ? h(
+          'button',
+          { type: 'button', class: 'thread-link', dataset: { testid: 'thread-link', count: String(msg.replyCount) }, onclick: () => actions.openThread(msg) },
+          icon('thread', { size: 14 }),
+          ` ${msg.replyCount} ${msg.replyCount === 1 ? 'reply' : 'replies'}`,
+        )
+      : null;
+
+  const tools = actionable && !editing
+    ? h(
+        'div',
+        { class: 'msg-tools', role: 'toolbar', 'aria-label': 'Message actions', dataset: { testid: 'message-tools' } },
+        toolButton('smile', 'Add reaction', 'msg-react', (e) => actions.react(msg, e.currentTarget)),
+        inThread ? null : toolButton('thread', 'Reply in thread', 'msg-reply', () => actions.reply(msg)),
+        toolButton('more', 'More actions', 'msg-more', (e) => actions.more(msg, e.currentTarget)),
+      )
+    : null;
+
+  const body = h(
+    'div',
+    { class: 'msg-body' },
+    pinned,
+    showHeader ? h('div', { class: 'msg-meta' }, h('span', { class: 'msg-author', dataset: { testid: 'message-author' } }, msg.author || ''), time, state) : null,
+    textNode,
+    attachment,
+    !showHeader && state ? state : null,
+    reactionsNode(msg, { ...opts, toolsOn: actionable }),
+    threadLink,
+  );
+
+  const el = h(
+    'div',
+    {
+      class: classes.join(' '),
+      dataset: {
+        testid: 'message',
+        id: msg.id,
+        msgid: msg.msgid || '',
+        author: msg.author || '',
+        kind,
+        pending: String(msg.pending),
+        failed: String(msg.failed),
+        edited: String(msg.edited),
+        deleted: String(msg.deleted),
+        pinned: String(msg.pinned),
+        replyCount: String(msg.replyCount),
+        highlighted: String(highlighted),
+      },
+    },
+    left,
+    body,
+    tools,
+  );
+  if (actionable && actions.toggleTools) {
+    // Touch screens have no hover: a tap on the message shows its toolbar.
+    el.addEventListener('click', (e) => {
+      if (e.target.closest('a, button, textarea, input, img, form')) return;
+      actions.toggleTools(msg);
+    });
+  }
+  return el;
+}
+
+/**
+ * Render rows for `items` (time-ordered messages) into `container`,
+ * replacing its content. `dividerId` draws "New messages" before that message.
+ */
+export function renderMessages(container, items, opts) {
+  const frag = document.createDocumentFragment();
+  if (opts.top) frag.appendChild(opts.top);
+  for (const row of buildRows(items, opts.now)) {
+    if (row.type === 'day') {
+      frag.appendChild(h('div', { class: 'day-sep', role: 'separator', dataset: { testid: 'day-separator', day: row.key } }, h('span', {}, row.label)));
+      continue;
+    }
+    const startsUnread = opts.dividerId && row.msg.id === opts.dividerId;
+    if (startsUnread) {
+      frag.appendChild(h('div', { class: 'new-divider', role: 'separator', dataset: { testid: 'new-messages-divider' } }, h('span', {}, 'New messages')));
+    }
+    frag.appendChild(messageNode(row.msg, row.header || startsUnread, opts));
+  }
+  container.replaceChildren(frag);
+}

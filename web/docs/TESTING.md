@@ -1,0 +1,200 @@
+# Testing
+
+There are three layers. None of them needs npm packages.
+
+## 1. JavaScript unit and integration tests (`node:test`)
+
+Requires Node 20 or newer.
+
+```bash
+node --test tests/*.test.mjs        # same as: npm test
+```
+
+| File | Covers |
+|------|--------|
+| `irc.test.mjs` | Line parsing, prefixes, tag escaping/unescaping, serialization safety, ISUPPORT |
+| `caps-sasl.test.mjs` | CAP LS (incl. 302 multiline), cap choice, ACK/NAK, SASL PLAIN payload and 400-byte chunking |
+| `pacer.test.mjs` | Outbound pacing: the sliding window never exceeds the limit; urgent PONG; re-entrancy |
+| `text.test.mjs` | Control stripping, byte splitting, nick/channel sanitizing, `findMentions`, linkify, tokenizing, composer @-completion |
+| `format.test.mjs` | Times, day labels, author grouping and day separators |
+| `messages.test.mjs` | Message store: ordering, msgid dedupe, echo reconciliation (FIFO), failures, history selectors |
+| `history.test.mjs` | Serialized CHATHISTORY requests and binding of the `draft/chathistory` batch |
+| `state.test.mjs` | The reducer: JOIN/PART/KICK/QUIT/NICK/MODE/TOPIC, NAMES/WHO, away, invites, LIST, DMs |
+| `config-storage.test.mjs` | `/config.json` normalization, `wss:` resolution, insecure refusal, remembered channels |
+| `client.test.mjs` | The controller against a fake socket: sign-in, join, send, history and paging, DM, away, reconnect, failure paths |
+| `client-meta.test.mjs` | Thread reply tags and reply counts, reactions (send, echo, unreact, escaping, size limit), edits and deletes (author only), file messages, servers without `message-tags` |
+| `meta.test.mjs` | Tag readers, sidecar message mapping and merging, reactions, authorship, timeline/thread selectors, the unread divider, conversation labels |
+| `api.test.mjs` | The sidecar client: bearer header (never in a URL), 401 re-login shared by concurrent calls, ingest-lag retry, every route's path and body, tag chunking, blobs, logout |
+| `files-search.test.mjs` | Inline image types, sizes, upload names, file URLs, the blob-URL cache; search hints and whole-word highlighting |
+| `features.test.mjs` | `features.js` driving the real controller and API client against a fake sidecar: initial load, tags after history, DM paging, threads, reactions/edits/deletes, Activity, unread and mark-unread, search, jumps with context, uploads (404 retry, 413), file resolution, blobs, Files/Pins tabs, saves, sidecar down and recovery, token expiry, sign-out, and no sidecar at all |
+
+`tests/helpers/fakes.mjs` has the fake clock and fake WebSocket.
+`tests/helpers/fake-sidecar.mjs` is an in-memory stand-in for the ircd-history
+API behind a fake `fetch()`, with bearer checks and per-test route overrides.
+The controller and the features layer take the socket factory, fetch, timers,
+clock, randomness, and storage as parameters, so the tests are deterministic.
+
+## 2. Coverage gate
+
+```bash
+node tools/coverage.mjs             # threshold 90
+COVERAGE_MIN=95 node tools/coverage.mjs
+```
+
+This runs every `tests/*.test.mjs` with `--experimental-test-coverage` and the
+`lcov` reporter (written to `coverage/lcov.info`). It computes line coverage
+across every `.js` file under `public/js/core/` and prints a per-file table. A
+core file that no test loads counts as 0%. The script exits nonzero when the
+tests fail or the total is below the threshold.
+
+## 3. Gateway tests (`unittest`)
+
+```bash
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+```
+
+They start the gateway on ephemeral ports with a fake WebSocket upstream and a
+fake API upstream, and cover:
+
+- static serving, MIME types, HEAD, and 404s
+- path traversal (`..`, `%2e%2e`, `%2f`, `%5c`, NUL, symlink escape, dotfiles)
+- security headers on every response (CSP with `'self'` only and no inline
+  script, `nosniff`, `no-referrer`, frame denial), including early errors
+- `/config.json`, including `apiEnabled` (true only with `--api-upstream`,
+  unless a client config sets a boolean), and `blob:` allowed in `img-src`
+  only
+- the API proxy: prefix stripping, header forwarding, 3 MiB bodies, the body
+  limit (413), chunked uploads (411), and a missing or down upstream
+- the WebSocket proxy: Origin and `irc` subprotocol forwarded unchanged, bytes
+  relayed both ways, upstream refusal, bad `Sec-WebSocket-Accept`, an unoffered
+  subprotocol, and the optional origin allowlist
+- configuration safety: plain `ws://` upstream needs `--allow-plain-upstream`,
+  plain HTTP only on loopback, and `wss://` verifies by default
+- TLS, when `openssl` is on `PATH`: the gateway terminates TLS; the `wss://`
+  upstream is verified against the CA file; a wrong CA or wrong name is refused
+
+## 4. Browser end-to-end (Playwright)
+
+```bash
+pip install playwright && python3 -m playwright install chromium
+IRCD_BIN=/path/to/target/release/ircd python3 tools/e2e/shell_e2e.py --shots e2e-shots
+```
+
+Local mode builds a throwaway world in a temp dir (removed afterwards unless
+`--keep` or `KEEP_TMP=1` is set):
+
+- ircd with three listeners: plaintext IRC (used only to seed history), WSS
+  (the real path), and plain WS (for the negative check). It uses a self-signed
+  cert from `ircd gen-cert`, `[security] require_tls_for_auth = true`, history,
+  `event_log`, raised flood limits, and two accounts (`alice`, `bob`) with
+  random passwords.
+- the gateway with TLS on that cert, and `[websocket] allowed_origins` set to
+  the gateway origins
+- two extra gateways: HTTPS in front of the plain WS listener, and plain HTTP
+  with `allowInsecure: false`
+
+The flow, using two browser contexts (alice and bob):
+
+1. Show the login screen (screenshots at 1280×800 and 390×844); a wrong
+   password shows "Sign-in failed".
+2. Seed 70 messages into `#general`; sign in both users; `#general` shows the
+   latest history.
+3. Exchange messages (no duplicates, nothing left pending, safe links).
+4. @mention with the suggestion list (keyboard only); highlighted on both sides,
+   strongly for the mentioned user.
+5. Create a private channel (lock icon), invite bob, bob accepts from the
+   invite banner, and they talk.
+6. DM from the member list both ways; a DM to an offline nick shows "is not
+   online".
+7. Away on and off, seen in bob's member list and DM list.
+8. Mobile at 390×844: no horizontal overflow; drawer (screenshot), member
+   overlay.
+9. Reload: back to login, no password in `localStorage`; sign in again and see
+   channel history.
+10. Scroll to the top to page older history: the first seed message appears,
+    all 70 are in order, and the scroll position is kept.
+11. Leave the private channel.
+12. Negative checks: ircd refuses SASL through the plain-WS path ("Sign-in
+    failed"), and over plain HTTP the client refuses before it opens a
+    WebSocket.
+
+The run fails on any uncaught page error or console error. The expected
+failure sections are excluded. On failure it saves `FAIL-*.png` and prints the
+ircd and gateway log tails.
+
+### Against a deployed preview
+
+```bash
+CHAT_E2E_USER_A=... CHAT_E2E_PASS_A=... CHAT_E2E_USER_B=... CHAT_E2E_PASS_B=... \
+  python3 tools/e2e/shell_e2e.py --url https://chat-preview.example --shots shots
+```
+
+The same flow runs on a unique `#e2e-<random>` channel. Alice creates it and
+bob joins through the Browse dialog. Seeding, history paging, and the
+plaintext checks are skipped. The test channels are left at the end. Do not
+put these credentials in files in the repository.
+
+## 5. Sidecar features end-to-end (slices 5–9)
+
+```bash
+IRCD_BIN=/path/to/ircd IRCD_HISTORY_BIN=/path/to/ircd-history \
+  python3 tools/e2e/features_e2e.py --shots e2e-shots [--only 5,6]
+```
+
+Local mode starts, in a temp dir, ircd with `[org] enabled = true`, history,
+and the event log; `ircd-history --config FILE` with `accounts_file` set to
+the ircd config, `poll_ms = 50`, and `max_upload_bytes = 200000`; and the
+gateway with `--api-upstream`. Accounts are alice, bob, and carol with random
+passwords. Org mode requires SASL, so the seeder signs in as carol over the
+plaintext listener (`require_tls_for_auth = false` in this throwaway config).
+Processes and the temp dir are cleaned up afterwards (`--keep` keeps the dir).
+
+Two browser contexts (A and B) work in a unique `#feat-<random>` channel:
+
+- **5**: reply in a thread from the toolbar, "N replies" link, live thread
+  updates, replies kept out of the timeline; reactions added, seen, and
+  toggled; a DM to offline carol from the people picker; a nonexistent DM
+  name dropped from the sidebar; after a reload, channels, the DM and its
+  history, reply counts, and reactions are back.
+- **6**: unread and mention badges while looking elsewhere, the "New
+  messages" divider and read on open, Activity items for a mention and a
+  thread reply (badge cleared), jumping from them (the reply opens its
+  thread), and mark-unread staying put.
+- **7**: hints, a `from:` search with highlighted matches, jump and
+  highlight, plain 404/400 errors, a thread-reply result opening its thread,
+  and (local only) a message 60 lines back loaded via context with "Jump to
+  latest".
+- **8**: upload by file picker, drag-and-drop, and paste; inline image from a
+  `blob:` URL; a file card with download; (local only) a 413 error; the Files
+  tab, with delete only for the uploader.
+- **9**: inline edit seen live ("(edited)"), no edit/delete for others,
+  delete with confirm and placeholder, edits in a thread and a DM, all
+  surviving a reload; pin, seen by the other side and in the Pins tab, and
+  unpin; save for later, Later list, done toggle, jump, remove.
+- Finally, at 390×844: no horizontal overflow, Invite/Leave in the header
+  overflow menu, search reachable from the header.
+
+Screenshots at 1280×800 and 390×844 of thread+reactions, Activity, search,
+Files, Pins, and Later. It prints `[e2e] slice N PASS` per slice and
+`[e2e] PASS` at the end, and exits nonzero on failure (saving
+`FAIL-features-*.png`). Uncaught page errors and console errors fail the run,
+except 403/404 responses from `/api/` (the bounded ingest-lag retries) and the
+deliberate 413.
+
+Against a deployed preview that runs the sidecar:
+
+```bash
+CHAT_E2E_USER_A=... CHAT_E2E_PASS_A=... CHAT_E2E_USER_B=... CHAT_E2E_PASS_B=... \
+CHAT_E2E_USER_C=... CHAT_E2E_PASS_C=... \
+  python3 tools/e2e/features_e2e.py --url https://chat-preview.example --shots shots
+```
+
+Channel names and message text are unique per run, so reruns on a persistent
+server work. The deep-history and 413 checks are skipped remotely. User C is
+only a DM target: do not sign in as C elsewhere during the run.
+
+`shell_e2e.py` is meant to keep passing in both modes: locally there is no sidecar
+(`apiEnabled: false`), and remotely the features layer avoids 4xx responses
+during the shell flow (it checks membership before channel calls and asks
+about DMs only for known people).
+

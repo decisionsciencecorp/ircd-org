@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Chat</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/css/app.css">
+  <script type="module" src="/js/ui/app.js"></script>
+</head>
+<body>
+  <noscript>This chat needs JavaScript.</noscript>
+
+  <!-- Sign in -->
+  <div id="login" class="login" data-testid="login-screen" hidden>
+    <form id="login-form" class="login-card" data-testid="login-form" autocomplete="on" novalidate>
+      <h1 id="login-workspace" data-testid="login-workspace">Chat</h1>
+      <p class="login-sub">Sign in with your chat account.</p>
+      <label for="login-account">Account</label>
+      <input id="login-account" name="username" data-testid="login-account" autocomplete="username"
+             autocapitalize="none" spellcheck="false" maxlength="64" required>
+      <label for="login-password">Password</label>
+      <input id="login-password" name="password" type="password" data-testid="login-password"
+             autocomplete="current-password" maxlength="512" required>
+      <p id="login-error" class="login-error" data-testid="login-error" role="alert" hidden></p>
+      <p id="login-status" class="login-status" data-testid="login-status" aria-live="polite" hidden></p>
+      <button id="login-submit" type="submit" class="btn btn-primary" data-testid="login-submit">Sign in</button>
+    </form>
+  </div>
+
+  <!-- Workspace shell -->
+  <div id="app" class="app" data-testid="app-shell" hidden>
+    <header id="topbar" class="topbar" data-testid="topbar" hidden>
+      <form id="search-form" class="search-form" role="search" data-testid="search-form">
+        <span class="search-glyph" data-icon="search" data-icon-size="16"></span>
+        <input id="search-input" type="search" data-testid="search-input" placeholder="Search messages"
+               aria-label="Search messages" autocomplete="off" spellcheck="false" maxlength="1000">
+        <button id="search-close" type="button" class="icon-btn search-close" data-testid="search-close"
+                aria-label="Close search" data-icon="close"></button>
+        <div id="search-hints" class="search-hints" data-testid="search-hints" hidden></div>
+      </form>
+    </header>
+
+    <div class="app-body">
+      <div id="nav" class="nav" data-testid="nav-drawer">
+        <nav class="rail" aria-label="Sections">
+          <button id="rail-home" class="rail-btn active" data-testid="rail-home" title="Home" aria-label="Home">
+            <span class="rail-icon" data-icon="home" data-icon-size="20"></span><span class="rail-label">Home</span>
+          </button>
+          <button id="rail-dms" class="rail-btn" data-testid="rail-dms" title="Direct messages" aria-label="Direct messages">
+            <span class="rail-icon" data-icon="dms" data-icon-size="20"></span><span class="rail-label">DMs</span>
+          </button>
+          <button id="rail-activity" class="rail-btn" data-testid="rail-activity" title="Activity" aria-label="Activity" hidden>
+            <span class="rail-icon" data-icon="bell" data-icon-size="20"></span><span class="rail-label">Activity</span>
+            <span id="activity-badge" class="rail-badge" data-testid="activity-badge" hidden></span>
+          </button>
+          <button id="rail-later" class="rail-btn" data-testid="rail-later" title="Later" aria-label="Later" hidden>
+            <span class="rail-icon" data-icon="bookmark" data-icon-size="20"></span><span class="rail-label">Later</span>
+          </button>
+        </nav>
+        <aside class="sidebar" data-testid="sidebar" aria-label="Conversations">
+          <header class="sidebar-head">
+            <h1 id="workspace-name" data-testid="workspace-name">Chat</h1>
+            <button id="drawer-search" class="icon-btn drawer-search" data-testid="drawer-search" title="Search"
+                    aria-label="Search" data-icon="search" hidden></button>
+          </header>
+          <div class="sidebar-scroll">
+            <section id="section-channels" class="side-section">
+              <div class="section-head">
+                <h2>Channels</h2>
+                <button id="browse-channels" class="icon-btn" data-testid="browse-channels" title="Browse channels" aria-label="Browse channels" data-icon="search" data-icon-size="16"></button>
+                <button id="create-channel" class="icon-btn" data-testid="create-channel" title="Create a channel" aria-label="Create a channel" data-icon="plus" data-icon-size="16"></button>
+              </div>
+              <ul id="channel-list" class="side-list" data-testid="channel-list"></ul>
+            </section>
+            <section id="section-dms" class="side-section">
+              <div class="section-head">
+                <h2>Direct messages</h2>
+                <button id="new-dm" class="icon-btn" data-testid="new-dm" title="New message" aria-label="New message" data-icon="plus" data-icon-size="16"></button>
+              </div>
+              <ul id="dm-list" class="side-list" data-testid="dm-list"></ul>
+            </section>
+          </div>
+          <footer class="me">
+            <button id="user-menu-button" class="me-btn" data-testid="user-menu-button" aria-haspopup="true" aria-expanded="false">
+              <span id="self-presence" class="presence" data-testid="self-presence"></span>
+              <span id="self-user" class="me-name" data-testid="self-user"></span>
+              <span id="self-status" class="me-status" data-testid="self-status"></span>
+            </button>
+            <div id="user-menu" class="menu" data-testid="user-menu" hidden>
+              <form id="away-form" class="away-form" data-testid="away-form">
+                <label for="away-message">Status</label>
+                <input id="away-message" data-testid="away-message" placeholder="Away message (optional)" maxlength="200">
+                <button id="away-toggle" type="submit" class="btn" data-testid="away-toggle">Set yourself away</button>
+              </form>
+              <button id="sign-out" class="btn btn-quiet" data-testid="sign-out">Sign out</button>
+            </div>
+          </footer>
+        </aside>
+      </div>
+      <div id="scrim" class="scrim" data-testid="scrim" hidden></div>
+
+      <main id="conversation" class="conversation" aria-label="Conversation">
+        <header class="conv-header">
+          <button id="drawer-toggle" class="icon-btn drawer-toggle" data-testid="drawer-toggle" aria-label="Open navigation" aria-expanded="false" data-icon="menu"></button>
+          <div class="conv-title">
+            <div class="conv-title-row">
+              <span id="lock-icon" class="lock" data-testid="lock-icon" title="Private channel" data-icon="lock" data-icon-size="14" hidden></span>
+              <h2 id="conversation-title" data-testid="conversation-title"></h2>
+            </div>
+            <button id="conversation-topic" class="topic" data-testid="conversation-topic" type="button"></button>
+          </div>
+          <div class="conv-actions">
+            <button id="header-search" class="icon-btn narrow-only" data-testid="header-search" title="Search" aria-label="Search" data-icon="search" hidden></button>
+            <button id="invite-button" class="btn btn-small wide-only" data-testid="invite-button" hidden>Invite</button>
+            <button id="leave-channel" class="btn btn-small wide-only" data-testid="leave-channel" hidden>Leave</button>
+            <button id="member-count" class="btn btn-small member-count" data-testid="member-count" aria-expanded="false" hidden>
+              <span class="narrow-only member-glyph" data-icon="members" data-icon-size="16"></span>
+              <span id="member-count-n" data-testid="member-count-n">0</span><span id="member-count-label" class="wide-only"> members</span>
+            </button>
+            <button id="header-more" class="icon-btn narrow-only" data-testid="header-more" title="More" aria-label="More conversation actions" aria-haspopup="menu" data-icon="more" hidden></button>
+          </div>
+        </header>
+        <nav id="conv-tabs" class="conv-tabs" data-testid="conv-tabs" aria-label="Conversation views" hidden>
+          <button id="tab-messages" type="button" class="conv-tab active" data-testid="tab-messages" data-tab="messages" aria-pressed="true">Messages</button>
+          <button id="tab-files" type="button" class="conv-tab" data-testid="tab-files" data-tab="files" aria-pressed="false">Files</button>
+          <button id="tab-pins" type="button" class="conv-tab" data-testid="tab-pins" data-tab="pins" aria-pressed="false">Pins</button>
+        </nav>
+        <div id="status-bar" class="status-bar" data-testid="connection-status" role="status" hidden></div>
+        <div id="api-notice" class="status-bar api-notice" data-testid="api-notice" role="status" hidden></div>
+        <div id="invites" class="invites" data-testid="invites"></div>
+        <div id="context-bar" class="context-bar" data-testid="context-bar" hidden>
+          <span>You are viewing older messages.</span>
+          <button id="jump-latest" type="button" class="btn btn-small" data-testid="jump-latest">Jump to latest</button>
+        </div>
+        <div id="message-list" class="messages" data-testid="message-list" role="log" aria-live="polite" tabindex="0"></div>
+        <div id="files-pane" class="tab-pane" data-testid="files-pane" hidden></div>
+        <div id="pins-pane" class="tab-pane" data-testid="pins-pane" hidden></div>
+        <div id="empty-state" class="empty-state" data-testid="empty-state" hidden>
+          <p>Join a channel or start a direct message.</p>
+        </div>
+        <div id="drop-hint" class="drop-hint" data-testid="drop-hint" hidden>Drop files to upload</div>
+        <ul id="uploads" class="uploads" data-testid="uploads"></ul>
+        <form id="composer" class="composer" data-testid="composer" autocomplete="off">
+          <ul id="mention-suggestions" class="mention-suggestions" data-testid="mention-suggestions" role="listbox" hidden></ul>
+          <button id="composer-attach" type="button" class="icon-btn composer-attach" data-testid="composer-attach"
+                  title="Attach a file" aria-label="Attach a file" data-icon="attach" hidden></button>
+          <input id="file-input" type="file" multiple data-testid="file-input" hidden>
+          <textarea id="composer-input" data-testid="composer-input" rows="1" placeholder="Message"
+                    aria-label="Message" spellcheck="true"></textarea>
+          <button id="composer-send" type="submit" class="btn btn-primary" data-testid="composer-send">Send</button>
+        </form>
+      </main>
+
+      <section id="view-pane" class="view-pane" data-testid="view-pane" aria-labelledby="view-title" hidden>
+        <header class="conv-header">
+          <button id="view-drawer-toggle" class="icon-btn drawer-toggle" data-testid="view-drawer-toggle" aria-label="Open navigation" data-icon="menu"></button>
+          <div class="conv-title"><h2 id="view-title" data-testid="view-title"></h2></div>
+          <div class="conv-actions">
+            <button id="view-search" class="icon-btn narrow-only" data-testid="view-search" title="Search" aria-label="Search" data-icon="search"></button>
+          </div>
+        </header>
+        <div id="view-body" class="view-body" data-testid="view-body"></div>
+      </section>
+
+      <aside id="thread-panel" class="side-panel thread-panel" data-testid="thread-panel" aria-label="Thread" hidden>
+        <header class="member-head">
+          <h2>Thread <span id="thread-conv" class="muted thread-conv" data-testid="thread-conv"></span></h2>
+          <button id="thread-close" class="icon-btn" data-testid="thread-close" aria-label="Close thread" data-icon="close"></button>
+        </header>
+        <div id="thread-list" class="messages thread-list" data-testid="thread-list" role="log" aria-live="polite"></div>
+        <form id="thread-composer" class="composer thread-composer" data-testid="thread-composer" autocomplete="off">
+          <ul id="thread-mentions" class="mention-suggestions" data-testid="thread-mentions" role="listbox" hidden></ul>
+          <textarea id="thread-input" data-testid="thread-input" rows="1" placeholder="Reply…" aria-label="Reply in thread"></textarea>
+          <button id="thread-send" type="submit" class="btn btn-primary" data-testid="thread-send">Send</button>
+        </form>
+      </aside>
+
+      <aside id="member-panel" class="member-panel side-panel" data-testid="member-panel" aria-label="Members" hidden>
+        <header class="member-head">
+          <h2>Members</h2>
+          <button id="members-close" class="icon-btn" data-testid="members-close" aria-label="Close members" data-icon="close"></button>
+        </header>
+        <ul id="member-list" class="member-list" data-testid="member-list"></ul>
+      </aside>
+    </div>
+  </div>
+
+  <div id="popover" class="popover" data-testid="popover" hidden></div>
+
+  <!-- Dialogs -->
+  <dialog id="browse-dialog" class="dialog" data-testid="browse-dialog">
+    <form method="dialog" class="dialog-body">
+      <header class="dialog-head"><h2>Browse channels</h2><button class="icon-btn" value="cancel" aria-label="Close" data-icon="close"></button></header>
+      <input id="browse-filter" data-testid="browse-filter" placeholder="Search channels" autocomplete="off">
+      <p id="browse-status" class="muted" data-testid="browse-status"></p>
+      <ul id="browse-list" class="browse-list" data-testid="browse-list"></ul>
+    </form>
+  </dialog>
+
+  <dialog id="create-dialog" class="dialog" data-testid="create-dialog">
+    <form id="create-form" class="dialog-body">
+      <header class="dialog-head"><h2>Create a channel</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
+      <label for="create-name">Name</label>
+      <input id="create-name" data-testid="create-name" placeholder="e.g. plan-budget" maxlength="49" required>
+      <label class="check"><input id="create-private" type="checkbox" data-testid="create-private"> Private (invite only)</label>
+      <footer class="dialog-foot"><button type="submit" class="btn btn-primary" data-testid="create-submit">Create</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="invite-dialog" class="dialog" data-testid="invite-dialog">
+    <form id="invite-form" class="dialog-body">
+      <header class="dialog-head"><h2 id="invite-title">Invite</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
+      <label for="invite-nick">Nickname</label>
+      <input id="invite-nick" data-testid="invite-nick" maxlength="50" autocapitalize="none" spellcheck="false" required>
+      <footer class="dialog-foot"><button type="submit" class="btn btn-primary" data-testid="invite-submit">Invite</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="dm-dialog" class="dialog" data-testid="dm-dialog">
+    <form id="dm-form" class="dialog-body">
+      <header class="dialog-head"><h2>New message</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
+      <label for="dm-nick">To</label>
+      <input id="dm-nick" data-testid="dm-nick" maxlength="50" autocapitalize="none" spellcheck="false" placeholder="nickname" required>
+      <p id="dm-error" class="login-error" data-testid="dm-error" role="alert" hidden></p>
+      <ul id="dm-people" class="people-list" data-testid="dm-people" hidden></ul>
+      <footer class="dialog-foot"><button type="submit" class="btn btn-primary" data-testid="dm-submit">Open</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="topic-dialog" class="dialog" data-testid="topic-dialog">
+    <form id="topic-form" class="dialog-body">
+      <header class="dialog-head"><h2>Edit topic</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
+      <input id="topic-input" data-testid="topic-input" maxlength="390">
+      <footer class="dialog-foot"><button type="submit" class="btn btn-primary" data-testid="topic-submit">Save</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="confirm-dialog" class="dialog" data-testid="confirm-dialog">
+    <form id="confirm-form" method="dialog" class="dialog-body">
+      <header class="dialog-head"><h2 id="confirm-title">Are you sure?</h2></header>
+      <p id="confirm-message" data-testid="confirm-message"></p>
+      <footer class="dialog-foot">
+        <button type="submit" value="cancel" class="btn" data-testid="confirm-cancel">Cancel</button>
+        <button type="submit" value="ok" class="btn btn-danger" data-testid="confirm-ok">Delete</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <div id="toasts" class="toasts" data-testid="toasts" aria-live="assertive"></div>
+</body>
+</html>

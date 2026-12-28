@@ -1,0 +1,252 @@
+// Message metadata from the sidecar and from client tags: threads,
+// reactions, edits, deletes, pins, files. Pure functions over the message
+// objects of messages.js.
+
+import { casefold } from './irc.js';
+import { addMessage } from './messages.js';
+import { parseAction } from './text.js';
+
+export const TAGS = Object.freeze({
+  reply: '+draft/reply',
+  react: '+draft/react',
+  unreact: '+draft/unreact',
+  edit: '+dsc/edit',
+  del: '+dsc/delete',
+  file: '+dsc/file',
+});
+
+// Older spellings the sidecar also accepts.
+const REPLY_NAMES = [TAGS.reply, '+reply'];
+const REACT_NAMES = [TAGS.react, '+react'];
+const UNREACT_NAMES = [TAGS.unreact, '+unreact'];
+
+/** Reactions offered by the picker. Each is well under the 32-byte limit. */
+export const COMMON_REACTIONS = Object.freeze(['👍', '❤️', '😂', '🎉', '👀', '✅', '🙏', '🔥']);
+
+function firstTag(tags, names) {
+  if (!tags) return null;
+  for (const n of names) {
+    const v = tags[n];
+    if (typeof v === 'string' && v !== '') return v;
+  }
+  return null;
+}
+
+export const replyTag = (tags) => firstTag(tags, REPLY_NAMES);
+export const reactTag = (tags) => firstTag(tags, REACT_NAMES);
+export const unreactTag = (tags) => firstTag(tags, UNREACT_NAMES);
+
+/** "nick!user@host" -> "nick". */
+export function nickFromPrefix(prefix) {
+  const s = String(prefix || '');
+  const i = s.search(/[!@]/);
+  return i === -1 ? s : s.slice(0, i);
+}
+
+/** Text of a stored line: {kind, text}, with CTCP ACTION unwrapped. */
+export function lineText(raw) {
+  const action = parseAction(raw || '');
+  return action !== null ? { kind: 'action', text: action } : { kind: 'privmsg', text: String(raw || '') };
+}
+
+function copyReactions(list) {
+  return (Array.isArray(list) ? list : [])
+    .filter((r) => r && typeof r.reaction === 'string')
+    .map((r) => ({
+      reaction: r.reaction,
+      count: Number(r.count) || (Array.isArray(r.accounts) ? r.accounts.length : 0),
+      accounts: Array.isArray(r.accounts) ? [...r.accounts] : [],
+    }));
+}
+
+/** A sidecar message object -> fields for messages.addMessage(). */
+export function fromApiMessage(m, { detached = false } = {}) {
+  const { kind, text } = m.command === 'NOTICE' ? { kind: 'notice', text: String(m.text || '') } : lineText(m.text);
+  const time = Date.parse(m.ts);
+  return {
+    msgid: m.msgid,
+    author: nickFromPrefix(m.prefix) || m.account || null,
+    account: m.account || null,
+    text: m.deleted ? '' : text,
+    time: Number.isFinite(time) ? time : 0,
+    tags: m.tags && typeof m.tags === 'object' ? { ...m.tags } : {},
+    kind,
+    replyTo: m.reply_to || null,
+    replyCount: m.reply_count || 0,
+    reactions: m.deleted ? [] : copyReactions(m.reactions),
+    edited: Boolean(m.edited),
+    deleted: Boolean(m.deleted),
+    pinned: Boolean(m.pinned) && !m.deleted,
+    file: m.deleted ? null : m.file || null,
+    fileId: m.file?.id || (m.tags && m.tags[TAGS.file]) || null,
+    detached,
+  };
+}
+
+/**
+ * Apply sidecar state (a channel tag-info entry or a full message object) to
+ * a stored message. `fullText` takes `text` even when not edited (full
+ * message objects always carry the current text).
+ */
+export function applyInfo(msg, info, { fullText = false } = {}) {
+  if (!msg || !info) return false;
+  if ('reply_to' in info) msg.replyTo = info.reply_to || null;
+  if ('reply_count' in info) msg.replyCount = Number(info.reply_count) || 0;
+  if (Array.isArray(info.reactions)) msg.reactions = copyReactions(info.reactions);
+  if ('edited' in info) msg.edited = Boolean(info.edited);
+  if ('deleted' in info) msg.deleted = Boolean(info.deleted);
+  if ('pinned' in info) msg.pinned = Boolean(info.pinned);
+  if ('file' in info) {
+    // A missing link right after an upload is ingest lag: keep what we know.
+    if (info.file) {
+      msg.file = info.file;
+      msg.fileId = info.file.id;
+    } else if (!msg.fileId) {
+      msg.file = null;
+    }
+  }
+  if (msg.deleted) {
+    msg.text = '';
+    msg.reactions = [];
+    msg.file = null;
+    msg.pinned = false;
+  } else if (typeof info.text === 'string' && (fullText || msg.edited)) {
+    msg.text = msg.kind === 'action' ? lineText(info.text).text : info.text;
+  }
+  return true;
+}
+
+/**
+ * Merge sidecar message objects into a log: new ones are added, known ones
+ * take the sidecar state. Returns the number added.
+ */
+export function mergeApiMessages(log, list, { detached = false } = {}) {
+  let added = 0;
+  for (const m of list || []) {
+    if (!m || !m.msgid) continue;
+    const r = addMessage(log, fromApiMessage(m, { detached }));
+    if (r.added) added++;
+    else applyInfo(r.msg, m, { fullText: true });
+  }
+  log.rev++;
+  return added;
+}
+
+/** Thread root for a reply to `parent` (threads are one level deep). */
+export function resolveRoot(log, parent) {
+  const p = log.byMsgid.get(parent);
+  return p && p.replyTo ? p.replyTo : parent;
+}
+
+const same = (a, b) => Boolean(a && b && casefold(a) === casefold(b));
+
+/** True when `account` is among the reactors of `reaction` on `msg`. */
+export function hasReacted(msg, reaction, account) {
+  const g = msg.reactions.find((r) => r.reaction === reaction);
+  return Boolean(g && g.accounts.some((a) => same(a, account)));
+}
+
+/** Add `account` to a reaction group. Idempotent. Returns true on change. */
+export function addReaction(msg, reaction, account) {
+  if (!reaction || !account || msg.deleted) return false;
+  let g = msg.reactions.find((r) => r.reaction === reaction);
+  if (!g) {
+    g = { reaction, count: 0, accounts: [] };
+    msg.reactions.push(g);
+  }
+  if (g.accounts.some((a) => same(a, account))) return false;
+  g.accounts.push(account);
+  g.count = g.accounts.length;
+  return true;
+}
+
+/** Remove `account` from a reaction group. Idempotent. Returns true on change. */
+export function removeReaction(msg, reaction, account) {
+  const i = msg.reactions.findIndex((r) => r.reaction === reaction);
+  if (i === -1) return false;
+  const g = msg.reactions[i];
+  const before = g.accounts.length;
+  g.accounts = g.accounts.filter((a) => !same(a, account));
+  if (g.accounts.length === before) return false;
+  g.count = g.accounts.length;
+  if (!g.count) msg.reactions.splice(i, 1);
+  return true;
+}
+
+/** True when the sender ({account, nick}) wrote `msg`. */
+export function isAuthor(msg, { account = null, nick = null } = {}) {
+  if (!msg || msg.kind === 'system') return false;
+  if (msg.account && account) return same(msg.account, account);
+  return same(msg.author, nick) || (!msg.account && same(msg.author, account));
+}
+
+/** Apply an edit from `sender`. Returns the target, or null when ignored. */
+export function applyEdit(log, msgid, text, sender) {
+  const m = log.byMsgid.get(msgid);
+  if (!m || m.deleted || !isAuthor(m, sender)) return null;
+  m.text = m.kind === 'action' ? lineText(text).text : String(text);
+  m.edited = true;
+  log.rev++;
+  return m;
+}
+
+/** Apply a delete from `sender`. Returns the target, or null when ignored. */
+export function applyDelete(log, msgid, sender) {
+  const m = log.byMsgid.get(msgid);
+  if (!m || m.deleted || !isAuthor(m, sender)) return null;
+  m.deleted = true;
+  m.text = '';
+  m.reactions = [];
+  m.file = null;
+  m.pinned = false;
+  log.rev++;
+  return m;
+}
+
+/** Messages for the main timeline. With threads on, replies stay in their thread. */
+export function timelineItems(log, { threads = true } = {}) {
+  return log.items.filter((m) => !m.detached && !(threads && m.replyTo));
+}
+
+/** Replies of a thread, oldest first. */
+export function threadItems(log, root) {
+  return log.items.filter((m) => m.replyTo === root);
+}
+
+/**
+ * Where to draw "New messages": the id of the first unread message.
+ * `divider` is {lastRead, count} captured when the conversation was opened.
+ */
+export function dividerBefore(items, divider, selfNick) {
+  if (!divider || !(divider.count > 0)) return null;
+  const counts = (m) => m.kind !== 'system' && !same(m.author, selfNick);
+  if (divider.lastRead) {
+    const at = items.findIndex((m) => m.msgid === divider.lastRead);
+    if (at !== -1) {
+      for (let i = at + 1; i < items.length; i++) if (counts(items[i])) return items[i].id;
+      return null;
+    }
+  }
+  let n = 0;
+  let found = null;
+  for (let i = items.length - 1; i >= 0 && n < divider.count; i--) {
+    if (!counts(items[i])) continue;
+    n++;
+    found = items[i].id;
+  }
+  return found;
+}
+
+/** Sidecar address of a conversation: "#chan" or "@peer". */
+export function convLabel(conv) {
+  return conv.type === 'channel' ? casefold(conv.name) : `@${casefold(conv.name)}`;
+}
+
+/** Parse a sidecar `conv` label: {type, name, key} or null. */
+export function parseConvLabel(label) {
+  const s = String(label || '');
+  if (s.length < 2) return null;
+  if (s.startsWith('#')) return { type: 'channel', name: s, key: casefold(s) };
+  if (s.startsWith('@')) return { type: 'dm', name: s.slice(1), key: casefold(s.slice(1)) };
+  return null;
+}

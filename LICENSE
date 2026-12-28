@@ -1,0 +1,23 @@
+Copyright (c) 2026 Decision Science Corp
+
+This repository is dual-licensed.
+
+Program source
+  GNU Affero General Public License, version 3 only (AGPL-3.0-only).
+  Full text: LICENSE-AGPL-3.0
+
+  This covers the program and its build, test, and automation source:
+  sidecar/src/, sidecar/tests/, sidecar/tools/, sidecar/Cargo.toml,
+  sidecar/Cargo.lock, web/public/js/, web/gateway/, web/tests/, and
+  web/tools/.
+
+Everything else
+  Creative Commons Attribution-ShareAlike 4.0 International (CC-BY-SA-4.0).
+  Full text: LICENSE-CC-BY-SA-4.0
+  https://creativecommons.org/licenses/by-sa/4.0/
+
+  This covers all other material in the repository, including the README,
+  docs/, examples/, sidecar/docs/, sidecar/config.example.toml, web/docs/,
+  and web/public/ except web/public/js/.
+
+The AGPL and CC license texts are the license instruments themselves.

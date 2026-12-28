@@ -1,0 +1,23 @@
+# Sidecar build
+sidecar/target/
+
+# Test and coverage output
+**/coverage/
+**/e2e-shots/
+**/test-results/
+**/__pycache__/
+**/*.pyc
+
+# Node (the client has no dependencies; keep stray installs out)
+**/node_modules/
+**/package-lock.json
+
+# Local secrets and lab state
+.env
+*.pass
+*.key
+*.pem
+**/certs/
+**/data/
+**/config.toml
+**/client-config.local.json

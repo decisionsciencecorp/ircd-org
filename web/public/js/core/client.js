@@ -1,0 +1,1144 @@
+// Chat controller: owns the WebSocket, speaks IRC, and feeds the reducer.
+//
+// Everything with side effects is injected so the controller runs under
+// node:test with a fake socket and fake timers:
+//   createSocket(url, protocols) -> WebSocket-like {send, close, onopen, onmessage, onclose, onerror}
+//   timers: {setTimeout, clearTimeout}, now(), random(), storage (localStorage-like)
+//
+// Credentials live only in this closure. They are never put in `state`,
+// never written to storage, and are dropped on sign-out or auth failure.
+
+import { applyAck, chooseCaps, createCapLsCollector, saslSupportsPlain, WANTED_CAPS } from './caps.js';
+import { credentialsAllowed, normalizeConfig, resolveIrcUrl } from './config.js';
+import { createHistoryQueue, HISTORY_PAGE } from './history.js';
+import {
+  byteLength,
+  casefold,
+  isChannelName,
+  parseIsupport,
+  parseLine,
+  parseServerTime,
+  serializeLine,
+  splitFrame,
+} from './irc.js';
+import { oldestSelector } from './messages.js';
+import { reactTag, replyTag, TAGS, unreactTag } from './meta.js';
+import { createPacer } from './pacer.js';
+import { authenticateChunks, plainPayload, SASL_FAILURE_NUMERICS } from './sasl.js';
+import {
+  createState,
+  getConversation,
+  isSelf,
+  parseModeChanges,
+  reduce,
+} from './state.js';
+import { createChannelMemory } from './storage.js';
+import {
+  composerLines,
+  isCtcp,
+  isValidNick,
+  maxMessageBytes,
+  mentionsNick,
+  normalizeChannelName,
+  outgoingMessages,
+  parseAction,
+  sanitizeNick,
+  splitByBytes,
+  stripControls,
+} from './text.js';
+
+export const REGISTRATION_TIMEOUT_MS = 30_000;
+/** Longest reaction value the sidecar keeps, in bytes. */
+export const MAX_REACTION_BYTES = 32;
+export const RECONNECT_BASE_MS = 1_000;
+export const RECONNECT_MAX_MS = 30_000;
+const JOIN_LINE_BYTES = 400;
+
+export const MESSAGES = {
+  insecure:
+    'This page is not using an encrypted connection, so sign-in was blocked to keep your password private.',
+  authFailed: 'Sign-in failed. Check your account name and password.',
+  tlsRequired: 'Sign-in failed. The server requires an encrypted connection.',
+  noSasl: 'Sign-in failed. The server does not offer password sign-in.',
+  unreachable: 'Could not reach the chat server. Try again in a moment.',
+  timeout: 'Sign-in timed out. Try again in a moment.',
+  notConnected: 'Not connected. Your message was not sent.',
+  noTags: 'This server does not support message tags, so that action is not available.',
+};
+
+/** Reconnect delay for attempt n (0-based), with jitter in [50%, 100%]. */
+export function backoffDelay(attempt, random = Math.random) {
+  const base = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** Math.min(attempt, 10));
+  return Math.round(base * (0.5 + random() * 0.5));
+}
+
+/** Pack channel names into comma-separated JOIN lines that stay short. */
+export function joinLines(channels) {
+  const lines = [];
+  let cur = [];
+  let bytes = 0;
+  for (const c of channels) {
+    const b = byteLength(c) + 1;
+    if (cur.length && bytes + b > JOIN_LINE_BYTES) {
+      lines.push(serializeLine('JOIN', [cur.join(',')]));
+      cur = [];
+      bytes = 0;
+    }
+    cur.push(c);
+    bytes += b;
+  }
+  if (cur.length) lines.push(serializeLine('JOIN', [cur.join(',')]));
+  return lines;
+}
+
+export function createClient({
+  config: rawConfig,
+  location,
+  createSocket,
+  storage = null,
+  timers = { setTimeout: globalThis.setTimeout.bind(globalThis), clearTimeout: globalThis.clearTimeout.bind(globalThis) },
+  now = () => Date.now(),
+  random = Math.random,
+  pacing = {},
+  logger = null,
+}) {
+  const config = normalizeConfig(rawConfig);
+  const state = createState();
+  const listeners = new Set();
+  const memory = createChannelMemory(storage);
+
+  // Session (closure-only) data.
+  let creds = null; // {account, password}
+  let socket = null;
+  let open = false;
+  let phase = 'idle'; // idle | connecting | cap | capreq | sasl | registering | ready
+  let enabled = new Set();
+  let capCollector = createCapLsCollector();
+  let capRetry = 0;
+  let isupport = {};
+  let intentionalClose = false;
+  let fatalMessage = null;
+  let retryNick = false; // 433 while reconnecting: try again later
+  let reconnectAttempt = 0;
+  let reconnectTimer = null;
+  let regTimer = null;
+  let lastError = null;
+  let rejoin = [];
+  let awayIntent = null; // message while away, else null
+  let localSeq = 0;
+  const pendingFocus = new Set();
+  let whoSeen = []; // nicks listed by the WHO reply in progress
+  const pendingPrivate = new Set();
+  const opAction = new Map(); // channel key -> 'topic' | 'mode' | 'invite'
+
+  const pacer = createPacer({
+    send: (line) => {
+      if (socket && open) {
+        try {
+          socket.send(line);
+        } catch (e) {
+          log('send failed', e);
+        }
+      }
+    },
+    now,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    limit: config.sendLimit,
+    ...pacing,
+  });
+
+  const history = createHistoryQueue({
+    send: (line) => pacer.enqueueBackground(line),
+    onResult: onHistoryResult,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  });
+
+  function log(...args) {
+    if (logger) logger(...args);
+  }
+
+  function emit(event = { type: 'change' }) {
+    for (const fn of listeners) {
+      try {
+        fn(state, event);
+      } catch (e) {
+        log('listener error', e);
+      }
+    }
+  }
+
+  function dispatch(action) {
+    reduce(state, action);
+    emit();
+  }
+
+  function sendLine(line) {
+    pacer.enqueue(line);
+  }
+
+  function sendBackground(line) {
+    pacer.enqueueBackground(line);
+  }
+
+  function hasCap(name) {
+    return enabled.has(name);
+  }
+
+  function canHistory() {
+    return hasCap('batch') && (hasCap('draft/chathistory') || Boolean(isupport.CHATHISTORY));
+  }
+
+  function selfNick() {
+    return state.self.nick;
+  }
+
+  // ------------------------------------------------------------ connection
+
+  function clearTimers() {
+    if (regTimer !== null) timers.clearTimeout(regTimer);
+    regTimer = null;
+    if (reconnectTimer !== null) timers.clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+
+  function dropSocket() {
+    const s = socket;
+    socket = null;
+    open = false;
+    pacer.reset();
+    history.reset();
+    if (s) {
+      s.onopen = s.onmessage = s.onclose = s.onerror = null;
+      try {
+        s.close();
+      } catch {
+        // already closed
+      }
+    }
+  }
+
+  function connect() {
+    reconnectTimer = null;
+    dropSocket();
+    phase = 'connecting';
+    enabled = new Set();
+    capCollector = createCapLsCollector();
+    capRetry = 0;
+    isupport = {};
+    fatalMessage = null;
+    retryNick = false;
+    lastError = null;
+    let url;
+    try {
+      url = resolveIrcUrl(config.ircUrl, location);
+    } catch (e) {
+      fail(String(e.message || e));
+      return;
+    }
+    if (!credentialsAllowed(url, config.allowInsecure)) {
+      fail(MESSAGES.insecure);
+      return;
+    }
+    let s;
+    try {
+      s = createSocket(url, ['irc']);
+    } catch (e) {
+      log('socket create failed', e);
+      onClosed();
+      return;
+    }
+    socket = s;
+    s.onopen = () => {
+      if (socket !== s) return;
+      open = true;
+      phase = 'cap';
+      sendLine('CAP LS 302');
+    };
+    s.onmessage = (ev) => {
+      if (socket !== s) return;
+      for (const line of splitFrame(ev.data)) {
+        if (socket !== s) break; // dropped while handling an earlier line
+        try {
+          handleLine(line);
+        } catch (e) {
+          log('line handler error', e, line);
+        }
+      }
+    };
+    s.onerror = () => {};
+    s.onclose = () => {
+      if (socket !== s) return;
+      onClosed();
+    };
+    regTimer = timers.setTimeout(() => {
+      regTimer = null;
+      if (phase !== 'ready') {
+        lastError = MESSAGES.timeout;
+        dropSocket();
+        onClosed();
+      }
+    }, REGISTRATION_TIMEOUT_MS);
+  }
+
+  function fail(message) {
+    creds = null;
+    dropSocket();
+    clearTimers();
+    phase = 'idle';
+    dispatch({ type: 'connection', status: 'failed', error: message });
+  }
+
+  /** Stop this connection with a message the user sees; no reconnect. */
+  function fatal(message) {
+    fatalMessage = message;
+    const s = socket;
+    if (s) {
+      try {
+        s.close();
+      } catch {
+        // ignore
+      }
+    }
+    // Do not wait for the close event: the outcome is already known.
+    dropSocket();
+    onClosed();
+  }
+
+  function onClosed() {
+    const wasReady = phase === 'ready';
+    socket = null;
+    open = false;
+    pacer.reset();
+    history.reset();
+    if (regTimer !== null) timers.clearTimeout(regTimer);
+    regTimer = null;
+    phase = 'idle';
+    if (intentionalClose || !creds) return;
+    if (fatalMessage) {
+      fail(fatalMessage);
+      return;
+    }
+    if (!state.registeredOnce) {
+      // The first sign-in never completed: show the error on the login screen.
+      fail(lastError || MESSAGES.unreachable);
+      return;
+    }
+    if (wasReady) {
+      rejoin = [...state.conversations.values()]
+        .filter((c) => c.type === 'channel' && c.joined)
+        .map((c) => c.name);
+    }
+    const delay = backoffDelay(reconnectAttempt, random);
+    reconnectAttempt += 1;
+    dispatch({ type: 'connection', status: 'reconnecting', error: lastError, retryInMs: delay });
+    reconnectTimer = timers.setTimeout(connect, delay);
+  }
+
+  // ------------------------------------------------------------ registration
+
+  function handleCap(msg) {
+    const sub = (msg.params[1] || '').toUpperCase();
+    if (sub === 'LS') {
+      const full = capCollector.feed(msg.params);
+      if (!full || phase !== 'cap') return;
+      if (!saslSupportsPlain(full)) {
+        fatal(MESSAGES.noSasl);
+        return;
+      }
+      phase = 'capreq';
+      requestCaps(chooseCaps(full));
+      return;
+    }
+    if (sub === 'ACK') {
+      applyAck(enabled, msg.params[msg.params.length - 1]);
+      if (phase === 'capreq') {
+        if (!enabled.has('sasl')) {
+          fatal(MESSAGES.noSasl);
+          return;
+        }
+        phase = 'sasl';
+        dispatch({ type: 'connection', status: 'authenticating' });
+        sendLine('AUTHENTICATE PLAIN');
+      }
+      return;
+    }
+    if (sub === 'NAK') {
+      if (phase !== 'capreq') return;
+      // CAP REQ is atomic. Retry without optional caps, then with sasl alone.
+      capRetry += 1;
+      if (capRetry === 1) {
+        requestCaps(lastCapRequest.filter((c) => c !== 'echo-message'));
+      } else if (capRetry === 2) {
+        requestCaps(['sasl']);
+      } else {
+        fatal(MESSAGES.noSasl);
+      }
+      return;
+    }
+    if (sub === 'DEL') {
+      for (const c of String(msg.params[msg.params.length - 1]).split(' ')) enabled.delete(c.toLowerCase());
+    }
+  }
+
+  let lastCapRequest = [];
+  function requestCaps(list) {
+    lastCapRequest = list.length ? list : ['sasl'];
+    sendLine(serializeLine('CAP', ['REQ', lastCapRequest.join(' ')], null, { trailing: true }));
+  }
+
+  function onAuthenticate(msg) {
+    if (phase !== 'sasl' || msg.params[0] !== '+' || !creds) return;
+    for (const chunk of authenticateChunks(plainPayload(creds.account, creds.password))) {
+      sendLine(`AUTHENTICATE ${chunk}`);
+    }
+  }
+
+  function onSaslSuccess() {
+    if (phase !== 'sasl') return;
+    phase = 'registering';
+    dispatch({ type: 'connection', status: 'registering' });
+    const nick = state.self.nick || sanitizeNick(creds.account);
+    sendLine('CAP END');
+    sendLine(serializeLine('NICK', [nick]));
+    sendLine(serializeLine('USER', [nick, '0', '*', creds.account], null, { trailing: true }));
+  }
+
+  function onWelcome(msg) {
+    phase = 'ready';
+    if (regTimer !== null) timers.clearTimeout(regTimer);
+    regTimer = null;
+    reconnectAttempt = 0;
+    dispatch({ type: 'registered', nick: msg.params[0], caps: [...enabled], isupport });
+    dispatch({ type: 'connection', status: 'ready' });
+    const seen = new Set();
+    const channels = [];
+    for (const c of [...config.defaultChannels, ...memory.load(state.self.account), ...rejoin]) {
+      const name = normalizeChannelName(c);
+      if (name && !seen.has(casefold(name))) {
+        seen.add(casefold(name));
+        channels.push(name);
+      }
+    }
+    rejoin = [];
+    for (const line of joinLines(channels)) sendLine(line);
+    for (const c of state.conversations.values()) {
+      if (c.type === 'dm') sendBackground(serializeLine('WHO', [c.name]));
+    }
+    if (awayIntent) sendLine(serializeLine('AWAY', [awayIntent], null, { trailing: true }));
+    emit({ type: 'ready' });
+  }
+
+  // ------------------------------------------------------------ incoming
+
+  function messageFromLine(msg) {
+    const text = msg.params[1] ?? '';
+    let kind = msg.command === 'NOTICE' ? 'notice' : 'privmsg';
+    let body = text;
+    const action = parseAction(text);
+    if (action !== null) {
+      kind = 'action';
+      body = action;
+    } else if (isCtcp(text)) {
+      return null;
+    }
+    const priv = msg.command === 'PRIVMSG';
+    return {
+      msgid: msg.tags.msgid || null,
+      author: msg.nick,
+      account: msg.tags.account || null,
+      text: body,
+      time: parseServerTime(msg.tags.time) ?? now(),
+      tags: msg.tags,
+      kind,
+      replyTo: priv ? replyTag(msg.tags) : null,
+      fileId: priv ? msg.tags[TAGS.file] || null : null,
+    };
+  }
+
+  function onHistoryResult(res) {
+    const messages = [];
+    for (const line of res.lines) {
+      if ((line.command === 'PRIVMSG' || line.command === 'NOTICE') && line.nick) {
+        const m = messageFromLine(line);
+        if (m) messages.push(m);
+      }
+    }
+    dispatch({
+      type: 'history',
+      target: res.target,
+      kind: res.kind,
+      limit: res.limit,
+      ok: res.ok,
+      messages,
+    });
+    if (res.ok) {
+      emit({ type: 'history', target: res.target, msgids: messages.map((m) => m.msgid).filter(Boolean) });
+    }
+  }
+
+  function onPrivmsg(msg) {
+    const target = msg.params[0];
+    if (!target || !msg.nick) return;
+    // A NOTICE from a bare prefix (no user@host) is a server notice, not a DM.
+    if (msg.command === 'NOTICE' && !msg.user && !msg.host) return;
+    const self = isSelf(state, msg.nick);
+    const channel = isChannelName(target);
+    const convName = channel || self ? target : msg.nick;
+    const editOf = msg.command === 'PRIVMSG' ? msg.tags[TAGS.edit] : null;
+    if (editOf) {
+      // An edit replaces the target's text; it is never a message of its own.
+      const action = {
+        type: 'edit',
+        target: convName,
+        msgid: editOf,
+        text: msg.params[1] ?? '',
+        account: msg.tags.account || null,
+        nick: msg.nick,
+      };
+      dispatch(action);
+      return;
+    }
+    const m = messageFromLine(msg);
+    if (!m) return;
+    if (self) {
+      // echo-message copy of our own line (or our message from another session).
+      dispatch({ type: 'echo', target, ...m });
+      return;
+    }
+    const action = { type: 'message', target: convName, convType: channel ? 'channel' : 'dm', ...m };
+    dispatch(action);
+    const mention = m.kind !== 'notice' && mentionsNick(m.text, selfNick());
+    if (m.kind !== 'notice' && (!channel || mention)) {
+      emit({ type: 'mention', target: convName, message: m, direct: !channel });
+    }
+    if (action.result && action.result.added) {
+      emit({ type: 'incoming', target: convName, msg: action.result.msg, channel, mention });
+    }
+  }
+
+  function onTagmsg(msg) {
+    const target = msg.params[0];
+    if (!target || !msg.nick) return;
+    const self = isSelf(state, msg.nick);
+    const convName = isChannelName(target) || self ? target : msg.nick;
+    const sender = { account: msg.tags.account || null, nick: msg.nick };
+    const del = msg.tags[TAGS.del];
+    if (del) {
+      dispatch({ type: 'delete', target: convName, msgid: del, ...sender });
+      return;
+    }
+    const parent = replyTag(msg.tags);
+    if (!parent) return; // typing and other tag-only events
+    const who = sender.account || msg.nick;
+    const un = unreactTag(msg.tags);
+    if (un) dispatch({ type: 'reaction', target: convName, msgid: parent, reaction: un, account: who, remove: true });
+    const r = reactTag(msg.tags);
+    if (r && byteLength(r) <= MAX_REACTION_BYTES) {
+      const action = { type: 'reaction', target: convName, msgid: parent, reaction: r, account: who, remove: false };
+      dispatch(action);
+      if (!self && action.result && action.result.changed) {
+        emit({ type: 'reacted', target: convName, msg: action.result.msg, actor: msg.nick, reaction: r });
+      }
+    }
+  }
+
+  function onJoin(msg) {
+    const channel = msg.params[0];
+    if (!channel || !msg.nick) return;
+    const key = casefold(channel);
+    const self = isSelf(state, msg.nick);
+    const focus = self && pendingFocus.delete(key);
+    dispatch({ type: 'join', channel, nick: msg.nick, account: msg.tags.account || null, focus });
+    if (!self) return;
+    emit({ type: 'selfJoin', channel });
+    memory.add(state.self.account, channel);
+    sendBackground(serializeLine('MODE', [channel]));
+    sendBackground(serializeLine('WHO', [channel]));
+    if (pendingPrivate.delete(key)) {
+      opAction.set(key, 'mode');
+      sendLine(serializeLine('MODE', [channel, '+i']));
+    }
+    if (canHistory() && hasCap('draft/chathistory')) {
+      history.request({ target: channel, kind: 'latest', limit: HISTORY_PAGE });
+    }
+  }
+
+  const CHANNEL_ERRORS = {
+    403: (c) => `No such channel: ${c}`,
+    405: (c) => `You have joined too many channels to join ${c}.`,
+    471: (c) => `${c} is full.`,
+    473: (c) => `${c} is private. Ask a member to invite you.`,
+    474: (c) => `You are banned from ${c}.`,
+    475: (c) => `${c} needs a key to join.`,
+  };
+
+  function onOpError(channel) {
+    const key = casefold(channel);
+    const what = opAction.get(key);
+    opAction.delete(key);
+    const text =
+      what === 'topic'
+        ? `Only channel operators can change the topic in ${channel}.`
+        : what === 'invite'
+          ? `Only channel operators can invite people to ${channel}.`
+          : what === 'mode'
+            ? `Only channel operators can change the settings of ${channel}.`
+            : `You need to be a channel operator in ${channel} to do that.`;
+    dispatch({ type: 'toast', text });
+  }
+
+  function handleLine(raw) {
+    const msg = parseLine(raw);
+    if (!msg) return;
+    if (history.capture(msg)) return;
+    const p = msg.params;
+    const time = parseServerTime(msg.tags.time) ?? now();
+
+    if (SASL_FAILURE_NUMERICS.has(msg.command) && phase === 'sasl') {
+      const detail = (p[p.length - 1] || '').toLowerCase();
+      fatal(detail.includes('tls') ? MESSAGES.tlsRequired : MESSAGES.authFailed);
+      return;
+    }
+
+    switch (msg.command) {
+      case 'PING':
+        pacer.enqueueUrgent(serializeLine('PONG', [p[p.length - 1] ?? ''], null, { trailing: true }));
+        return;
+      case 'CAP':
+        handleCap(msg);
+        return;
+      case 'AUTHENTICATE':
+        onAuthenticate(msg);
+        return;
+      case '903':
+        onSaslSuccess();
+        return;
+      case '001':
+        onWelcome(msg);
+        return;
+      case '005':
+        parseIsupport(p, isupport);
+        if (phase === 'ready') dispatch({ type: 'isupport', tokens: { ...isupport } });
+        return;
+      case '433':
+        if (phase !== 'ready') {
+          if (state.registeredOnce) {
+            // Our previous session may still hold the nick: retry with backoff.
+            lastError = `The nickname ${p[1]} is still in use; retrying.`;
+            retryNick = true;
+            dropSocket();
+            onClosed();
+          } else {
+            fatal(`The nickname ${p[1]} is already in use. Sign out other sessions and try again.`);
+          }
+        } else {
+          dispatch({ type: 'toast', text: `The nickname ${p[1]} is already in use.` });
+        }
+        return;
+      case '432':
+        if (phase !== 'ready') fatal(`The account name cannot be used as a nickname.`);
+        return;
+      case 'ERROR':
+        lastError = p[0] || null;
+        return;
+      case 'BATCH': {
+        const ref = p[0] || '';
+        if (ref.startsWith('+')) history.batchStart(ref.slice(1), p[1] || '');
+        else if (ref.startsWith('-')) history.batchEnd(ref.slice(1));
+        return;
+      }
+      case 'PRIVMSG':
+      case 'NOTICE':
+        onPrivmsg(msg);
+        return;
+      case 'TAGMSG':
+        onTagmsg(msg);
+        return;
+      case 'JOIN':
+        onJoin(msg);
+        return;
+      case 'PART':
+        if (!p[0] || !msg.nick) return;
+        dispatch({ type: 'part', channel: p[0], nick: msg.nick });
+        if (isSelf(state, msg.nick)) {
+          memory.remove(state.self.account, p[0]);
+          emit({ type: 'selfPart', channel: p[0] });
+        }
+        return;
+      case 'KICK':
+        if (!p[0] || !p[1]) return;
+        if (isSelf(state, p[1])) memory.remove(state.self.account, p[0]);
+        dispatch({ type: 'kick', channel: p[0], nick: p[1], by: msg.nick || msg.server, reason: p[2] || '', time });
+        return;
+      case 'QUIT':
+        if (msg.nick) dispatch({ type: 'quit', nick: msg.nick });
+        return;
+      case 'NICK':
+        if (msg.nick && p[0]) dispatch({ type: 'nick', from: msg.nick, to: p[0] });
+        return;
+      case 'MODE':
+        if (isChannelName(p[0]) && p[1]) {
+          opAction.delete(casefold(p[0]));
+          dispatch({ type: 'mode', channel: p[0], changes: parseModeChanges(p[1], p.slice(2), isupport) });
+        }
+        return;
+      case 'TOPIC':
+        if (!p[0]) return;
+        opAction.delete(casefold(p[0]));
+        dispatch({ type: 'topic', channel: p[0], topic: p[1] || '', by: msg.nick, time });
+        return;
+      case 'AWAY':
+        if (msg.nick) dispatch({ type: 'away', nick: msg.nick, message: p.length ? p[0] : null });
+        return;
+      case 'INVITE':
+        if (p[1] && isSelf(state, p[0])) dispatch({ type: 'invite', channel: p[1], from: msg.nick });
+        return;
+      case 'FAIL':
+        if ((p[0] || '').toUpperCase() === 'CHATHISTORY') history.error(null, p[p.length - 1]);
+        else dispatch({ type: 'toast', text: p[p.length - 1] || 'The server rejected a request.' });
+        return;
+      default:
+        break;
+    }
+    handleNumeric(msg, time);
+  }
+
+  function handleNumeric(msg, time) {
+    const p = msg.params;
+    switch (msg.command) {
+      case '331':
+        dispatch({ type: 'topic', channel: p[1], topic: '' });
+        return;
+      case '332':
+        dispatch({ type: 'topic', channel: p[1], topic: p[2] || '' });
+        return;
+      case '353': {
+        const symbols = (/\)(.*)$/.exec(String(isupport.PREFIX || '(o)@')) || [])[1] || '@';
+        const names = String(p[3] || '')
+          .split(' ')
+          .filter(Boolean)
+          .map((n) => {
+            let i = 0;
+            while (i < n.length && symbols.includes(n[i])) i++;
+            return { nick: n.slice(i), op: n.slice(0, i).includes('@') };
+          })
+          .filter((n) => n.nick);
+        dispatch({ type: 'names', channel: p[2], names });
+        return;
+      }
+      case '366':
+        dispatch({ type: 'namesEnd', channel: p[1] });
+        return;
+      case '324':
+        dispatch({ type: 'modeIs', channel: p[1], modes: p[2] || '' });
+        return;
+      case '315': {
+        const mask = p[1] || '';
+        if (mask && !isChannelName(mask)) dispatch({ type: 'whoEnd', mask: mask === '0' ? '*' : mask, seen: whoSeen });
+        whoSeen = [];
+        return;
+      }
+      case '352': {
+        const flags = p[6] || '';
+        if (p[5]) whoSeen.push(p[5]);
+        dispatch({
+          type: 'who',
+          channel: isChannelName(p[1]) ? p[1] : null,
+          nick: p[5],
+          away: flags.startsWith('G'),
+          op: flags.includes('@'),
+        });
+        return;
+      }
+      case '321':
+        dispatch({ type: 'listStart' });
+        return;
+      case '322':
+        dispatch({ type: 'listItem', channel: p[1], users: Number(p[2]) || 0, topic: p[3] || '' });
+        return;
+      case '323':
+        dispatch({ type: 'listEnd' });
+        return;
+      case '341':
+        dispatch({ type: 'system', target: p[2], text: `Invited ${p[1]} to ${p[2]}.`, time, level: 'info' });
+        return;
+      case '301':
+        dispatch({ type: 'away', nick: p[1], message: p[2] || 'Away' });
+        return;
+      case '305':
+        dispatch({ type: 'selfAway', away: false });
+        return;
+      case '306':
+        dispatch({ type: 'selfAway', away: true, message: awayIntent || 'Away' });
+        return;
+      case '401': {
+        const nick = p[1];
+        if (nick) dispatch({ type: 'whoEnd', mask: nick, seen: [] });
+        const conv = getConversation(state, nick);
+        const text = `${nick} is not online.`;
+        if (conv && conv.type === 'dm') dispatch({ type: 'sendFailed', target: nick, reason: text, time });
+        else dispatch({ type: 'toast', text });
+        return;
+      }
+      case '404':
+        dispatch({ type: 'sendFailed', target: p[1], reason: `Your message could not be sent to ${p[1]}.`, time });
+        return;
+      case '442':
+        if (history.error(p[1], 'not on channel')) return;
+        dispatch({ type: 'toast', text: `You are not in ${p[1]}.` });
+        return;
+      case '443':
+        dispatch({ type: 'toast', text: `${p[1]} is already in ${p[2]}.`, level: 'info' });
+        return;
+      case '482':
+        onOpError(p[1]);
+        return;
+      case '400':
+      case '421':
+        if ((p[1] || '').toUpperCase() === 'CHATHISTORY') history.error(null, p[p.length - 1]);
+        return;
+      case '417':
+        dispatch({ type: 'toast', text: 'That message was too long for the server.' });
+        return;
+      default:
+        if (CHANNEL_ERRORS[msg.command]) {
+          if (msg.command === '403' && history.error(p[1], 'no such channel')) return;
+          pendingFocus.delete(casefold(p[1] || ''));
+          pendingPrivate.delete(casefold(p[1] || ''));
+          dispatch({ type: 'toast', text: CHANNEL_ERRORS[msg.command](p[1]) });
+        }
+    }
+  }
+
+  // ------------------------------------------------------------ public API
+
+  function ready() {
+    return phase === 'ready';
+  }
+
+  function requireReady() {
+    if (ready()) return true;
+    dispatch({ type: 'toast', text: MESSAGES.notConnected });
+    return false;
+  }
+
+  function requireTags() {
+    if (hasCap('message-tags')) return true;
+    dispatch({ type: 'toast', text: MESSAGES.noTags });
+    return false;
+  }
+
+  function selfSender() {
+    return { account: state.self.account, nick: state.self.nick };
+  }
+
+  const api = {
+    state,
+    config,
+
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+
+    /** Start a sign-in. Returns false (and sets an error) when blocked up front. */
+    signIn(account, password) {
+      const acct = String(account || '').trim();
+      if (!acct || !password) {
+        dispatch({ type: 'connection', status: 'failed', error: 'Enter your account name and password.' });
+        return false;
+      }
+      let url;
+      try {
+        url = resolveIrcUrl(config.ircUrl, location);
+      } catch (e) {
+        dispatch({ type: 'connection', status: 'failed', error: String(e.message || e) });
+        return false;
+      }
+      if (!credentialsAllowed(url, config.allowInsecure)) {
+        dispatch({ type: 'connection', status: 'failed', error: MESSAGES.insecure });
+        return false;
+      }
+      clearTimers();
+      dropSocket();
+      dispatch({ type: 'reset' });
+      creds = { account: acct, password: String(password) };
+      intentionalClose = false;
+      reconnectAttempt = 0;
+      awayIntent = null;
+      rejoin = [];
+      dispatch({ type: 'signedIn', nick: sanitizeNick(acct), account: acct });
+      dispatch({ type: 'connection', status: 'connecting' });
+      connect();
+      return true;
+    },
+
+    signOut() {
+      intentionalClose = true;
+      creds = null;
+      clearTimers();
+      if (socket && open) {
+        try {
+          socket.send('QUIT :Signed out');
+        } catch {
+          // ignore
+        }
+      }
+      dropSocket();
+      phase = 'idle';
+      dispatch({ type: 'reset' });
+      dispatch({ type: 'connection', status: 'idle' });
+    },
+
+    /** True while credentials are held in memory (for tests and diagnostics). */
+    hasCredentials() {
+      return creds !== null;
+    },
+
+    caps() {
+      return [...enabled];
+    },
+
+    isReady: ready,
+
+    setActive(name) {
+      dispatch({ type: 'setActive', name });
+    },
+
+    /**
+     * Send composer text to a conversation. Returns the number of lines queued.
+     * With `replyTo` (a msgid) every line is a thread reply.
+     */
+    sendMessage(target, text, { replyTo = null } = {}) {
+      if (!target) return 0;
+      if (!requireReady()) return 0;
+      if (replyTo && !requireTags()) return 0;
+      const nick = selfNick();
+      const parts = outgoingMessages(text, maxMessageBytes({ nick, user: nick, target }));
+      const echo = hasCap('echo-message');
+      const tags = replyTo ? { [TAGS.reply]: replyTo } : null;
+      for (const part of parts) {
+        localSeq += 1;
+        dispatch({ type: 'localEcho', id: `local-${localSeq}`, target, text: part, time: now(), pending: echo, replyTo });
+        sendLine(serializeLine('PRIVMSG', [target, part], tags, { trailing: true }));
+      }
+      return parts.length;
+    },
+
+    /** Post an uploaded file: a PRIVMSG whose text is `url`, tagged with the file id. */
+    sendFile(target, file, url, { replyTo = null } = {}) {
+      if (!target || !file || !file.id) return false;
+      if (!requireReady() || !requireTags()) return false;
+      const tags = { [TAGS.file]: file.id };
+      if (replyTo) tags[TAGS.reply] = replyTo;
+      localSeq += 1;
+      dispatch({
+        type: 'localEcho',
+        id: `local-${localSeq}`,
+        target,
+        text: url,
+        time: now(),
+        pending: hasCap('echo-message'),
+        replyTo,
+        file,
+        fileId: file.id,
+      });
+      sendLine(serializeLine('PRIVMSG', [target, url], tags, { trailing: true }));
+      return true;
+    },
+
+    /** Add (or with `remove`, take back) a reaction to `msgid`. */
+    react(target, msgid, reaction, { remove = false } = {}) {
+      if (!target || !msgid || !reaction) return false;
+      if (byteLength(reaction) > MAX_REACTION_BYTES) return false;
+      if (!requireReady() || !requireTags()) return false;
+      const tags = remove ? { [TAGS.unreact]: reaction, [TAGS.reply]: msgid } : { [TAGS.react]: reaction, [TAGS.reply]: msgid };
+      dispatch({ type: 'reaction', target, msgid, reaction, account: state.self.account || state.self.nick, remove });
+      sendLine(serializeLine('TAGMSG', [target], tags));
+      return true;
+    },
+
+    /** Replace the text of our own message. Multi-line text is joined. */
+    editMessage(target, msgid, text) {
+      const lines = composerLines(text);
+      if (!target || !msgid || !lines.length) return false;
+      if (!requireReady() || !requireTags()) return false;
+      const nick = selfNick();
+      const body = splitByBytes(lines.join(' '), maxMessageBytes({ nick, user: nick, target }))[0];
+      const action = { type: 'edit', target, msgid, text: body, ...selfSender() };
+      dispatch(action);
+      if (!action.result) return false;
+      sendLine(serializeLine('PRIVMSG', [target, body], { [TAGS.edit]: msgid }, { trailing: true }));
+      return true;
+    },
+
+    /** Delete our own message. */
+    deleteMessage(target, msgid) {
+      if (!target || !msgid) return false;
+      if (!requireReady() || !requireTags()) return false;
+      const action = { type: 'delete', target, msgid, ...selfSender() };
+      dispatch(action);
+      if (!action.result) return false;
+      sendLine(serializeLine('TAGMSG', [target], { [TAGS.del]: msgid }));
+      return true;
+    },
+
+    /** Apply a reducer action (used by features.js for sidecar data). */
+    apply(action) {
+      dispatch(action);
+      return action.result;
+    },
+
+    hasCap,
+
+    join(input, { focus = true, isPrivate = false } = {}) {
+      const name = normalizeChannelName(input, Number(isupport.CHANNELLEN) || 50);
+      if (!name) {
+        dispatch({ type: 'toast', text: 'Enter a channel name.' });
+        return null;
+      }
+      if (!requireReady()) return null;
+      const key = casefold(name);
+      const conv = getConversation(state, name);
+      if (conv && conv.joined) {
+        if (focus) dispatch({ type: 'setActive', name });
+        if (isPrivate) {
+          opAction.set(key, 'mode');
+          sendLine(serializeLine('MODE', [conv.name, '+i']));
+        }
+        return name;
+      }
+      if (focus) pendingFocus.add(key);
+      if (isPrivate) pendingPrivate.add(key);
+      sendLine(serializeLine('JOIN', [name]));
+      return name;
+    },
+
+    createChannel(input, { isPrivate = false } = {}) {
+      return api.join(input, { focus: true, isPrivate });
+    },
+
+    leave(name) {
+      const conv = getConversation(state, name);
+      if (!conv) return;
+      if (conv.type === 'channel' && conv.joined && ready()) {
+        sendLine(serializeLine('PART', [conv.name]));
+      } else {
+        if (conv.type === 'channel') memory.remove(state.self.account, conv.name);
+        dispatch({ type: 'closeConversation', name: conv.name });
+      }
+    },
+
+    setTopic(channel, topic) {
+      if (!requireReady()) return;
+      const clean = stripControls(String(topic || '').replace(/[\r\n]+/g, ' ')).trim();
+      opAction.set(casefold(channel), 'topic');
+      sendLine(serializeLine('TOPIC', [channel, clean], null, { trailing: true }));
+    },
+
+    invite(nick, channel) {
+      const n = String(nick || '').trim().replace(/^@/, '');
+      if (!isValidNick(n, Number(isupport.NICKLEN) || 50)) {
+        dispatch({ type: 'toast', text: 'Enter a valid nickname to invite.' });
+        return false;
+      }
+      if (!requireReady()) return false;
+      opAction.set(casefold(channel), 'invite');
+      sendLine(serializeLine('INVITE', [n, channel]));
+      return true;
+    },
+
+    acceptInvite(id) {
+      const inv = state.invites.find((i) => i.id === id);
+      if (!inv) return;
+      dispatch({ type: 'dismissInvite', id });
+      api.join(inv.channel, { focus: true });
+    },
+
+    dismissInvite(id) {
+      dispatch({ type: 'dismissInvite', id });
+    },
+
+    openDm(nick) {
+      const n = String(nick || '').trim().replace(/^@/, '');
+      if (!isValidNick(n, Number(isupport.NICKLEN) || 50)) {
+        dispatch({ type: 'toast', text: 'Enter a valid nickname.' });
+        return null;
+      }
+      dispatch({ type: 'openDm', nick: n });
+      if (ready()) sendBackground(serializeLine('WHO', [n]));
+      return n;
+    },
+
+    /** Ask who is online, so DM presence is right without a shared channel. */
+    refreshPresence() {
+      if (ready()) sendBackground(serializeLine('WHO', ['*']));
+    },
+
+    /** True while something the user sent is still waiting to go out. */
+    hasUnsent() {
+      return pacer.pendingForeground() > 0;
+    },
+
+    listChannels() {
+      if (!requireReady()) return;
+      dispatch({ type: 'listStart' });
+      sendLine('LIST');
+    },
+
+    /** Request the page before the oldest loaded message. Returns true when a request was queued. */
+    loadOlder(name) {
+      const conv = getConversation(state, name);
+      if (!conv || conv.type !== 'channel' || !conv.joined || !ready()) return false;
+      if (conv.log.reachedStart || !canHistory() || history.isLoading(conv.name)) return false;
+      const selector = oldestSelector(conv.log);
+      const queued = selector
+        ? history.request({ target: conv.name, kind: 'before', selector, limit: HISTORY_PAGE })
+        : history.request({ target: conv.name, kind: 'latest', limit: HISTORY_PAGE });
+      if (queued && selector) dispatch({ type: 'historyLoading', target: conv.name });
+      return queued;
+    },
+
+    canLoadOlder(name) {
+      const conv = getConversation(state, name);
+      return Boolean(conv && conv.type === 'channel' && conv.joined && !conv.log.reachedStart && canHistory());
+    },
+
+    /** setAway("lunch") marks away; setAway(null) returns. */
+    setAway(message) {
+      if (!requireReady()) return;
+      if (message == null || message === false) {
+        awayIntent = null;
+        sendLine('AWAY');
+        return;
+      }
+      const text = stripControls(String(message)).trim() || 'Away';
+      awayIntent = text;
+      sendLine(serializeLine('AWAY', [text], null, { trailing: true }));
+    },
+
+    dismissToast(id) {
+      dispatch({ type: 'dismissToast', id });
+    },
+
+    toast(text, level = 'error') {
+      dispatch({ type: 'toast', text, level });
+    },
+
+    /** Reconnect now instead of waiting for the backoff timer. */
+    reconnectNow() {
+      if (!creds || phase !== 'idle' || reconnectTimer === null) return;
+      timers.clearTimeout(reconnectTimer);
+      connect();
+    },
+  };
+
+  // Not part of the public surface, but handy in tests.
+  Object.defineProperty(api, '_debug', {
+    value: { pacer, history, get phase() { return phase; }, get retryNick() { return retryNick; }, WANTED_CAPS },
+  });
+
+  return api;
+}

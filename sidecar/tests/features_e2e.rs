@@ -1,0 +1,685 @@
+//! End to end for slices 5-9 over real TCP HTTP: unread markers, activity,
+//! search, files, edits and deletes, pins, saves, and persistence across a
+//! restart.
+
+use std::io::Write;
+use std::net::SocketAddr;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+use std::time::Duration;
+
+use ircd_history::{start, Config};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const ACCOUNTS: &str = "\
+[[accounts]]
+name = \"alice\"
+password = \"alice-pass\"
+
+[[accounts]]
+name = \"bob\"
+password = \"bob-pass\"
+
+[[accounts]]
+name = \"carol\"
+password = \"carol-pass\"
+";
+
+/// Upload cap for this test, small so the 413 case is cheap.
+const CAP: usize = 4096;
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR fake image body";
+
+fn record(msgid: &str, command: &str, nick: &str, target: &str, text: &str, tags: Value) -> Value {
+    let target_account = if target.starts_with('#') {
+        Value::Null
+    } else {
+        Value::from(target)
+    };
+    json!({
+        "v": 1,
+        "ts": "2026-12-28T15:04:05.123Z",
+        "msgid": msgid,
+        "command": command,
+        "prefix": format!("{nick}!{nick}@dsc.local"),
+        "account": nick,
+        "target": target,
+        "target_account": target_account,
+        "text": text,
+        "tags": tags,
+    })
+}
+
+fn append(log: &Path, records: &[Value]) {
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(log)
+        .unwrap();
+    for r in records {
+        let mut line = r.to_string();
+        line.push('\n');
+        f.write_all(line.as_bytes()).unwrap();
+    }
+}
+
+/// Percent-encode a query value.
+fn enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+struct Resp {
+    status: u16,
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Resp {
+    fn json(&self) -> Value {
+        if self.body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+        }
+    }
+
+    fn header(&self, name: &str) -> Option<String> {
+        self.head.split("\r\n").skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_string())
+        })
+    }
+}
+
+/// Minimal HTTP/1.1 client: one request per connection, any body.
+async fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Resp {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(ct) = content_type {
+        head.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if let Some(t) = token {
+        head.push_str(&format!("Authorization: Bearer {t}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await.unwrap();
+    // The server may answer (413) and close before reading everything.
+    let _ = stream.write_all(body).await;
+    let mut raw = Vec::new();
+    if let Err(e) = stream.read_to_end(&mut raw).await {
+        assert!(!raw.is_empty(), "no response: {e}");
+    }
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("response has a header block");
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let mut payload = raw[split + 4..].to_vec();
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .expect("status code");
+    if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        payload = dechunk(&payload);
+    }
+    Resp {
+        status,
+        head,
+        body: payload,
+    }
+}
+
+fn dechunk(mut data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let Some(eol) = data.windows(2).position(|w| w == b"\r\n") else {
+            return out;
+        };
+        let size_txt = String::from_utf8_lossy(&data[..eol]).to_string();
+        let size = usize::from_str_radix(size_txt.split(';').next().unwrap().trim(), 16).unwrap();
+        if size == 0 {
+            return out;
+        }
+        let start = eol + 2;
+        out.extend_from_slice(&data[start..start + size]);
+        data = &data[start + size + 2..];
+    }
+}
+
+async fn get(addr: SocketAddr, path: &str, token: &str) -> (u16, Value) {
+    let r = request(addr, "GET", path, Some(token), None, b"").await;
+    (r.status, r.json())
+}
+
+async fn send(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let bytes = body.map(|b| b.to_string()).unwrap_or_default();
+    let ct = (!bytes.is_empty()).then_some("application/json");
+    let r = request(addr, method, path, Some(token), ct, bytes.as_bytes()).await;
+    (r.status, r.json())
+}
+
+async fn login(addr: SocketAddr, account: &str) -> String {
+    let body = json!({"account": account, "password": format!("{account}-pass")}).to_string();
+    let r = request(
+        addr,
+        "POST",
+        "/v1/session",
+        None,
+        Some("application/json"),
+        body.as_bytes(),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    r.json()["token"].as_str().unwrap().to_string()
+}
+
+/// Poll `path` as `token` until `pred` holds on the body.
+async fn eventually(
+    addr: SocketAddr,
+    path: &str,
+    token: &str,
+    pred: impl Fn(&Value) -> bool,
+) -> Value {
+    for _ in 0..250 {
+        let (status, body) = get(addr, path, token).await;
+        if status == 200 && pred(&body) {
+            return body;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("condition on {path} never held");
+}
+
+fn conv<'a>(unread: &'a Value, name: &str) -> &'a Value {
+    unread["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["conv"] == name)
+        .unwrap_or_else(|| panic!("{name} not in {unread}"))
+}
+
+fn hit_ids(search: &Value) -> Vec<String> {
+    search["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["message"]["msgid"].as_str().unwrap().to_string())
+        .collect()
+}
+
+async fn search(addr: SocketAddr, token: &str, q: &str) -> (u16, Value) {
+    get(addr, &format!("/v1/search?q={}", enc(q)), token).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn org_chat_features_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let accounts = dir.path().join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\nmax_upload_bytes = {CAP}\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+    ))
+    .unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+
+    append(
+        &log,
+        &[
+            record("j1", "JOIN", "alice", "#lab", "", json!({})),
+            record("j2", "JOIN", "bob", "#lab", "", json!({})),
+            record(
+                "c1",
+                "PRIVMSG",
+                "alice",
+                "#lab",
+                "deploy the build today",
+                json!({}),
+            ),
+            record(
+                "c2",
+                "PRIVMSG",
+                "bob",
+                "#lab",
+                "@alice can you review?",
+                json!({}),
+            ),
+            record(
+                "c3",
+                "PRIVMSG",
+                "bob",
+                "#lab",
+                "on it",
+                json!({"+draft/reply": "c1"}),
+            ),
+            record(
+                "r1",
+                "TAGMSG",
+                "bob",
+                "#lab",
+                "",
+                json!({"+draft/react": "🎉", "+draft/reply": "c1"}),
+            ),
+            record(
+                "d1",
+                "PRIVMSG",
+                "bob",
+                "alice",
+                "secret launch codes",
+                json!({}),
+            ),
+        ],
+    );
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    let carol = login(addr, "carol").await;
+
+    // ---- Activity: mention, reply, reaction.
+    let feed = eventually(addr, "/v1/activity", &alice, |b| {
+        b["items"].as_array().map(Vec::len) == Some(3)
+    })
+    .await;
+    let kinds: Vec<(String, String, String)> = feed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["kind"].as_str().unwrap().to_string(),
+                i["actor"].as_str().unwrap().to_string(),
+                i["msgid"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("reaction".into(), "bob".into(), "c1".into()),
+            ("reply".into(), "bob".into(), "c3".into()),
+            ("mention".into(), "bob".into(), "c2".into()),
+        ]
+    );
+    assert_eq!(feed["items"][0]["reaction"], "🎉");
+    assert_eq!(feed["items"][2]["conv"], "#lab");
+    assert_eq!(feed["unread"], 3);
+    let (s, _) = send(addr, "POST", "/v1/activity/read", &alice, None).await;
+    assert_eq!(s, 204);
+    let (_, feed) = get(addr, "/v1/activity", &alice).await;
+    assert_eq!(feed["unread"], 0);
+    let (_, feed) = get(addr, "/v1/activity", &carol).await;
+    assert!(feed["items"].as_array().unwrap().is_empty());
+
+    // ---- Directory.
+    let (_, people) = get(addr, "/v1/people", &carol).await;
+    assert_eq!(people, json!({"people": ["alice", "bob", "carol"]}));
+    let (_, chans) = get(addr, "/v1/channels", &bob).await;
+    assert_eq!(chans, json!({"channels": ["#lab"]}));
+
+    // ---- Search.
+    eventually(addr, "/v1/search?q=secret", &alice, |b| {
+        hit_ids(b) == ["d1"]
+    })
+    .await;
+    let (s, b) = search(addr, &alice, "build").await;
+    assert_eq!(s, 200);
+    assert_eq!(hit_ids(&b), ["c1"]);
+    assert_eq!(b["results"][0]["conv"], "#lab");
+    let (_, b) = search(addr, &alice, "secret").await;
+    assert_eq!(b["results"][0]["conv"], "@bob");
+    let (_, b) = search(addr, &alice, "from:@bob in:#lab").await;
+    assert_eq!(hit_ids(&b), ["c3", "c2"]);
+    let (_, b) = search(addr, &alice, "\"launch codes\" in:@bob on:2026-12-28").await;
+    assert_eq!(hit_ids(&b), ["d1"]);
+    let (_, b) = search(addr, &alice, "build before:2026-12-28").await;
+    assert!(hit_ids(&b).is_empty());
+    let (_, b) = search(addr, &alice, "build after:2026-12-27").await;
+    assert_eq!(hit_ids(&b), ["c1"]);
+    let (_, b) = search(addr, &alice, "NEAR( \"unbalanced OR *").await;
+    assert!(
+        b["results"].is_array(),
+        "FTS syntax in the query cannot error"
+    );
+    for q in ["secret", "launch", "build", "in:@alice"] {
+        let (s, b) = search(addr, &carol, q).await;
+        assert_eq!(s, 200);
+        assert!(hit_ids(&b).is_empty(), "carol sees nothing for {q}: {b}");
+    }
+    assert_eq!(search(addr, &alice, "on:2026-02-30").await.0, 400);
+    assert_eq!(get(addr, "/v1/search?q=", &alice).await.0, 400);
+    assert_eq!(search(addr, &carol, "x in:#lab").await.0, 404);
+
+    // ---- Jump to a search hit.
+    let (s, ctx) = get(addr, "/v1/messages/c2/context?limit=1", &alice).await;
+    assert_eq!(s, 200);
+    assert_eq!(ctx["conv"], "#lab");
+    let around: Vec<&str> = ctx["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["msgid"].as_str().unwrap())
+        .collect();
+    assert_eq!(around, ["c1", "c2", "c3"]);
+    assert_eq!(get(addr, "/v1/messages/d1/context", &carol).await.0, 404);
+
+    // ---- Files.
+    let up = request(
+        addr,
+        "POST",
+        "/v1/files?conv=%23lab&name=..%2Fplan.png",
+        Some(&alice),
+        Some("application/octet-stream"),
+        PNG,
+    )
+    .await;
+    assert_eq!(up.status, 201);
+    let file = up.json();
+    assert_eq!(file["name"], "plan.png");
+    assert_eq!(file["mime"], "image/png");
+    assert_eq!(file["uploader"], "alice");
+    let file_id = file["id"].as_str().unwrap().to_string();
+    let url = file["url"].as_str().unwrap().to_string();
+    let fetched = request(addr, "GET", &url, Some(&bob), None, b"").await;
+    assert_eq!(fetched.status, 200);
+    assert_eq!(fetched.body, PNG);
+    assert_eq!(
+        fetched.header("x-content-type-options").as_deref(),
+        Some("nosniff")
+    );
+    assert_eq!(
+        fetched.header("content-security-policy").as_deref(),
+        Some("sandbox")
+    );
+    assert!(fetched
+        .header("content-disposition")
+        .unwrap()
+        .starts_with("inline"));
+    assert_eq!(get(addr, &url, &carol).await.0, 404);
+    let carol_up = request(
+        addr,
+        "POST",
+        "/v1/files?conv=%23lab",
+        Some(&carol),
+        None,
+        PNG,
+    )
+    .await;
+    assert_eq!(carol_up.status, 404);
+    let too_big = request(
+        addr,
+        "POST",
+        "/v1/files?conv=%23lab&name=big.bin",
+        Some(&alice),
+        Some("application/octet-stream"),
+        &vec![0u8; CAP + 1],
+    )
+    .await;
+    assert_eq!(too_big.status, 413);
+    let (s, list) = get(addr, "/v1/files?conv=%23lab", &bob).await;
+    assert_eq!(s, 200);
+    assert_eq!(list["files"].as_array().unwrap().len(), 1);
+    append(
+        &log,
+        &[record(
+            "f1",
+            "PRIVMSG",
+            "alice",
+            "#lab",
+            &url,
+            json!({"+dsc/file": file_id.as_str()}),
+        )],
+    );
+    eventually(addr, "/v1/messages?conv=%23lab", &bob, |b| {
+        b["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["msgid"] == "f1" && m["file"]["id"] == file_id.as_str())
+    })
+    .await;
+
+    // ---- Edit and delete: authors only.
+    append(
+        &log,
+        &[
+            record(
+                "e1",
+                "PRIVMSG",
+                "bob",
+                "#lab",
+                "hijacked",
+                json!({"+dsc/edit": "c1"}),
+            ),
+            record(
+                "e2",
+                "PRIVMSG",
+                "alice",
+                "#lab",
+                "deploy the build tomorrow",
+                json!({"+dsc/edit": "c1"}),
+            ),
+            record(
+                "x1",
+                "TAGMSG",
+                "alice",
+                "bob",
+                "",
+                json!({"+dsc/delete": "d1"}),
+            ),
+            record(
+                "x2",
+                "TAGMSG",
+                "bob",
+                "#lab",
+                "",
+                json!({"+dsc/delete": "c1"}),
+            ),
+            record(
+                "x3",
+                "TAGMSG",
+                "bob",
+                "alice",
+                "",
+                json!({"+dsc/delete": "d1"}),
+            ),
+        ],
+    );
+    let tags = eventually(addr, "/v1/channels/%23lab/tags?msgids=c1", &bob, |b| {
+        b["messages"][0]["edited"] == true
+    })
+    .await;
+    assert_eq!(tags["messages"][0]["text"], "deploy the build tomorrow");
+    assert_eq!(
+        tags["messages"][0]["deleted"], false,
+        "bob cannot delete alice's message"
+    );
+    eventually(addr, "/v1/messages?conv=%40alice", &bob, |b| {
+        b["messages"][0]["deleted"] == true
+    })
+    .await;
+    let (_, b) = get(addr, "/v1/messages?conv=%40bob", &alice).await;
+    assert_eq!(b["messages"][0]["text"], "");
+    assert!(hit_ids(&search(addr, &alice, "secret").await.1).is_empty());
+    assert_eq!(hit_ids(&search(addr, &alice, "tomorrow").await.1), ["c1"]);
+    assert!(hit_ids(&search(addr, &alice, "hijacked").await.1).is_empty());
+    let (_, b) = get(addr, "/v1/messages?conv=%23lab", &alice).await;
+    let lab_ids: Vec<&str> = b["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["msgid"].as_str().unwrap())
+        .collect();
+    assert_eq!(lab_ids, ["c1", "c2", "c3", "f1"], "edits are not messages");
+    assert!(!b.to_string().contains("hijacked"));
+
+    // ---- Pins and saves.
+    assert_eq!(send(addr, "PUT", "/v1/pins/c1", &bob, None).await.0, 200);
+    assert_eq!(send(addr, "PUT", "/v1/pins/c1", &carol, None).await.0, 404);
+    let (s, pins) = get(addr, "/v1/pins?conv=%23lab", &alice).await;
+    assert_eq!(s, 200);
+    assert_eq!(pins["pins"][0]["message"]["msgid"], "c1");
+    assert_eq!(pins["pins"][0]["pinned_by"], "bob");
+    let (s, saved) = send(
+        addr,
+        "PUT",
+        "/v1/saves/c2",
+        &alice,
+        Some(json!({"done": false})),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(saved["done"], false);
+    assert_eq!(send(addr, "PUT", "/v1/saves/d1", &carol, None).await.0, 404);
+
+    // ---- Unread, read, mark unread.
+    append(
+        &log,
+        &[
+            record("c4", "PRIVMSG", "bob", "#lab", "@alice ping", json!({})),
+            record("d2", "PRIVMSG", "bob", "alice", "you there?", json!({})),
+        ],
+    );
+    let unread = eventually(addr, "/v1/unread", &alice, |b| {
+        b["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["conv"] == "@bob" && c["unread"] == 1)
+    })
+    .await;
+    // alice's own f1 moved her marker past c2 and c3.
+    assert_eq!(
+        conv(&unread, "#lab"),
+        &json!({"conv": "#lab", "unread": 1, "mentions": 1, "last_read": "f1"})
+    );
+    let at_c4 = json!({"conv": "#lab", "msgid": "c4"});
+    let (s, r) = send(addr, "POST", "/v1/read", &alice, Some(at_c4.clone())).await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        (r["unread"].as_i64(), r["mentions"].as_i64()),
+        (Some(0), Some(0))
+    );
+    let (_, r) = send(
+        addr,
+        "POST",
+        "/v1/read",
+        &alice,
+        Some(json!({"conv": "@bob"})),
+    )
+    .await;
+    assert_eq!(r["unread"], 0);
+    let (s, r) = send(addr, "POST", "/v1/unread", &alice, Some(at_c4)).await;
+    assert_eq!(s, 200);
+    assert_eq!(r["unread"], 1);
+    assert_eq!(r["last_read"], "f1");
+    let (s, _) = send(
+        addr,
+        "POST",
+        "/v1/read",
+        &carol,
+        Some(json!({"conv": "#lab"})),
+    )
+    .await;
+    assert_eq!(s, 404);
+    let (_, carol_unread) = get(addr, "/v1/unread", &carol).await;
+    assert!(carol_unread["conversations"].as_array().unwrap().is_empty());
+
+    // ---- Restart: everything above persists.
+    running.stop().await.unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    let carol = login(addr, "carol").await;
+
+    let (_, unread) = get(addr, "/v1/unread", &alice).await;
+    assert_eq!(conv(&unread, "#lab")["unread"], 1);
+    assert_eq!(conv(&unread, "#lab")["mentions"], 1);
+    assert_eq!(conv(&unread, "@bob")["unread"], 0);
+    let (_, feed) = get(addr, "/v1/activity", &alice).await;
+    assert_eq!(feed["items"][0]["msgid"], "c4");
+    assert_eq!(feed["unread"], 1);
+    assert_eq!(hit_ids(&search(addr, &alice, "tomorrow").await.1), ["c1"]);
+    assert!(hit_ids(&search(addr, &alice, "secret").await.1).is_empty());
+    let fetched = request(addr, "GET", &url, Some(&bob), None, b"").await;
+    assert_eq!(fetched.body, PNG);
+    assert_eq!(get(addr, &url, &carol).await.0, 404);
+    let (_, tags) = get(addr, "/v1/channels/%23lab/tags?msgids=c1,f1", &bob).await;
+    assert_eq!(tags["messages"][0]["edited"], true);
+    assert_eq!(tags["messages"][0]["pinned"], true);
+    assert_eq!(tags["messages"][1]["file"]["id"], file_id.as_str());
+    let (_, pins) = get(addr, "/v1/pins?conv=%23lab", &bob).await;
+    assert_eq!(pins["pins"].as_array().unwrap().len(), 1);
+    let (_, saves) = get(addr, "/v1/saves", &alice).await;
+    assert_eq!(saves["saves"][0]["message"]["msgid"], "c2");
+    assert_eq!(saves["saves"][0]["conv"], "#lab");
+
+    // A delete of a pinned message clears the pin.
+    append(
+        &log,
+        &[record(
+            "x4",
+            "TAGMSG",
+            "alice",
+            "#lab",
+            "",
+            json!({"+dsc/delete": "c1"}),
+        )],
+    );
+    eventually(addr, "/v1/pins?conv=%23lab", &bob, |b| {
+        b["pins"].as_array().map(Vec::is_empty) == Some(true)
+    })
+    .await;
+
+    // The uploader deletes the file; it is gone for everyone.
+    assert_eq!(send(addr, "DELETE", &url, &bob, None).await.0, 403);
+    assert_eq!(send(addr, "DELETE", &url, &alice, None).await.0, 204);
+    assert_eq!(get(addr, &url, &bob).await.0, 404);
+
+    running.stop().await.unwrap();
+
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let files = dir.path().join("history").join("files");
+    assert_eq!(mode(&files), 0o700);
+    assert_eq!(std::fs::read_dir(&files).unwrap().count(), 0);
+}

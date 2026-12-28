@@ -1,0 +1,179 @@
+# ircd-chat
+
+A privately run, Slack-like web chat client for [dsc-ircd](https://github.com/decisionsciencecorp/ircd). It speaks
+IRC over a secure WebSocket: no framework, no bundler, no npm dependencies.
+
+This tree lives in [ircd-org](https://github.com/decisionsciencecorp/ircd-org) under `web/`. The pages are static files. Any HTTP server, including a multihost site, can serve `public/` if `/config.json` names the IRC WebSocket and the sidecar API. Install shapes are in the parent [INSTALL](../docs/INSTALL.md) guide.
+
+```
+browser ──https/wss──▶ gateway (Python stdlib) ──wss──▶ dsc-ircd
+                          │
+                          └──http(s)──▶ optional sidecar (/api/*)
+```
+
+## What works (slices 1–9)
+
+- **Sign in**: account and password, SASL PLAIN, `CAP LS 302`, and requests only
+  for the caps the server advertises (`sasl message-tags server-time account-tag
+  batch away-notify draft/chathistory echo-message`). The password stays in
+  memory only. A reload returns to the login screen. Credentials are refused over
+  `ws:` unless `allowInsecure` is set. After an unexpected drop the client
+  reconnects with backoff.
+- **Shell**: rail (Home, DMs), sidebar (channels, DMs, you), conversation pane
+  (name, topic, member count, messages, composer), collapsible member list,
+  browse channels (LIST), create channel (with Private = `+i`, shown with a lock),
+  invite and accept, edit topic (a 482 reply is shown as a readable error), leave.
+  Default channels and channels you joined before are joined on sign-in.
+- **Messages**: Enter sends and Shift+Enter adds a newline. Each line is sent as
+  its own PRIVMSG with control characters stripped, and long lines are split by
+  bytes. URLs are linkified safely. Consecutive messages are grouped, with
+  timestamps and day separators. Rendering uses `textContent` only.
+- **@mentions**: typing `@` opens a member picker (arrows, Enter/Tab, Escape).
+  Mentions are highlighted, more strongly when they mention you.
+- **Echo, history, DMs, away**: local echo is reconciled with `echo-message`
+  when the server offers it. History comes from `CHATHISTORY LATEST`, and
+  scrolling up runs `BEFORE`. Requests are serialized and batched, deduped by
+  msgid, and the scroll position is kept. DMs work with "not online" for 401.
+  Away status covers your own (305/306) and others (away-notify and WHO
+  `G`/`H`).
+- **Outbound pacing** at 24 lines / 10 s, below ircd's default flood limit of 30 / 10 s.
+
+### With the history sidecar (slices 5–9)
+
+When the gateway runs with `--api-upstream` (the
+[ircd-history](../sidecar) sidecar), `/config.json` reports
+`"apiEnabled": true` and the client adds the features below. After the IRC
+sign-in it opens a sidecar session (`POST /v1/session`). The bearer token is
+held in memory only, never in storage or a URL. On a 401 the client signs in
+again once, and sign-out (or closing the page) revokes it with
+`DELETE /v1/session`. If the sidecar is down, a notice is shown and chat keeps
+working. The client retries every 30 s.
+
+- **DMs, threads, reactions (5)**: DM list from `/v1/dms`; the New DM picker
+  lists `/v1/people` (offline people included); a DM to an unknown name is
+  dropped from the sidebar when you leave it. DM history loads and pages from
+  the sidecar. Channels you belong to are rejoined from `/v1/channels`.
+  Channel history is decorated with sidecar tag info (fetched in chunks of up
+  to 100 msgids per page). Messages have a hover/focus/tap toolbar: react,
+  reply in thread, more. Threads (`+draft/reply`) stay out of the main
+  timeline, show "N replies", and open in a right panel (full screen on
+  mobile) with their own composer and live updates. Reactions are
+  `TAGMSG +draft/react`/`+draft/unreact` with chips, counts, your own
+  highlighted, and a small picker.
+- **Unread and Activity (6)**: badges from `/v1/unread`, live bumps, and a
+  30 s reconciliation. Opening a conversation marks it read (`POST /v1/read`)
+  and shows a "New messages" divider. "Mark unread" sticks until you leave the
+  conversation. The Activity rail item (with a badge) lists mentions, replies,
+  and reactions, with paging. Clicking one jumps to the message (or opens its
+  thread). Opening the pane marks Activity read.
+- **Search (7)**: top-bar search (an icon on mobile) with hints for `in:`,
+  `from:`, `on:`, `before:`, `after:`. Results show author, conversation, time,
+  and highlighted matches, with "Load more". Errors are shown plainly. Clicking
+  a result jumps to it and highlights it, loading `/v1/messages/{msgid}/context`
+  when it is not loaded ("Jump to latest" returns). Thread replies open their
+  thread.
+- **Files (8)**: attach button, drag and drop, and pasted images. Files are
+  uploaded with `POST /v1/files`, then posted as a PRIVMSG with the URL and
+  `+dsc/file=<id>`. Upload progress and a clear "too large" (413) error are
+  shown. Images (png, jpeg, gif, webp) display inline from bearer-fetched
+  `blob:` URLs, cached per file and revoked on sign-out. Other files get a card
+  with a download button. Conversations have Messages / Files / Pins tabs, and
+  the uploader can delete a file from the Files tab.
+- **Edit, delete, pins, saves (9)**: inline edit (`+dsc/edit`, shown
+  "(edited)") and delete with confirmation (`TAGMSG +dsc/delete`, then a
+  placeholder) in channels, DMs, and threads. Edits and deletes from anyone
+  but the author are ignored. Pins (`PUT`/`DELETE /v1/pins`) show a marker and
+  a Pins tab, reconciled every 15 s. "Save for later" adds to the Later rail
+  item, with done checkboxes, remove, and jump.
+
+Without the sidecar (`apiEnabled: false`) these controls are hidden and the
+shell behaves as in slice 4. Thread replies then show inline.
+
+Known limit: the client relies on ircd `[org] enabled`, which keeps
+`+dsc/edit` lines out of CHATHISTORY. Without org mode an edit line replays
+as a separate message after a reload.
+
+## Layout
+
+| Path | What |
+|------|------|
+| `public/` | Everything the browser loads. `index.html`, `css/`, `js/` |
+| `public/js/core/` | Pure modules: IRC parsing, caps, SASL, pacing, state reducer, history, messages, text. No DOM. |
+| `public/js/core/api.js` | Sidecar HTTP client: in-memory token, 401 re-login, ingest-lag retry, every route |
+| `public/js/core/features.js` | Slices 5–9 on top of the IRC controller: DMs, threads, unread, Activity, search, files, pins, saves |
+| `public/js/core/meta.js` | Message metadata: reply/react tags, reactions, edits, deletes, sidecar merges, timeline selectors |
+| `public/js/core/files.js`, `search.js` | File helpers and blob-URL cache; search hints and safe highlighting |
+| `public/js/ui/` | Thin DOM rendering and event wiring (`app.js`, `messages-view.js`, `panels.js`, `icons.js`) |
+| `gateway/gateway.py` | Static files, `/config.json`, `/irc` WebSocket proxy, `/api/` proxy |
+| `tests/*.test.mjs` | `node:test` unit and integration tests |
+| `tests/test_gateway.py` | Gateway tests (`unittest`) |
+| `tools/coverage.mjs` | Runs the JS tests with coverage and fails below 90% on `public/js/core/` |
+| `tools/e2e/shell_e2e.py` | Playwright end-to-end run against a real ircd |
+| `tools/e2e/features_e2e.py` | Playwright end-to-end run of slices 5–9 against ircd (org mode) + ircd-history |
+
+## Quick start (lab)
+
+```bash
+# 1. ircd with a WSS listener (see the ircd LAB.md on org-chat); note its cert.
+# 2. The gateway, on loopback, in front of it:
+python3 gateway/gateway.py \
+  --listen 127.0.0.1:8443 --tls-cert certs/cert.pem --tls-key certs/key.pem \
+  --irc-upstream wss://127.0.0.1:7668/ --irc-ca certs/cert.pem --irc-tls-name localhost \
+  --workspace "Org chat" --default-channel '#general'
+# 3. Open https://127.0.0.1:8443/ and sign in with an ircd [[accounts]] entry.
+```
+
+For slices 5–9, run ircd with `[org] enabled = true` and `[event_log]` on,
+start `ircd-history --config sidecar.toml` (its `event_log` is ircd's, and
+`accounts_file` may be the ircd config), and add
+`--api-upstream http://127.0.0.1:7680` to the gateway.
+
+Set ircd `[websocket] allowed_origins` to the exact page origin
+(`https://127.0.0.1:8443` above).
+
+## Runtime config
+
+The gateway serves `/config.json`:
+
+```json
+{"workspace": "Org chat", "ircUrl": "/irc", "apiUrl": "/api",
+ "defaultChannels": ["#general"], "allowInsecure": false, "apiEnabled": true}
+```
+
+`apiEnabled` is `true` when the gateway has `--api-upstream` (a boolean in a
+client config file overrides it). Only a JSON `true` turns the sidecar
+features on.
+
+`sendLimit` (optional, default 24) is how many IRC lines the client sends per
+10 seconds. Keep it below ircd's `flood_lines_per_window`. Messages go out
+ahead of background queries such as WHO and history.
+
+`ircUrl` is resolved against the page origin (`wss:` on https pages). It may
+also be an absolute `wss://` URL on another host. `apiUrl` may be a same-origin
+path such as `/api`, or an absolute `https://` URL on the sidecar host. With
+`allowInsecure: false` (the default) the client will not send SASL credentials
+over `ws:`. A static host that is not using the gateway must ship this
+`config.json` itself. If the file is missing, the client falls back to
+same-origin `/irc` and `/api` and leaves sidecar features off.
+
+## Tests
+
+See [docs/TESTING.md](docs/TESTING.md). In short:
+
+```bash
+npm test                 # or: node --test tests/*.test.mjs
+node tools/coverage.mjs  # tests + line coverage gate (90%) on public/js/core/
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+IRCD_BIN=/path/to/ircd python3 tools/e2e/shell_e2e.py --shots e2e-shots
+IRCD_BIN=/path/to/ircd IRCD_HISTORY_BIN=/path/to/ircd-history \
+  python3 tools/e2e/features_e2e.py --shots e2e-shots
+```
+
+## Deploying
+
+See [docs/DEPLOY.md](docs/DEPLOY.md): run the gateway on loopback behind nginx with TLS,
+with ircd's WSS listener as the upstream.
+
+## License
+
+See `LICENSE`, `LICENSE-AGPL-3.0`, and `LICENSE-CC-BY-SA-4.0`.

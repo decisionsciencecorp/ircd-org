@@ -1,0 +1,1241 @@
+// Sidecar-backed features layered on the IRC controller: DM history,
+// threads, reactions, unread state, Activity, search, files, edits and
+// deletes, pins, and saves.
+//
+// The IRC client stays the source of live events. This module listens to
+// it, calls the sidecar API (api.js), and writes results back through
+// client.apply(action). With no API configured (config.apiEnabled false) or
+// with the sidecar down, every feature degrades to the plain shell.
+//
+// Injected: client, api, timers {setTimeout, clearTimeout}, now(), location,
+// isVisible(), createObjectURL/revokeObjectURL. No DOM.
+
+import { errorText, INGEST_RETRY_MS } from './api.js';
+import { casefold, isChannelName } from './irc.js';
+import { convLabel, hasReacted, isAuthor, parseConvLabel, timelineItems } from './meta.js';
+import { oldestMsgid } from './messages.js';
+import { activeConversation, getConversation } from './state.js';
+import { createBlobCache, fileMessageUrl, uploadName } from './files.js';
+import { isSearchable } from './search.js';
+
+export const UNREAD_POLL_MS = 30_000;
+export const RECONCILE_MS = 15_000;
+export const READ_DELAY_MS = 800;
+export const API_RETRY_MS = 30_000;
+export const DM_PAGE = 50;
+export const SEARCH_PAGE = 20;
+export const ACTIVITY_PAGE = 30;
+export const SAVES_PAGE = 30;
+export const RECONCILE_TAGS = 200;
+export const THREAD_LIMIT = 200;
+export const CONTEXT_LIMIT = 25;
+
+export const NOTICES = {
+  down: 'History, threads, search, and files are unavailable right now. Chat still works.',
+  needsApi: 'That needs the history service, which is not available right now.',
+};
+
+export function createFeatures({
+  client,
+  api,
+  timers = { setTimeout: globalThis.setTimeout.bind(globalThis), clearTimeout: globalThis.clearTimeout.bind(globalThis) },
+  now = () => Date.now(),
+  location = globalThis.location,
+  isVisible = () => true,
+  createObjectURL = (b) => URL.createObjectURL(b),
+  revokeObjectURL = (u) => URL.revokeObjectURL(u),
+  logger = null,
+}) {
+  const state = client.state;
+  const config = client.config;
+  const enabled = Boolean(config.apiEnabled && api);
+
+  let session = 0; // bumps on stop(): late async results of an old session are dropped
+  let running = false;
+  let savesGen = 0; // a newer load or a local change drops an older list response
+  const listGen = { files: 0, pins: 0 };
+  let hasCreds = false;
+  let visible = isVisible();
+  let lastActive = null;
+  let pollTimer = null;
+  let reconcileTimer = null;
+  let retryTimer = null;
+  let activityOpen = false;
+  let searchSeq = 0;
+  let highlightSeq = 0;
+  let uploadSeq = 0;
+  let openTab = null; // {key, tab}
+  let channelsFetch = null;
+  const readTimers = new Map();
+  const memberWaits = new Map();
+  const fileIndex = new Map();
+
+  const blobs = createBlobCache({
+    fetchBlob: (id) => api.fileBlob(id),
+    createObjectURL,
+    revokeObjectURL,
+    onChange: () => mutate((s) => {
+      s.side.blobRev += 1;
+    }),
+  });
+
+  function log(...args) {
+    if (logger) logger(...args);
+  }
+
+  function mutate(fn) {
+    client.apply({ type: 'mutate', fn });
+  }
+
+  const side = () => state.side;
+  const ok = () => enabled && running && state.side.status === 'ok';
+  const self = () => ({ account: state.self.account, nick: state.self.nick });
+
+  function isPerson(name) {
+    const people = state.side.people;
+    return Boolean(people && people.some((p) => casefold(p) === casefold(name)));
+  }
+
+  /** Network failures and 5xx mean the sidecar is down; 4xx are per-request. */
+  function handleError(e, what = 'request') {
+    log(`api ${what} failed`, e && e.status, e && e.message);
+    if (!e || e.status === 0 || e.status >= 500 || e.status === 401) markDown(e);
+  }
+
+  function markDown(e) {
+    if (!running) return;
+    mutate((s) => {
+      s.side.status = 'down';
+      s.side.error = errorText(e);
+    });
+    scheduleRetry();
+  }
+
+  function scheduleRetry() {
+    if (retryTimer !== null) return;
+    const gen = session;
+    retryTimer = timers.setTimeout(() => {
+      retryTimer = null;
+      if (gen === session && running) start();
+    }, API_RETRY_MS);
+  }
+
+  function clearTimer(t) {
+    if (t !== null) timers.clearTimeout(t);
+    return null;
+  }
+
+  function stop() {
+    session += 1;
+    running = false;
+    pollTimer = clearTimer(pollTimer);
+    reconcileTimer = clearTimer(reconcileTimer);
+    retryTimer = clearTimer(retryTimer);
+    for (const t of readTimers.values()) timers.clearTimeout(t);
+    readTimers.clear();
+    memberWaits.clear();
+    channelsFetch = null;
+    fileIndex.clear();
+    blobs.revokeAll();
+    activityOpen = false;
+    openTab = null;
+    lastActive = null;
+  }
+
+  // ---------------------------------------------------------------- session
+
+  let starting = null;
+  function start() {
+    const p = startSession().finally(() => {
+      if (starting === p) starting = null;
+    });
+    starting = p;
+    return p;
+  }
+
+  async function startSession() {
+    running = true;
+    const gen = session;
+    if (state.side.status !== 'ok') {
+      mutate((s) => {
+        s.side.status = 'connecting';
+      });
+    }
+    try {
+      if (!api.hasToken()) await api.login();
+      if (gen !== session) return;
+      await loadInitial(gen);
+      if (gen !== session) return;
+      mutate((s) => {
+        s.side.status = 'ok';
+        s.side.error = null;
+      });
+      schedulePoll();
+      scheduleReconcile();
+      // Channels whose history arrived before the API session was up.
+      for (const c of state.conversations.values()) {
+        if (c.type === 'channel' && c.joined && c.log.items.length) onSelfJoin({ channel: c.name });
+      }
+      onActivated(null);
+    } catch (e) {
+      if (gen !== session) return;
+      log('api start failed', e && e.status);
+      mutate((s) => {
+        s.side.status = 'down';
+        s.side.error = errorText(e);
+      });
+      scheduleRetry();
+    }
+  }
+
+  async function loadInitial(gen) {
+    const [people, dms, channels] = await Promise.all([api.people(), api.dms(), api.channels()]);
+    if (gen !== session) return;
+    mutate((s) => {
+      s.side.people = (people?.people || []).slice();
+      s.side.members = new Set((channels?.channels || []).map(casefold));
+    });
+    for (const c of dms?.conversations || []) {
+      if (c && c.peer && !state.conversations.has(casefold(c.peer))) {
+        client.apply({ type: 'openDm', nick: c.peer, focus: false });
+      }
+    }
+    for (const name of channels?.channels || []) {
+      const conv = getConversation(state, name);
+      if (!conv || !conv.joined) client.join(name, { focus: false });
+    }
+    client.refreshPresence();
+    await refreshUnread(gen);
+    await refreshActivityCount(gen);
+  }
+
+  function schedulePoll() {
+    pollTimer = clearTimer(pollTimer);
+    const gen = session;
+    pollTimer = timers.setTimeout(async () => {
+      pollTimer = null;
+      if (gen !== session || !ok()) return;
+      try {
+        if (visible) client.refreshPresence();
+        await refreshUnread(gen);
+        await refreshActivityCount(gen);
+      } catch (e) {
+        handleError(e, 'poll');
+      }
+      if (gen === session && ok()) schedulePoll();
+    }, UNREAD_POLL_MS);
+  }
+
+  function scheduleReconcile() {
+    reconcileTimer = clearTimer(reconcileTimer);
+    const gen = session;
+    reconcileTimer = timers.setTimeout(async () => {
+      reconcileTimer = null;
+      if (gen !== session || !ok()) return;
+      await reconcileOpen();
+      if (gen === session && ok()) scheduleReconcile();
+    }, RECONCILE_MS);
+  }
+
+  async function refreshUnread(gen = session) {
+    const data = await api.unread();
+    if (gen !== session) return;
+    client.apply({ type: 'unread', entries: data?.conversations || [], replace: true, createDms: true });
+    const conv = activeConversation(state);
+    if (conv && visible && !conv.manualUnread && conv.unread > 0) {
+      snapshotDivider(conv);
+      scheduleRead(conv);
+    }
+  }
+
+  /** Remember where "New messages" goes before the unread count is cleared. */
+  function snapshotDivider(conv) {
+    if (conv.unread > 0 && !conv.divider) {
+      mutate(() => {
+        conv.divider = { lastRead: conv.lastRead, count: conv.unread };
+      });
+    }
+  }
+
+  async function refreshActivityCount(gen = session) {
+    if (activityOpen) return;
+    const data = await api.activity({ limit: 1 });
+    if (gen !== session) return;
+    mutate((s) => {
+      s.side.activityUnread = Number(data?.unread) || 0;
+    });
+  }
+
+  // ---------------------------------------------------------------- membership
+
+  function fetchChannels() {
+    if (!channelsFetch) {
+      channelsFetch = api.channels().then(
+        (data) => {
+          channelsFetch = null;
+          const set = new Set((data?.channels || []).map(casefold));
+          mutate((s) => {
+            s.side.members = set;
+          });
+          return set;
+        },
+        (e) => {
+          channelsFetch = null;
+          throw e;
+        },
+      );
+    }
+    return channelsFetch;
+  }
+
+  /**
+   * Resolve true once the sidecar has ingested our JOIN of `name`, polling
+   * GET /v1/channels briefly. Channel routes answer 403/404 before that.
+   */
+  function waitMember(name) {
+    const key = casefold(name);
+    if (state.side.members.has(key)) return Promise.resolve(true);
+    if (memberWaits.has(key)) return memberWaits.get(key);
+    const gen = session;
+    const p = (async () => {
+      for (const delay of [0, ...INGEST_RETRY_MS]) {
+        if (delay) await api.sleep(delay);
+        const conv = getConversation(state, name);
+        if (gen !== session || !conv || !conv.joined) return false;
+        const set = await fetchChannels();
+        if (set.has(key)) return true;
+      }
+      return false;
+    })()
+      .catch((e) => {
+        handleError(e, 'channels');
+        return false;
+      })
+      .finally(() => {
+        if (memberWaits.get(key) === p) memberWaits.delete(key);
+      });
+    memberWaits.set(key, p);
+    return p;
+  }
+
+  // ---------------------------------------------------------------- client events
+
+  client.subscribe((_s, ev) => {
+    try {
+      switch (ev.type) {
+        case 'change':
+          onChange();
+          break;
+        case 'ready':
+          if (enabled && hasCreds) start();
+          break;
+        case 'incoming':
+          onIncoming(ev);
+          break;
+        case 'reacted':
+          onReacted(ev);
+          break;
+        case 'history':
+          onHistory(ev);
+          break;
+        case 'selfJoin':
+          onSelfJoin(ev);
+          break;
+        case 'selfPart':
+          onSelfPart(ev);
+          break;
+        default:
+          break;
+      }
+    } catch (e) {
+      log('features listener error', e);
+    }
+  });
+
+  function onChange() {
+    const status = state.connection.status;
+    if ((status === 'failed' || status === 'idle') && (running || hasCreds)) {
+      stop();
+      hasCreds = false;
+      api?.clear();
+      return;
+    }
+    if (state.activeKey !== lastActive) {
+      const prev = lastActive;
+      lastActive = state.activeKey;
+      Promise.resolve().then(() => onActivated(prev));
+    }
+  }
+
+  function hasOthers(conv) {
+    return conv.log.items.some((m) => m.kind !== 'system' && m.author && casefold(m.author) !== casefold(state.self.nick || ''));
+  }
+
+  function onActivated(prevKey) {
+    const prev = prevKey ? state.conversations.get(prevKey) : null;
+    const conv = activeConversation(state);
+    mutate((s) => {
+      if (prev && prev !== conv) {
+        prev.divider = null;
+        prev.manualUnread = false;
+        prev.contextView = null;
+      }
+      if (s.side.thread && (!conv || s.side.thread.key !== conv.key)) s.side.thread = null;
+      if (conv && conv.unread > 0 && !conv.divider) conv.divider = { lastRead: conv.lastRead, count: conv.unread };
+    });
+    if (openTab && (!conv || openTab.key !== conv.key)) openTab = null;
+    // A DM to a name the sidecar does not know is not kept once you leave it.
+    if (prev && prev !== conv && prev.type === 'dm' && state.side.people && !isPerson(prev.name) && !hasOthers(prev)) {
+      client.leave(prev.name);
+    }
+    if (!conv || !ok()) return;
+    if (conv.type === 'dm') {
+      if (!isPerson(conv.name)) return;
+      loadDmLatest(conv).then(() => scheduleRead(conv), (e) => handleError(e, 'dm'));
+    } else {
+      scheduleRead(conv);
+      reconcileOpen();
+    }
+  }
+
+  function onIncoming(ev) {
+    const conv = getConversation(state, ev.target);
+    const msg = ev.msg;
+    if (!conv || !msg) return;
+    const here = conv.key === state.activeKey && visible && !conv.manualUnread;
+    if (here) {
+      scheduleRead(conv);
+    } else if (!msg.replyTo || ev.mention) {
+      client.apply({ type: 'bumpUnread', target: conv.name, mention: Boolean(ev.mention), top: !msg.replyTo });
+    }
+    let notify = Boolean(ev.mention);
+    if (!notify && msg.replyTo) {
+      const root = conv.log.byMsgid.get(msg.replyTo);
+      const me = self();
+      notify = Boolean(
+        (root && isAuthor(root, me)) ||
+          conv.log.items.some((m) => m !== msg && m.replyTo === msg.replyTo && isAuthor(m, me)),
+      );
+    }
+    if (notify) bumpActivity();
+    if (msg.fileId && !msg.file && ok()) resolveFile(conv, msg);
+  }
+
+  function onReacted(ev) {
+    if (isAuthor(ev.msg, self())) bumpActivity();
+  }
+
+  function bumpActivity() {
+    if (activityOpen && ok()) {
+      features.loadActivity();
+      return;
+    }
+    mutate((s) => {
+      s.side.activityUnread += 1;
+    });
+  }
+
+  function onHistory(ev) {
+    if (!ok() || !isChannelName(ev.target) || !ev.msgids.length) return;
+    const gen = session;
+    waitMember(ev.target).then((member) => {
+      const conv = getConversation(state, ev.target);
+      if (member && conv && gen === session) fetchTags(conv, ev.msgids);
+    });
+  }
+
+  function onSelfJoin(ev) {
+    if (!ok()) return;
+    const gen = session;
+    waitMember(ev.channel).then((member) => {
+      const conv = getConversation(state, ev.channel);
+      if (!member || !conv || gen !== session) return;
+      const ids = loadedMsgids(conv);
+      if (ids.length) fetchTags(conv, ids);
+      if (conv.key === state.activeKey) scheduleRead(conv);
+    });
+  }
+
+  function onSelfPart(ev) {
+    const key = casefold(ev.channel);
+    mutate((s) => {
+      s.side.members.delete(key);
+      if (s.side.thread && s.side.thread.key === key) s.side.thread = null;
+    });
+  }
+
+  // ---------------------------------------------------------------- tags, DMs, reconcile
+
+  function loadedMsgids(conv, n = RECONCILE_TAGS) {
+    const ids = [];
+    for (let i = conv.log.items.length - 1; i >= 0 && ids.length < n; i--) {
+      const m = conv.log.items[i];
+      if (m.msgid && m.kind !== 'system') ids.push(m.msgid);
+    }
+    return ids.reverse();
+  }
+
+  async function fetchTags(conv, msgids) {
+    const gen = session;
+    try {
+      const items = await api.channelTags(conv.name, msgids);
+      if (gen !== session) return;
+      client.apply({ type: 'tagInfo', target: conv.name, items });
+    } catch (e) {
+      handleError(e, 'tags');
+    }
+  }
+
+  async function loadDmLatest(conv) {
+    const gen = session;
+    const data = await api.dmMessages(conv.name, { limit: DM_PAGE });
+    if (gen !== session) return;
+    client.apply({ type: 'apiPage', target: conv.name, kind: 'latest', messages: data?.messages || [], hasMore: Boolean(data?.has_more) });
+  }
+
+  async function reconcileOpen() {
+    const conv = activeConversation(state);
+    if (!conv || !ok()) return;
+    try {
+      if (conv.type === 'channel') {
+        if (state.side.members.has(conv.key)) {
+          const ids = loadedMsgids(conv);
+          if (ids.length) await fetchTags(conv, ids);
+        }
+      } else if (isPerson(conv.name)) {
+        await loadDmLatest(conv);
+      }
+      const t = state.side.thread;
+      if (t && t.key === conv.key && !t.loading) await loadThread(conv, t.root, { quiet: true });
+      if (openTab && openTab.key === conv.key) {
+        if (openTab.tab === 'files') await loadFiles(conv.name, { quiet: true });
+        if (openTab.tab === 'pins') await loadPins(conv.name, { quiet: true });
+      }
+    } catch (e) {
+      handleError(e, 'reconcile');
+    }
+  }
+
+  // ---------------------------------------------------------------- read markers
+
+  function scheduleRead(conv, delay = READ_DELAY_MS) {
+    if (!conv || conv.key !== state.activeKey || !visible || conv.manualUnread) return;
+    if (conv.unread || conv.mentions) client.apply({ type: 'clearUnread', target: conv.name });
+    if (!ok()) return;
+    const key = conv.key;
+    const seen = loadedMsgids(conv, 1)[0] || null;
+    if (readTimers.has(key)) timers.clearTimeout(readTimers.get(key));
+    readTimers.set(
+      key,
+      timers.setTimeout(() => {
+        readTimers.delete(key);
+        doRead(key, seen);
+      }, delay),
+    );
+  }
+
+  async function doRead(key, seen = null) {
+    const conv = state.conversations.get(key);
+    if (!conv || !ok() || conv.manualUnread || !visible) return;
+    if (conv.type === 'channel' && !(await waitMember(conv.name))) return;
+    if (conv.type === 'dm' && !isPerson(conv.name)) return;
+    const gen = session;
+    // Left before the marker was sent: mark only what was on screen.
+    const left = conv.key !== state.activeKey;
+    if (left && !seen) return;
+    try {
+      const entry = left ? await api.retrying(() => api.read(convLabel(conv), seen)) : await api.read(convLabel(conv));
+      if (gen !== session || conv.manualUnread) return;
+      if (conv.key !== state.activeKey) {
+        client.apply({ type: 'unread', entries: entry ? [entry] : [] });
+        return;
+      }
+      client.apply({ type: 'unread', entries: entry ? [{ ...entry, unread: 0, mentions: 0 }] : [] });
+    } catch (e) {
+      handleError(e, 'read');
+    }
+  }
+
+  // ---------------------------------------------------------------- threads
+
+  async function loadThread(conv, root, { quiet = false } = {}) {
+    const gen = session;
+    try {
+      const data = await api.retrying(() => api.thread(root, { limit: THREAD_LIMIT }));
+      if (gen !== session) return;
+      client.apply({
+        type: 'apiPage',
+        target: conv.name,
+        kind: 'detached',
+        messages: [data.parent, ...(data.replies || [])].filter(Boolean),
+      });
+      mutate((s) => {
+        const t = s.side.thread;
+        if (t && t.root === root) {
+          t.loading = false;
+          t.error = null;
+          t.hasMore = Boolean(data.has_more);
+        }
+      });
+    } catch (e) {
+      if (gen !== session) return;
+      mutate((s) => {
+        const t = s.side.thread;
+        if (t && t.root === root) {
+          t.loading = false;
+          if (!quiet) t.error = e.status === 404 ? 'This thread is not available.' : errorText(e);
+        }
+      });
+      if (e.status !== 404) handleError(e, 'thread');
+    }
+  }
+
+  // ---------------------------------------------------------------- files
+
+  async function resolveFile(conv, msg) {
+    const id = msg.fileId;
+    const known = fileIndex.get(id);
+    if (known) {
+      client.apply({ type: 'fileInfo', target: conv.name, msgid: msg.msgid, file: known });
+      return;
+    }
+    const gen = session;
+    try {
+      if (conv.type === 'channel' && !(await waitMember(conv.name))) return;
+      for (const delay of [0, ...INGEST_RETRY_MS]) {
+        if (delay) await api.sleep(delay);
+        if (gen !== session) return;
+        const data = await api.files(convLabel(conv), { limit: 50 });
+        for (const f of data?.files || []) fileIndex.set(f.id, f);
+        const f = fileIndex.get(id);
+        if (f) {
+          client.apply({ type: 'fileInfo', target: conv.name, msgid: msg.msgid, file: f });
+          return;
+        }
+      }
+      // Not among the newest uploads: ask for the message itself.
+      if (msg.msgid) {
+        const ctx = await api.retrying(() => api.context(msg.msgid, { limit: 1 }));
+        const m = (ctx?.messages || []).find((x) => x.msgid === msg.msgid);
+        if (m && m.file && gen === session) client.apply({ type: 'fileInfo', target: conv.name, msgid: msg.msgid, file: m.file });
+      }
+    } catch (e) {
+      handleError(e, 'file');
+    }
+  }
+
+  async function uploadOne(conv, file) {
+    uploadSeq += 1;
+    const id = `up${uploadSeq}`;
+    const name = uploadName(file, now());
+    const gen = session;
+    mutate((s) => {
+      s.side.uploads.push({ id, key: conv.key, name, size: file.size, status: 'uploading', error: null });
+    });
+    try {
+      if (conv.type === 'channel') await waitMember(conv.name);
+      const info = await api.retrying(() => api.upload(convLabel(conv), name, file), { statuses: [404] });
+      if (gen !== session) return null;
+      fileIndex.set(info.id, info);
+      mutate((s) => {
+        s.side.uploads = s.side.uploads.filter((u) => u.id !== id);
+      });
+      client.sendFile(conv.name, info, fileMessageUrl(config.apiUrl, info, location));
+      if (openTab && openTab.key === conv.key && openTab.tab === 'files') loadFiles(conv.name, { quiet: true });
+      return info;
+    } catch (e) {
+      if (gen !== session) return null;
+      const why = e.status === 413 ? `"${name}" is too large to upload.` : `Could not upload "${name}". ${errorText(e)}`;
+      mutate((s) => {
+        const u = s.side.uploads.find((x) => x.id === id);
+        if (u) {
+          u.status = 'error';
+          u.error = why;
+        }
+      });
+      if (e.status !== 413) handleError(e, 'upload');
+      return null;
+    }
+  }
+
+  async function loadList(which, convName, fetcher, { quiet = false } = {}) {
+    const conv = getConversation(state, convName);
+    if (!conv) return;
+    if (!ok()) {
+      mutate((s) => {
+        s.side[which] = { key: conv.key, items: [], hasMore: false, loading: false, error: NOTICES.needsApi, loaded: false };
+      });
+      return;
+    }
+    const gen = session;
+    const mine = ++listGen[which];
+    mutate((s) => {
+      const cur = s.side[which];
+      const keep = cur.key === conv.key;
+      s.side[which] = { key: conv.key, items: keep ? cur.items : [], hasMore: false, loading: !quiet || !keep, error: null, loaded: keep && cur.loaded };
+    });
+    try {
+      if (conv.type === 'channel' && !(await waitMember(conv.name))) throw Object.assign(new Error('not a member yet'), { status: 403 });
+      const items = await fetcher(conv);
+      if (gen !== session || mine !== listGen[which]) return;
+      mutate((s) => {
+        if (s.side[which].key !== conv.key) return;
+        s.side[which] = { key: conv.key, items, hasMore: false, loading: false, error: null, loaded: true };
+      });
+    } catch (e) {
+      if (gen !== session || mine !== listGen[which]) return;
+      mutate((s) => {
+        if (s.side[which].key !== conv.key) return;
+        s.side[which].loading = false;
+        s.side[which].error = errorText(e);
+      });
+      handleError(e, which);
+    }
+  }
+
+  /** Apply a confirmed save change to the current list, even if it was reloaded meanwhile. */
+  function changeSaves(apply) {
+    const reloading = state.side.saves.loading;
+    savesGen++;
+    mutate((s) => apply(s.side.saves));
+    if (reloading) features.loadSaves();
+  }
+
+  function loadFiles(convName, opts) {
+    return loadList(
+      'files',
+      convName,
+      async (conv) => {
+        const data = await api.files(convLabel(conv), { limit: 100 });
+        for (const f of data?.files || []) fileIndex.set(f.id, f);
+        return data?.files || [];
+      },
+      opts,
+    );
+  }
+
+  function loadPins(convName, opts) {
+    return loadList(
+      'pins',
+      convName,
+      async (conv) => {
+        const data = await api.pins(convLabel(conv));
+        const pins = data?.pins || [];
+        // Keep the open conversation's pin marks in step with the list.
+        client.apply({ type: 'tagInfo', target: conv.name, items: pins.map((p) => ({ msgid: p.message.msgid, pinned: true })) });
+        return pins;
+      },
+      opts,
+    );
+  }
+
+  // ---------------------------------------------------------------- public API
+
+  function needApi() {
+    if (ok()) return true;
+    client.toast(NOTICES.needsApi);
+    return false;
+  }
+
+  function highlight(conv, msgid, where) {
+    highlightSeq += 1;
+    const seq = highlightSeq;
+    mutate((s) => {
+      s.side.highlight = { key: conv.key, msgid, where, seq };
+    });
+  }
+
+  const features = {
+    enabled,
+    client,
+    state,
+
+    /** Sign in to IRC, keeping the password for the sidecar session in memory. */
+    signIn(account, password) {
+      const started = client.signIn(account, password);
+      if (started && enabled) {
+        api.setCredentials(account, password);
+        hasCreds = true;
+      }
+      return started;
+    },
+
+    signOut() {
+      const had = running || hasCreds;
+      stop();
+      hasCreds = false;
+      if (enabled && had) api.logout();
+      client.signOut();
+    },
+
+    /** The page is going away: revoke the token without waiting. */
+    pageHide() {
+      if (enabled && api.hasToken()) api.logout({ keepalive: true });
+    },
+
+    setVisible(v) {
+      const was = visible;
+      visible = Boolean(v);
+      if (visible && !was) {
+        const conv = activeConversation(state);
+        if (conv) {
+          snapshotDivider(conv);
+          scheduleRead(conv);
+        }
+      }
+    },
+
+    isOk: ok,
+    isPerson,
+    isOwn: (msg) => isAuthor(msg, self()),
+
+    /** Thread replies stay out of the timeline only when threads can be opened. */
+    threadsOn: () => enabled && state.side.status !== 'off' && state.side.status !== 'down',
+
+    timeline(conv) {
+      return timelineItems(conv.log, { threads: features.threadsOn() });
+    },
+
+    // ---- history paging (channels: CHATHISTORY; DMs: sidecar)
+    loadOlder(name) {
+      const conv = getConversation(state, name);
+      if (!conv) return false;
+      if (conv.type === 'channel') return client.loadOlder(name);
+      if (!features.canLoadOlder(name) || conv.log.loadingOlder) return false;
+      const before = oldestMsgid(conv.log);
+      if (!before) return false;
+      const gen = session;
+      mutate(() => {
+        conv.log.loadingOlder = true;
+        conv.log.rev++;
+      });
+      api.dmMessages(conv.name, { before, limit: DM_PAGE }).then(
+        (data) => {
+          if (gen !== session) return;
+          client.apply({ type: 'apiPage', target: conv.name, kind: 'before', messages: data?.messages || [], hasMore: Boolean(data?.has_more) });
+        },
+        (e) => {
+          if (gen !== session) return;
+          mutate(() => {
+            conv.log.loadingOlder = false;
+            if (e.status === 404 || e.status === 400) conv.log.reachedStart = true; // do not retry a bad cursor
+            conv.log.rev++;
+          });
+          handleError(e, 'dm page');
+        },
+      );
+      return true;
+    },
+
+    canLoadOlder(name) {
+      const conv = getConversation(state, name);
+      if (!conv) return false;
+      if (conv.type === 'channel') return client.canLoadOlder(name);
+      return ok() && isPerson(conv.name) && conv.log.apiLoaded && !conv.log.reachedStart;
+    },
+
+    // ---- threads
+    openThread(convName, root) {
+      const conv = getConversation(state, convName);
+      if (!conv || !root) return;
+      mutate((s) => {
+        s.side.thread = { key: conv.key, root, loading: true, error: null, hasMore: false };
+      });
+      if (!ok()) {
+        mutate((s) => {
+          s.side.thread.loading = false;
+          s.side.thread.error = NOTICES.needsApi;
+        });
+        return;
+      }
+      loadThread(conv, root);
+    },
+
+    closeThread() {
+      mutate((s) => {
+        s.side.thread = null;
+      });
+    },
+
+    replyInThread(text) {
+      const t = state.side.thread;
+      const conv = t && state.conversations.get(t.key);
+      if (!conv) return 0;
+      return client.sendMessage(conv.name, text, { replyTo: t.root });
+    },
+
+    // ---- reactions, edits, deletes
+    toggleReaction(convName, msg, reaction) {
+      if (!msg || !msg.msgid) return false;
+      const me = state.self.account || state.self.nick;
+      return client.react(convName, msg.msgid, reaction, { remove: hasReacted(msg, reaction, me) });
+    },
+
+    editMessage(convName, msg, text) {
+      if (!msg || !msg.msgid || !features.isOwn(msg)) return false;
+      return client.editMessage(convName, msg.msgid, text);
+    },
+
+    deleteMessage(convName, msg) {
+      if (!msg || !msg.msgid || !features.isOwn(msg)) return false;
+      return client.deleteMessage(convName, msg.msgid);
+    },
+
+    // ---- pins and saves
+    async setPinned(convName, msg, pinned) {
+      const conv = getConversation(state, convName);
+      if (!conv || !msg?.msgid || !needApi()) return false;
+      try {
+        await api.retrying(() => (pinned ? api.pin(msg.msgid) : api.unpin(msg.msgid)), { statuses: [404] });
+        client.apply({ type: 'pinned', target: conv.name, msgid: msg.msgid, pinned });
+        if (state.side.pins.key === conv.key) loadPins(conv.name, { quiet: true });
+        return true;
+      } catch (e) {
+        client.toast(e.status === 404 ? 'That message is not available to pin yet.' : errorText(e));
+        handleError(e, 'pin');
+        return false;
+      }
+    },
+
+    async saveForLater(msg) {
+      if (!msg?.msgid || !needApi()) return false;
+      try {
+        await api.retrying(() => api.save(msg.msgid), { statuses: [404] });
+        client.toast('Saved for later.', 'info');
+        if (state.side.saves.loaded) features.loadSaves();
+        return true;
+      } catch (e) {
+        client.toast(errorText(e));
+        handleError(e, 'save');
+        return false;
+      }
+    },
+
+    async loadSaves({ more = false } = {}) {
+      if (!ok()) return;
+      const cur = state.side.saves;
+      const before = more && cur.items.length ? cur.items[cur.items.length - 1].id : undefined;
+      const gen = session;
+      const mine = ++savesGen;
+      mutate((s) => {
+        s.side.saves.loading = true;
+        s.side.saves.error = null;
+      });
+      try {
+        const data = await api.saves({ before, limit: SAVES_PAGE });
+        if (gen !== session || mine !== savesGen) return;
+        mutate((s) => {
+          const items = data?.saves || [];
+          s.side.saves = { key: null, items: more ? [...s.side.saves.items, ...items] : items, hasMore: Boolean(data?.has_more), loading: false, error: null, loaded: true };
+        });
+      } catch (e) {
+        if (gen !== session || mine !== savesGen) return;
+        mutate((s) => {
+          s.side.saves.loading = false;
+          s.side.saves.error = errorText(e);
+        });
+        handleError(e, 'saves');
+      }
+    },
+
+    async setSaveDone(item, done) {
+      if (!needApi()) return false;
+      try {
+        const data = await api.save(item.message.msgid, done);
+        const value = data && typeof data.done === 'boolean' ? data.done : Boolean(done);
+        item.done = value;
+        changeSaves((list) => {
+          for (const x of list.items) if (x.message.msgid === item.message.msgid) x.done = value;
+        });
+        return true;
+      } catch (e) {
+        client.toast(errorText(e));
+        handleError(e, 'save');
+        return false;
+      }
+    },
+
+    async removeSave(item) {
+      if (!needApi()) return false;
+      try {
+        await api.unsave(item.message.msgid);
+        changeSaves((list) => {
+          list.items = list.items.filter((x) => x.message.msgid !== item.message.msgid);
+        });
+        return true;
+      } catch (e) {
+        client.toast(errorText(e));
+        handleError(e, 'unsave');
+        return false;
+      }
+    },
+
+    // ---- unread
+    async markUnread(convName, msg) {
+      const conv = getConversation(state, convName);
+      if (!conv || !msg?.msgid || !needApi()) return false;
+      mutate(() => {
+        conv.manualUnread = true;
+      });
+      try {
+        const entry = await api.retrying(() => api.markUnread(convLabel(conv), msg.msgid), { statuses: [404] });
+        client.apply({ type: 'unread', entries: entry ? [entry] : [] });
+        return true;
+      } catch (e) {
+        client.toast(errorText(e));
+        handleError(e, 'unread');
+        return false;
+      }
+    },
+
+    // ---- Activity
+    async loadActivity({ more = false } = {}) {
+      if (!ok()) return;
+      const cur = state.side.activity;
+      const before = more && cur.items.length ? cur.items[cur.items.length - 1].id : undefined;
+      const gen = session;
+      mutate((s) => {
+        s.side.activity.loading = true;
+        s.side.activity.error = null;
+      });
+      try {
+        const data = await api.activity({ before, limit: ACTIVITY_PAGE });
+        if (gen !== session) return;
+        mutate((s) => {
+          const items = data?.items || [];
+          s.side.activity = { key: null, items: more ? [...s.side.activity.items, ...items] : items, hasMore: Boolean(data?.has_more), loading: false, error: null, loaded: true };
+          s.side.activityUnread = Number(data?.unread) || 0;
+        });
+        if (activityOpen && Number(data?.unread) > 0) {
+          await api.activityRead();
+          if (gen !== session) return;
+          mutate((s) => {
+            s.side.activityUnread = 0;
+          });
+        }
+      } catch (e) {
+        if (gen !== session) return;
+        mutate((s) => {
+          s.side.activity.loading = false;
+          s.side.activity.error = errorText(e);
+        });
+        handleError(e, 'activity');
+      }
+    },
+
+    openActivity() {
+      activityOpen = true;
+      return features.loadActivity();
+    },
+
+    closeActivity() {
+      activityOpen = false;
+    },
+
+    // ---- search
+    async search(query, { more = false } = {}) {
+      const q = more ? state.side.search.query : String(query || '').trim();
+      if (!isSearchable(q)) {
+        mutate((s) => {
+          s.side.search = { query: q, results: [], hasMore: false, loading: false, error: 'Type something to search for.' };
+        });
+        return;
+      }
+      if (!ok()) {
+        mutate((s) => {
+          s.side.search = { query: q, results: [], hasMore: false, loading: false, error: NOTICES.needsApi };
+        });
+        return;
+      }
+      searchSeq += 1;
+      const seq = searchSeq;
+      const offset = more ? state.side.search.results.length : 0;
+      mutate((s) => {
+        s.side.search = { query: q, results: more ? s.side.search.results : [], hasMore: false, loading: true, error: null };
+      });
+      try {
+        const data = await api.search(q, { limit: SEARCH_PAGE, offset });
+        if (seq !== searchSeq) return;
+        mutate((s) => {
+          s.side.search.results = [...s.side.search.results, ...(data?.results || [])];
+          s.side.search.hasMore = Boolean(data?.has_more);
+          s.side.search.loading = false;
+        });
+      } catch (e) {
+        if (seq !== searchSeq) return;
+        const why =
+          e.status === 400
+            ? `Search could not run: ${e.message}`
+            : e.status === 404
+              ? 'Search could not run: that conversation does not exist or you are not in it.'
+              : errorText(e);
+        mutate((s) => {
+          s.side.search.loading = false;
+          s.side.search.error = why;
+        });
+        if (e.status !== 400 && e.status !== 404) handleError(e, 'search');
+      }
+    },
+
+    // ---- jumping to a message (search, Activity, Later, Pins)
+    async jumpTo(label, msgid) {
+      const p = parseConvLabel(label);
+      if (!p || !msgid) return false;
+      let conv = state.conversations.get(p.key);
+      if (p.type === 'channel') {
+        if (!conv || !conv.joined) {
+          client.toast(`You are not in ${p.name}.`);
+          return false;
+        }
+        client.setActive(conv.name);
+      } else {
+        if (!client.openDm(p.name)) return false;
+        conv = getConversation(state, p.name);
+      }
+      const known = conv.log.byMsgid.get(msgid);
+      if (known && !known.detached) {
+        if (known.replyTo) {
+          features.openThread(conv.name, known.replyTo);
+          highlight(conv, msgid, 'thread');
+        } else {
+          mutate(() => {
+            conv.contextView = null;
+          });
+          highlight(conv, msgid, 'main');
+        }
+        return true;
+      }
+      if (!needApi()) return false;
+      const gen = session;
+      try {
+        const data = await api.retrying(() => api.context(msgid, { limit: CONTEXT_LIMIT }), { statuses: [404] });
+        if (gen !== session) return false;
+        const list = data?.messages || [];
+        const at = list.findIndex((m) => m.msgid === msgid);
+        const anchor = list[at];
+        if (anchor && anchor.reply_to) {
+          client.apply({ type: 'apiPage', target: conv.name, kind: 'detached', messages: [anchor] });
+          features.openThread(conv.name, anchor.reply_to);
+          highlight(conv, msgid, 'thread');
+          return true;
+        }
+        // The context window is itself contiguous, so if it overlaps what the
+        // timeline already shows, merging it leaves no gap.
+        const contiguous =
+          !timelineItems(conv.log).length ||
+          list.some((m) => {
+            const x = conv.log.byMsgid.get(m.msgid);
+            return x && !x.detached;
+          });
+        client.apply({ type: 'apiPage', target: conv.name, kind: contiguous ? 'merge' : 'detached', messages: list });
+        mutate(() => {
+          conv.contextView = contiguous ? null : { anchor: msgid, msgids: list.filter((m) => !m.reply_to).map((m) => m.msgid) };
+        });
+        highlight(conv, msgid, 'main');
+        return true;
+      } catch (e) {
+        client.toast(e.status === 404 ? 'That message is no longer available.' : errorText(e));
+        if (e.status !== 404) handleError(e, 'context');
+        return false;
+      }
+    },
+
+    jumpToLatest(convName) {
+      const conv = getConversation(state, convName);
+      if (!conv) return;
+      mutate((s) => {
+        conv.contextView = null;
+        if (s.side.highlight && s.side.highlight.key === conv.key) s.side.highlight = null;
+      });
+    },
+
+    // ---- files
+    async uploadFiles(convName, files) {
+      const conv = getConversation(state, convName);
+      if (!conv || !needApi()) return [];
+      const out = [];
+      for (const f of files || []) out.push(await uploadOne(conv, f));
+      return out;
+    },
+
+    dismissUpload(id) {
+      mutate((s) => {
+        s.side.uploads = s.side.uploads.filter((u) => u.id !== id);
+      });
+    },
+
+    /** Object URL for an inline image, or null while it loads. */
+    blobUrl(file) {
+      if (!file || !ok()) return null;
+      return blobs.get(file.id);
+    },
+
+    blobFailed: (file) => Boolean(file && blobs.failed(file.id)),
+
+    /** The file bytes, for a download link. */
+    fetchFile(file) {
+      return api.fileBlob(file.id);
+    },
+
+    async deleteFile(file) {
+      if (!file || !needApi()) return false;
+      try {
+        await api.deleteFile(file.id);
+        fileIndex.delete(file.id);
+        const p = parseConvLabel(file.conv);
+        const conv = p && state.conversations.get(p.key);
+        if (conv) {
+          client.apply({ type: 'fileInfo', target: conv.name, fileId: file.id, file: null });
+          if (state.side.files.key === conv.key) loadFiles(conv.name, { quiet: true });
+        }
+        return true;
+      } catch (e) {
+        client.toast(e.status === 403 ? 'Only the person who uploaded a file can delete it.' : errorText(e));
+        handleError(e, 'delete file');
+        return false;
+      }
+    },
+
+    /** The conversation tab changed: 'messages' | 'files' | 'pins'. */
+    setTab(convName, tab) {
+      const conv = getConversation(state, convName);
+      openTab = conv ? { key: conv.key, tab } : null;
+      if (!conv) return;
+      if (tab === 'files') loadFiles(conv.name);
+      if (tab === 'pins') loadPins(conv.name);
+    },
+
+    loadFiles,
+    loadPins,
+  };
+
+  // Actions taken while the sidecar session is still opening wait for it.
+  for (const name of ['openThread', 'setPinned', 'saveForLater', 'loadSaves', 'setSaveDone', 'removeSave',
+    'markUnread', 'loadActivity', 'search', 'jumpTo', 'uploadFiles', 'deleteFile', 'setTab']) {
+    const fn = features[name];
+    features[name] = (...args) => {
+      if (!starting || ok()) return fn.apply(features, args);
+      const gen = session;
+      return starting.then(() => (gen === session ? fn.apply(features, args) : undefined));
+    };
+  }
+
+  Object.defineProperty(features, '_debug', {
+    value: {
+      get session() {
+        return session;
+      },
+      get running() {
+        return running;
+      },
+      reconcileOpen,
+      refreshUnread,
+      waitMember,
+      fileIndex,
+      blobs,
+      side,
+    },
+  });
+
+  return features;
+}

@@ -1,0 +1,22 @@
+# Test and coverage output
+coverage/
+e2e-shots/
+test-results/
+
+# Python
+__pycache__/
+*.pyc
+
+# Node (no dependencies are used, but keep stray installs out)
+node_modules/
+package-lock.json
+
+# Local secrets and lab state: never commit
+.env
+*.pass
+*.key
+*.pem
+certs/
+data/
+config.toml
+client-config.local.json

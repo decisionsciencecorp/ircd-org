@@ -1,0 +1,35 @@
+# ircd-history example config. Copy to config.toml and edit.
+# No real secrets belong in this file.
+
+# HTTP listen address. Keep it on loopback and put a TLS-terminating reverse
+# proxy in front for anything that leaves the host.
+bind = "127.0.0.1:7680"
+
+# dsc-ircd's event log ([event_log] path in the ircd config). Opened read-only.
+# The sidecar must run as the same Unix user as dsc-ircd (the log is 0600).
+event_log = "/var/lib/dsc-ircd/data/events.ndjson"
+
+# Sidecar database. Holds DMs: created 0600, its directory forced to 0700.
+# Give it a directory of its own.
+db = "/var/lib/ircd-history/history.sqlite3"
+
+# TOML file with [[accounts]] name/password entries. Any other keys are
+# ignored, so this may point at the dsc-ircd config itself.
+accounts_file = "/etc/dsc-ircd/config.toml"
+
+# How often to check the event log for new lines, in milliseconds (min 10).
+poll_ms = 250
+
+# Bearer token lifetime in seconds. Tokens are kept in memory only, so a
+# restart signs everyone out.
+session_ttl_secs = 3600
+
+# Exact browser origin allowed to call the API (CORS). Omit for no CORS.
+# cors_origin = "https://chat.example.com"
+
+# Where uploaded files are stored. Forced to 0700; each file is 0600 under a
+# random id. Default: a "files" directory beside the database.
+# files_dir = "/var/lib/ircd-history/files"
+
+# Largest accepted upload, in bytes. Default 20 MiB.
+max_upload_bytes = 20971520
