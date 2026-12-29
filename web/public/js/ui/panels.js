@@ -467,7 +467,7 @@ export function renderFiles(container, list, { now, selfAccount, onDownload, onD
           { type: 'button', class: 'icon-btn', title: `Download ${f.name}`, 'aria-label': `Download ${f.name}`, dataset: { testid: 'file-row-download' }, onclick: () => onDownload(f) },
           icon('download', { size: 16 }),
         ),
-        mine
+        mine && onDelete
           ? h(
               'button',
               { type: 'button', class: 'icon-btn', title: `Delete ${f.name}`, 'aria-label': `Delete ${f.name}`, dataset: { testid: 'file-row-delete' }, onclick: () => onDelete(f) },
@@ -496,11 +496,14 @@ export function renderPins(container, list, { now, onJump, onUnpin }) {
           h('span', { class: 'view-item-text', dataset: { testid: 'pin-text' } }, preview(m)),
         ),
         when(m.ts, now),
-        h(
-          'button',
-          { type: 'button', class: 'icon-btn', title: 'Unpin', 'aria-label': 'Unpin', dataset: { testid: 'pin-remove' }, onclick: () => onUnpin(p) },
-          icon('close', { size: 16 }),
-        ),
+        // No Unpin in an archived channel (the sidecar refuses it).
+        onUnpin
+          ? h(
+              'button',
+              { type: 'button', class: 'icon-btn', title: 'Unpin', 'aria-label': 'Unpin', dataset: { testid: 'pin-remove' }, onclick: () => onUnpin(p) },
+              icon('close', { size: 16 }),
+            )
+          : null,
       ),
     );
   }

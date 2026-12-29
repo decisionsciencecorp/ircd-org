@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::api::{caller, json_body, parse_conv, with_db, ApiError, ApiResult, Shared};
 use crate::clock;
-use crate::ops;
+use crate::{channel_meta, ops};
 use crate::store::Conv;
 
 /// Longest accepted URL, in bytes.
@@ -262,6 +262,8 @@ pub enum Removed {
     /// No such bookmark, or `me` cannot see its conversation.
     NotFound,
     Forbidden,
+    /// Its channel is archived (read-only).
+    Archived,
 }
 
 /// Remove bookmark `id` if `me` may.
@@ -281,6 +283,9 @@ pub fn remove(conn: &Connection, id: i64, me: &str) -> Result<Removed> {
     };
     if !conv.visible_to(conn, me)? {
         return Ok(Removed::NotFound);
+    }
+    if channel_meta::conv_archived(conn, &conv)? {
+        return Ok(Removed::Archived);
     }
     if !may_delete(conn, &conv, &added_by, me)? {
         return Ok(Removed::Forbidden);
@@ -345,12 +350,14 @@ async fn create_bookmark(
     let url = check_url(&req.url).map_err(Invalid::api)?;
     let out = with_db(&st, move |c| {
         if !conv.visible_to(c, &me)? {
-            return Ok(None);
+            return Ok(Err(ApiError::not_found()));
         }
-        add(c, &conv, &me, &title, &url).map(Some)
+        if channel_meta::conv_archived(c, &conv)? {
+            return Ok(Err(channel_meta::ARCHIVED));
+        }
+        add(c, &conv, &me, &title, &url).map(Ok)
     })
-    .await?
-    .ok_or_else(ApiError::not_found)?;
+    .await??;
     match out {
         Added::Done(b) => Ok((StatusCode::CREATED, Json(json!(b))).into_response()),
         Added::Full => Err(ApiError::new(
@@ -379,6 +386,7 @@ async fn delete_bookmark(
             StatusCode::FORBIDDEN,
             "only whoever added a bookmark or a channel operator can remove it",
         )),
+        Removed::Archived => Err(channel_meta::ARCHIVED),
     }
 }
 

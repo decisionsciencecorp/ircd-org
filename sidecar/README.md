@@ -6,7 +6,8 @@ needs beyond plain IRC over a small authenticated JSON API: direct-message
 history, thread replies, reactions, unread markers, an activity feed,
 full-text search (with `has:file` / `has:link` / `has:pin` / `has:reaction`
 filters), file uploads, message edits and deletes, pins, conversation
-bookmarks, saved messages, and group-DM metadata.
+bookmarks, saved messages, group-DM metadata, channel descriptions, member
+lists that include offline accounts, and archived (read-only) channels.
 
 It is not an IRCd plugin and does not link against the ircd crate. The only
 interface is the event log file (`docs/EVENT-LOG.md` on the ircd `org-chat`
@@ -122,7 +123,11 @@ read at startup; restart the sidecar after changing accounts.
   search hits, files, pins, bookmarks, saves, activity, and group-DM metadata are
   visible only to current members. Removing someone else's bookmark needs
   channel operator status, read from org-mode `JOIN` (`dsc/op`) and
-  `OP` / `DEOP` records. Search applies visibility inside the SQL query.
+  `OP` / `DEOP` records; so does editing a channel description. A channel
+  archived on IRC (`MODE +A`, logged as `ARCHIVE` / `UNARCHIVE`) is
+  read-only here too: uploads, file deletes, pins, bookmarks, and new
+  scheduled messages answer `403 channel is archived`; reads keep working.
+  Search applies visibility inside the SQL query.
 
 ### Event log rotation
 
@@ -148,6 +153,9 @@ GET    /v1/threads?before=<root msgid>&limit=N      (threads you wrote or replie
 POST   /v1/threads/{msgid}/read
 GET    /v1/people
 GET    /v1/channels
+GET    /v1/channels/details             -> {"channels":[{name,archived,archived_at,archived_by,description,is_op}]}
+PUT    /v1/channels/{channel}/meta      {"description"} (channel operators)
+GET    /v1/channels/{channel}/members   -> {"channel","members":[{account,is_op}]}
 GET    /v1/messages?conv=<conv>&before=<msgid>&limit=N
 GET    /v1/messages/{msgid}/context?limit=N
 GET    /v1/quotes?msgids=a,b,c          (quotes of forwarded messages, per caller)

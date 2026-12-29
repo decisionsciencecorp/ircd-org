@@ -375,9 +375,17 @@ async fn upload(
     let conv = parse_conv(q.conv.as_deref(), &me)?;
     let name = sanitize_name(q.name.as_deref().unwrap_or(""));
     let (c2, m2) = (conv.clone(), me.clone());
-    if !with_db(&st, move |c| c2.visible_to(c, &m2)).await? {
-        return Err(ApiError::not_found());
-    }
+    let allowed = with_db(&st, move |c| {
+        if !c2.visible_to(c, &m2)? {
+            return Ok(Err(ApiError::not_found()));
+        }
+        if crate::channel_meta::conv_archived(c, &c2)? {
+            return Ok(Err(crate::channel_meta::ARCHIVED));
+        }
+        Ok(Ok(()))
+    })
+    .await?;
+    allowed?;
     let cap = usize::try_from(st.max_upload_bytes).unwrap_or(usize::MAX);
     let bytes = axum::body::to_bytes(body, cap)
         .await
@@ -462,6 +470,7 @@ enum Removal {
     Done,
     NotFound,
     Forbidden,
+    Archived,
 }
 
 async fn delete_file(
@@ -475,6 +484,13 @@ async fn delete_file(
         let Some(info) = visible(c, &id, &me)? else {
             return Ok(Removal::NotFound);
         };
+        let archived = Conv::from_key(&info.conv_key)
+            .map(|conv| crate::channel_meta::conv_archived(c, &conv))
+            .transpose()?
+            .unwrap_or(false);
+        if archived {
+            return Ok(Removal::Archived);
+        }
         if info.uploader_key != me.to_ascii_lowercase() {
             return Ok(Removal::Forbidden);
         }
@@ -489,6 +505,7 @@ async fn delete_file(
             StatusCode::FORBIDDEN,
             "only the uploader can delete a file",
         )),
+        Removal::Archived => Err(crate::channel_meta::ARCHIVED),
     }
 }
 

@@ -37,6 +37,13 @@
 // ask GET /v1/quotes (retried while ingest catches up). Forward is offered
 // only while the sidecar session is up.
 //
+// Moderation and channel metadata (core/moderation.js, `features.moderation`):
+// GET /v1/channels/details on each session start, on the reconcile poll, and
+// shortly after an archive or operator MODE change; the member panel's
+// offline members (GET /v1/channels/{channel}/members); descriptions (PUT
+// /v1/channels/{channel}/meta). Archived channels leave the forward targets,
+// and uploads and pins there are refused up front.
+//
 // Desktop notifications (opt-in): a DM or mention that arrives while the tab
 // is hidden, passes mute and do-not-disturb (notify-prefs.js alertFor), and
 // finds notification permission granted shows a browser Notification, unless
@@ -75,6 +82,7 @@ import { createTriage } from './triage.js';
 import { createSectionStore } from './sections.js';
 import { canForwardMessage, createQuoteResolver, forwardTargets } from './forward.js';
 import { createBookmarks } from './bookmarks.js';
+import { createModeration } from './moderation.js';
 
 export const UNREAD_POLL_MS = 30_000;
 export const RECONCILE_MS = 15_000;
@@ -281,6 +289,19 @@ export function createFeatures({
     onError: (e) => handleError(e, 'bookmarks'),
   });
 
+  // Kick, ban, operators, channel settings, archived channels.
+  const moderation = createModeration({
+    client,
+    api: enabled ? api : null,
+    timers,
+    isOk: () => ok(),
+    ready: (name) => waitMember(name),
+    onChange: () => mutate((s) => {
+      s.side.moderationRev += 1;
+    }),
+    onError: (e, what) => handleError(e, what),
+  });
+
   /** Follow the active conversation's bookmarks (or none). */
   function followBookmarks(conv) {
     const shown = conv && ok() && (conv.type === 'channel' || isPerson(conv.name));
@@ -340,6 +361,7 @@ export function createFeatures({
     sections.reset();
     quotes.reset();
     bookmarks.reset();
+    moderation.reset();
   }
 
   // ---------------------------------------------------------------- session
@@ -375,6 +397,8 @@ export function createFeatures({
       });
       schedulePoll();
       scheduleReconcile();
+      // Channel details (archived flags, descriptions); best effort, needs the session up.
+      moderation.loadDetails();
       // Drafts changed while the sidecar was away (or before a reload) go out now.
       for (const key of drafts.dirtyKeys()) syncDraft(key);
       // Channels whose history arrived before the API session was up.
@@ -561,6 +585,8 @@ export function createFeatures({
       reconcileTimer = null;
       if (gen !== session || !ok()) return;
       await reconcileOpen();
+      // Channel details (archived, descriptions) and the member panel's offline members.
+      if (gen === session && ok()) await moderation.refresh();
       if (gen === session && ok()) scheduleReconcile();
     }, RECONCILE_MS);
   }
@@ -1398,6 +1424,8 @@ export function createFeatures({
     sections,
     /** The open conversation's bookmark bar (core/bookmarks.js). */
     bookmarks,
+    /** Kick, ban, operators, channel settings, archived channels (core/moderation.js). */
+    moderation,
 
     /**
      * Sign in to IRC with the password, holding it in memory for the sidecar
@@ -1598,7 +1626,8 @@ export function createFeatures({
 
     /** Conversations to forward to, filtered by `query` (see forward.js). */
     forwardTargets(query = '') {
-      const convs = [...state.conversations.values()];
+      // An archived channel takes no new messages.
+      const convs = [...state.conversations.values()].filter((c) => !(c.type === 'channel' && moderation.isArchived(c)));
       // People without an open DM can receive a forward too.
       const me = casefold(state.self.account || state.self.nick || '');
       for (const name of state.side.people || []) {
@@ -1619,6 +1648,7 @@ export function createFeatures({
       if (!p) return { ok: false, error: 'Pick a conversation.' };
       const conv = getConversation(state, p.name);
       if (p.type === 'channel' && !(conv && conv.joined)) return { ok: false, error: `You are not in ${features.title(label)}.` };
+      if (conv && conv.type === 'channel' && moderation.isArchived(conv)) return { ok: false, error: `${features.title(conv)} is archived.` };
       if (!client.sendForward(conv ? conv.name : p.name, msg.msgid, note)) return { ok: false, error: 'Not connected to chat right now. Try again in a moment.' };
       return { ok: true, title: features.title(label) };
     },
@@ -1834,7 +1864,7 @@ export function createFeatures({
     // ---- pins and saves
     async setPinned(convName, msg, pinned) {
       const conv = getConversation(state, convName);
-      if (!conv || !msg?.msgid || !needApi()) return false;
+      if (!conv || !msg?.msgid || !moderation.allowed(conv) || !needApi()) return false;
       try {
         await api.retrying(() => (pinned ? api.pin(msg.msgid) : api.unpin(msg.msgid)), { statuses: [404] });
         client.apply({ type: 'pinned', target: conv.name, msgid: msg.msgid, pinned });
@@ -2219,7 +2249,7 @@ export function createFeatures({
     // ---- files
     async uploadFiles(convName, files) {
       const conv = getConversation(state, convName);
-      if (!conv || !needApi()) return [];
+      if (!conv || !moderation.allowed(conv) || !needApi()) return [];
       const out = [];
       for (const f of files || []) out.push(await uploadOne(conv, f));
       return out;

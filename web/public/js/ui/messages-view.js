@@ -288,6 +288,8 @@ export function messageNode(msg, header, opts) {
     opts.toolsOn && msg.msgid && !msg.pending && !msg.failed && !msg.deleted && (kind === 'privmsg' || kind === 'action'),
   );
   const editing = actionable && opts.editingId === msg.id && opts.editor;
+  // An archived channel (opts.readOnly) refuses reactions: no picker, chips read-only.
+  const reactOn = actionable && !opts.readOnly;
 
   let textNode = null;
   let mentionsSelf = false;
@@ -361,7 +363,7 @@ export function messageNode(msg, header, opts) {
     ? h(
         'div',
         { class: 'msg-tools', role: 'toolbar', 'aria-label': 'Message actions', dataset: { testid: 'message-tools' } },
-        toolButton('smile', 'Add reaction', 'msg-react', (e) => actions.react(msg, e.currentTarget)),
+        reactOn ? toolButton('smile', 'Add reaction', 'msg-react', (e) => actions.react(msg, e.currentTarget)) : null,
         inThread ? null : toolButton('thread', 'Reply in thread', 'msg-reply', () => actions.reply(msg)),
         toolButton('more', 'More actions', 'msg-more', (e) => actions.more(msg, e.currentTarget)),
       )
@@ -376,7 +378,7 @@ export function messageNode(msg, header, opts) {
     quote,
     attachment,
     !showHeader && state ? state : null,
-    reactionsNode(msg, { ...opts, toolsOn: actionable }),
+    reactionsNode(msg, { ...opts, toolsOn: reactOn }),
     threadLink,
   );
 

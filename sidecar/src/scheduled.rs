@@ -145,6 +145,8 @@ pub enum Refused {
     NotFound,
     /// The author cannot see the conversation (left the channel).
     NotVisible,
+    /// The channel is archived (read-only).
+    Archived,
     /// `reply_to` is not a visible message in that conversation.
     BadReply,
     Empty,
@@ -170,6 +172,7 @@ impl Refused {
             Refused::NotVisible => {
                 ApiError::new(StatusCode::NOT_FOUND, "unknown or invisible conversation")
             }
+            Refused::Archived => crate::channel_meta::ARCHIVED,
             Refused::BadReply => ApiError::new(StatusCode::NOT_FOUND, "unknown thread root"),
             Refused::Empty => ApiError::bad_request("text is empty"),
             Refused::TooLong => ApiError::new(
@@ -344,6 +347,9 @@ pub fn create(
     }
     if !conv.visible_to(conn, me)? {
         return Ok(Err(Refused::NotVisible));
+    }
+    if crate::channel_meta::conv_archived(conn, conv)? {
+        return Ok(Err(Refused::Archived));
     }
     if !reply_ok(conn, me, conv, reply_to)? {
         return Ok(Err(Refused::BadReply));

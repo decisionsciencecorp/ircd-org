@@ -350,6 +350,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     crate::sections::migrate(conn)?;
     crate::ops::migrate(conn)?;
     crate::bookmarks::migrate(conn)?;
+    crate::channel_meta::migrate(conn)?;
     sessions_migrate(conn)?;
     Ok(())
 }

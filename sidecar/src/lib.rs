@@ -9,7 +9,8 @@
 //! emoji, user groups for `@handle` mentions, per-conversation mutes and
 //! do-not-disturb preferences, custom sidebar sections, conversation
 //! bookmarks (with channel operator status from org-mode `JOIN` / `OP` /
-//! `DEOP` records), and Web Push notifications for DMs, mentions,
+//! `DEOP` records), channel descriptions and archive state (from `ARCHIVE` /
+//! `UNARCHIVE` records; archived channels are read-only), and Web Push notifications for DMs, mentions,
 //! and `@channel` / `@here` broadcasts (held back by mutes and DND). With the daemon's
 //! session secret it also mints IRC session tickets, so a reloaded browser
 //! signs back in without a password,
@@ -22,6 +23,7 @@ pub mod activity;
 pub mod api;
 pub mod auth;
 pub mod bookmarks;
+pub mod channel_meta;
 pub mod clock;
 pub mod config;
 pub mod drafts;

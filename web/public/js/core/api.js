@@ -390,6 +390,13 @@ export function createApi({
     dmMessages: (peer, { before, limit } = {}) => get(`/v1/dms/${seg(peer)}/messages`, { before, limit }),
     people: () => get('/v1/people'),
     channels: () => get('/v1/channels'),
+    /** {channels: [{name, archived, archived_at, archived_by, description, is_op}]}; 404 on an older sidecar. */
+    channelDetails: () => get('/v1/channels/details'),
+    /** Set (or with '' clear) a channel's description; channel operators only. Returns the detail object. */
+    putChannelMeta: (channel, description) =>
+      request('PUT', `/v1/channels/${seg(channel)}/meta`, { json: { description: String(description ?? '') } }),
+    /** {channel, members: [{account, is_op}]}: member accounts, online or not. */
+    channelMembers: (channel) => get(`/v1/channels/${seg(channel)}/members`),
     thread: (msgid, { limit } = {}) => get(`/v1/threads/${seg(msgid)}`, { limit }),
     /** {threads: [{conv, root, reply_count, latest_replies, participants, unread_count, last_read}], has_more} */
     threads: ({ before, limit } = {}) => get('/v1/threads', { before, limit }),

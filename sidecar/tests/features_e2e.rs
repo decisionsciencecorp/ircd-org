@@ -4,8 +4,9 @@
 //! on loopback, scheduled send against a fake IRC server on loopback, and
 //! broadcast mentions (`@channel`, `@here`) with user groups, mutes and
 //! do-not-disturb preferences, and the threads index, unread feed, and
-//! read-all markers, custom sidebar sections, and forwarded-message
-//! quotes resolved per caller.
+//! read-all markers, custom sidebar sections, forwarded-message
+//! quotes resolved per caller, and channel descriptions with archived
+//! (read-only) channels.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -2355,5 +2356,211 @@ async fn bookmarks_operators_and_has_search_over_http_survive_restart() {
     assert_eq!(get(addr, "/v1/bookmarks?conv=%23lab", &carol).await.0, 404);
     let r = request(addr, "DELETE", &format!("/v1/bookmarks/{keep}"), Some(&carol), None, b"").await;
     assert_eq!(r.status, 404);
+    running.stop().await.unwrap();
+}
+
+/// An org-mode archive record (`EVENT-LOG.md` 4.2): `account` is the
+/// operator who set `+A` / `-A`, not a member joining or leaving.
+fn archive_record(msgid: &str, command: &str, by: &str, channel: &str) -> Value {
+    let mut v = record(msgid, command, by, channel, "", json!({}));
+    v["ts"] = Value::from("2026-12-29T09:30:00.000Z");
+    v
+}
+
+fn member_names(body: &Value) -> Vec<String> {
+    body["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["account"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_meta_and_archive_over_http_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let accounts = dir.path().join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+    ))
+    .unwrap();
+    append(
+        &log,
+        &[
+            record("j1", "JOIN", "alice", "#lab", "", json!({"dsc/op": "1"})),
+            record("j2", "JOIN", "bob", "#lab", "", json!({"dsc/op": "0"})),
+            record("j3", "JOIN", "carol", "#lab", "", json!({"dsc/op": "0"})),
+            record("c1", "PRIVMSG", "alice", "#lab", "release plan for friday", json!({})),
+            record("c2", "PRIVMSG", "bob", "#lab", "sounds good", json!({})),
+        ],
+    );
+
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    let carol = login(addr, "carol").await;
+    eventually(addr, "/v1/messages?conv=%23lab", &carol, |b| {
+        b["messages"].as_array().is_some_and(|m| m.len() == 2)
+    })
+    .await;
+
+    // ---- Details: defaults, and the plain list is unchanged.
+    let (s, b) = get(addr, "/v1/channels/details", &bob).await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        b,
+        json!({"channels": [{"name": "#lab", "archived": false, "archived_at": null,
+                             "archived_by": null, "description": "", "is_op": false}]})
+    );
+    assert_eq!(get(addr, "/v1/channels", &bob).await.1, json!({"channels": ["#lab"]}));
+
+    // ---- Description: operators only.
+    let meta = |token: String, body: Value| async move {
+        send(addr, "PUT", "/v1/channels/%23lab/meta", &token, Some(body)).await
+    };
+    let (s, b) = meta(alice.clone(), json!({"description": " Release planning "})).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["description"], "Release planning");
+    assert_eq!(b["is_op"], true);
+    assert_eq!(meta(bob.clone(), json!({"description": "mine"})).await.0, 403);
+    assert_eq!(meta(alice.clone(), json!({"description": "x", "archived": true})).await.0, 400);
+    assert_eq!(meta(alice.clone(), json!({"description": "x".repeat(501)})).await.0, 400);
+
+    // ---- Members, offline ones included.
+    let (s, b) = get(addr, "/v1/channels/%23lab/members", &bob).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["channel"], "#lab");
+    assert_eq!(member_names(&b), ["alice", "bob", "carol"]);
+    assert_eq!(b["members"][0]["is_op"], true);
+    assert_eq!(b["members"][1]["is_op"], false);
+
+    // A file, a pin, and a bookmark from before the archive.
+    let up = request(
+        addr,
+        "POST",
+        "/v1/files?conv=%23lab&name=plan.png",
+        Some(&bob),
+        Some("application/octet-stream"),
+        PNG,
+    )
+    .await;
+    assert_eq!(up.status, 201);
+    let file_id = up.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(send(addr, "PUT", "/v1/pins/c1", &bob, None).await.0, 200);
+    let bookmark = json!({"conv": "#lab", "title": "Plan", "url": "https://plan.example/"});
+    let (s, b) = send(addr, "POST", "/v1/bookmarks", &bob, Some(bookmark.clone())).await;
+    assert_eq!(s, 201, "{b}");
+    let mark = b["id"].as_i64().unwrap();
+
+    // ---- ARCHIVE: recorded, not a membership change.
+    append(&log, &[archive_record("a1", "ARCHIVE", "alice", "#lab")]);
+    let b = eventually(addr, "/v1/channels/details", &bob, |b| {
+        b["channels"][0]["archived"] == true
+    })
+    .await;
+    assert_eq!(b["channels"][0]["archived_by"], "alice");
+    assert_eq!(b["channels"][0]["archived_at"], "2026-12-29T09:30:00.000Z");
+    assert_eq!(b["channels"][0]["description"], "Release planning");
+    let (_, b) = get(addr, "/v1/channels/%23lab/members", &bob).await;
+    assert_eq!(member_names(&b), ["alice", "bob", "carol"]);
+
+    let archived = json!({"error": "channel is archived"});
+    let up = request(
+        addr,
+        "POST",
+        "/v1/files?conv=%23lab&name=late.png",
+        Some(&alice),
+        Some("application/octet-stream"),
+        PNG,
+    )
+    .await;
+    assert_eq!((up.status, up.json()), (403, archived.clone()));
+    // Operators too; the file by its own uploader.
+    for (who, method, path, body) in [
+        (&alice, "PUT", "/v1/pins/c2".to_string(), None),
+        (&bob, "DELETE", "/v1/pins/c1".to_string(), None),
+        (&alice, "POST", "/v1/bookmarks".to_string(), Some(bookmark.clone())),
+        (&alice, "DELETE", format!("/v1/bookmarks/{mark}"), None),
+        (&bob, "DELETE", format!("/v1/files/{file_id}"), None),
+    ] {
+        let (s, b) = send(addr, method, &path, who, body).await;
+        assert_eq!((s, &b), (403, &archived), "{method} {path}");
+    }
+    // Reads keep working; description edits stay allowed.
+    assert_eq!(get(addr, "/v1/messages?conv=%23lab", &carol).await.0, 200);
+    let (s, b) = search(addr, &carol, "release in:#lab").await;
+    assert_eq!((s, hit_ids(&b)), (200, vec!["c1".to_string()]));
+    assert_eq!(get(addr, "/v1/pins?conv=%23lab", &carol).await.1["pins"][0]["message"]["msgid"], "c1");
+    let dl = request(addr, "GET", &format!("/v1/files/{file_id}"), Some(&carol), None, b"").await;
+    assert_eq!(dl.status, 200);
+    assert_eq!(meta(alice.clone(), json!({"description": "Archived: release planning"})).await.0, 200);
+
+    // ---- Restart: archive state and description persist.
+    running.stop().await.unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    let carol = login(addr, "carol").await;
+    let (_, b) = get(addr, "/v1/channels/details", &bob).await;
+    assert_eq!(
+        b,
+        json!({"channels": [{"name": "#lab", "archived": true,
+                             "archived_at": "2026-12-29T09:30:00.000Z", "archived_by": "alice",
+                             "description": "Archived: release planning", "is_op": false}]})
+    );
+    assert_eq!(send(addr, "PUT", "/v1/pins/c2", &alice, None).await.0, 403);
+
+    // ---- Offline kick: carol loses history, search, and the member list.
+    let mut kick = record("k1", "KICK", "carol", "#lab", "", json!({}));
+    kick["prefix"] = Value::from("alice!alice@dsc.local");
+    append(&log, &[kick]);
+    let b = eventually(addr, "/v1/channels/%23lab/members", &bob, |b| {
+        b["members"].as_array().is_some_and(|m| m.len() == 2)
+    })
+    .await;
+    assert_eq!(member_names(&b), ["alice", "bob"]);
+    assert_eq!(get(addr, "/v1/messages?conv=%23lab", &carol).await.0, 404);
+    assert_eq!(search(addr, &carol, "release in:#lab").await.0, 404);
+    let (s, b) = search(addr, &carol, "release").await;
+    assert_eq!((s, hit_ids(&b)), (200, Vec::<String>::new()));
+    assert_eq!(get(addr, "/v1/channels/%23lab/members", &carol).await.0, 404);
+    assert_eq!(get(addr, "/v1/channels/details", &carol).await.1, json!({"channels": []}));
+    let up = request(addr, "POST", "/v1/files?conv=%23lab&name=x.png", Some(&carol), None, PNG).await;
+    assert_eq!(up.status, 404, "non-members never learn it is archived");
+
+    // ---- UNARCHIVE: writable again; time and operator cleared.
+    append(&log, &[archive_record("u1", "UNARCHIVE", "alice", "#lab")]);
+    let b = eventually(addr, "/v1/channels/details", &alice, |b| {
+        b["channels"][0]["archived"] == false
+    })
+    .await;
+    assert_eq!(b["channels"][0]["archived_at"], Value::Null);
+    assert_eq!(b["channels"][0]["archived_by"], Value::Null);
+    assert_eq!(b["channels"][0]["is_op"], true);
+    assert_eq!(send(addr, "PUT", "/v1/pins/c2", &alice, None).await.0, 200);
+    assert_eq!(send(addr, "DELETE", "/v1/pins/c1", &bob, None).await.0, 204);
+    assert_eq!(send(addr, "POST", "/v1/bookmarks", &bob, Some(bookmark)).await.0, 201);
+    assert_eq!(send(addr, "DELETE", &format!("/v1/bookmarks/{mark}"), &alice, None).await.0, 204);
+    assert_eq!(send(addr, "DELETE", &format!("/v1/files/{file_id}"), &bob, None).await.0, 204);
+    let up = request(
+        addr,
+        "POST",
+        "/v1/files?conv=%23lab&name=after.png",
+        Some(&alice),
+        Some("application/octet-stream"),
+        PNG,
+    )
+    .await;
+    assert_eq!(up.status, 201);
     running.stop().await.unwrap();
 }

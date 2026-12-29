@@ -35,6 +35,7 @@ import {
   permalinkDeps,
   withoutHash,
 } from '../core/permalink.js';
+import { browseSections, confirmText, isModeratable, maskLabel, messageMenuActions, moderationItems, MODERATION_TEXT } from '../core/moderation.js';
 import { createPush } from '../core/push.js';
 import { createScheduled, describeSendAt } from '../core/scheduled.js';
 import { highlightTerms, SEARCH_HINTS } from '../core/search.js';
@@ -586,20 +587,23 @@ async function main() {
       bookmarksSig = null;
       return;
     }
-    const sig = `${conv.key}|${side().bookmarksRev}`;
+    const archived = archivedConv(conv);
+    const sig = `${conv.key}|${side().bookmarksRev}|${archived}`;
     if (sig === bookmarksSig) return;
     bookmarksSig = sig;
     const add = $('bookmark-add');
+    // An archived channel refuses new and removed bookmarks: the bar is read-only.
+    add.hidden = archived;
     add.disabled = view.full;
     add.title = view.full ? 'This conversation has as many bookmarks as it can hold' : 'Add a bookmark';
-    $('bookmarks-list').replaceChildren(...view.items.map(bookmarkItem));
+    $('bookmarks-list').replaceChildren(...view.items.map((b) => bookmarkItem(b, archived)));
   }
-  function bookmarkItem(b) {
+  function bookmarkItem(b, archived = false) {
     // Only a link that passed core/bookmarks.js safeBookmarkUrl gets an href.
     const link = b.href
       ? h('a', { class: 'bookmark-link', href: b.href, target: '_blank', rel: 'noopener noreferrer', title: `${b.title} (${bookmarkHost(b.href)})`, dataset: { testid: 'bookmark-link' } }, b.title)
       : h('span', { class: 'bookmark-link bookmark-unsafe', title: 'This link cannot be opened', dataset: { testid: 'bookmark-link' } }, b.title);
-    const remove = b.canDelete
+    const remove = b.canDelete && !archived
       ? h(
           'button',
           {
@@ -713,6 +717,7 @@ async function main() {
   $('forward-filter').addEventListener('input', () => renderForwardTargets());
   $('forward-cancel').addEventListener('click', () => $('forward-dialog').close());
   $('forward-dialog').addEventListener('close', () => {
+    if ($('forward-dialog').open) return; // reopened before this queued event ran
     forwardFor = null;
   });
   $('forward-form').addEventListener('submit', (e) => {
@@ -748,7 +753,7 @@ async function main() {
 
   /** Schedule for later from a composer. Resolves true once queued (the composer then clears). */
   function scheduleFrom(conv, text, replyTo = null) {
-    if (!conv || !scheduleOn()) return false;
+    if (!conv || !scheduleOn() || !features.moderation.allowed(conv)) return false;
     const label = convLabel(conv);
     return scheduleDialog.open({
       toLabel: `${features.title(conv)}${replyTo ? ' (thread reply)' : ''}`,
@@ -972,6 +977,8 @@ async function main() {
   });
 
   const isGroup = (conv) => Boolean(conv && conv.type === 'channel' && isGroupDmName(conv.name));
+  /** An archived channel (core/moderation.js: live MODE state, else the sidecar). */
+  const archivedConv = (conv) => Boolean(conv && conv.type === 'channel' && features.moderation.isArchived(conv));
 
   function inviteError(text) {
     setText($('invite-error'), text || '');
@@ -1266,7 +1273,11 @@ async function main() {
   }
 
   /** Run a message action by id (from the More menu or the action sheet). */
-  function runMessageAction(id, conv, msg, where) {
+  function runMessageAction(id, conv, msg, where, anchor = null) {
+    if (id === 'moderate') {
+      openModerateMenu(anchor || messageAnchor(msg, where), conv, msg.author, msg.account || null);
+      return;
+    }
     runAction(id, {
       features,
       conv: conv.name,
@@ -1290,13 +1301,27 @@ async function main() {
     return done;
   }
 
-  function actionsFor(msg, where, { sheet = false } = {}) {
-    return messageActions({ own: features.isOwn(msg), where, pinned: msg.pinned, threads: features.threadsOn(), sheet, forward: features.canForward(msg) });
+  /**
+   * Menu / sheet actions for a message: core/mobile.js messageActions, minus
+   * what an archived channel refuses, plus "Moderate…" for an operator on
+   * someone else's message (core/moderation.js messageMenuActions).
+   */
+  function actionsFor(conv, msg, where, { sheet = false } = {}) {
+    const own = features.isOwn(msg);
+    const items = messageActions({ own, where, pinned: msg.pinned, threads: features.threadsOn(), sheet, forward: features.canForward(msg) });
+    const moderate = !own && Boolean(msg.author) && features.moderation.canModerateTarget(conv, msg.author);
+    return messageMenuActions(items, { archived: archivedConv(conv), moderate });
+  }
+
+  /** The message's row on screen (the moderation menu's anchor after the action sheet). */
+  function messageAnchor(msg, where) {
+    const pane = where === 'thread' ? $('thread-list') : list;
+    return pane.querySelector(`[data-testid="message"][data-id="${CSS.escape(String(msg.id))}"]`) || $('header-more');
   }
 
   function openMessageMenu(conv, msg, anchor, where) {
-    const items = actionsFor(msg, where).map((it) =>
-      menuItem(`msg-menu-${it.id}`, it.icon, it.label, () => runMessageAction(it.id, conv, msg, where), Boolean(it.danger)),
+    const items = actionsFor(conv, msg, where).map((it) =>
+      menuItem(`msg-menu-${it.id}`, it.icon, it.label, () => runMessageAction(it.id, conv, msg, where, anchor), Boolean(it.danger)),
     );
     openPopover(anchor, h('div', { class: 'menu-list', role: 'menu', dataset: { testid: 'message-menu' } }, items));
   }
@@ -1308,7 +1333,7 @@ async function main() {
     closePopover();
     openActionSheet(actionSheet, {
       msg,
-      items: actionsFor(msg, where, { sheet: true }),
+      items: actionsFor(conv, msg, where, { sheet: true }),
       reactions: COMMON_REACTIONS,
       onReact: (emoji) => features.toggleReaction(conv.name, msg, emoji),
       onAction: (id) => runMessageAction(id, conv, msg, where),
@@ -1328,10 +1353,247 @@ async function main() {
     const group = isGroup(conv);
     if (isChan && conv.joined) items.push(menuItem('header-menu-invite', 'plus', group ? 'Add people' : 'Invite people', inviteDialog));
     if (group && conv.joined && features.enabled) items.push(menuItem('header-menu-rename', 'edit', 'Rename', renameDialog));
+    if (isModeratable(conv) && conv.joined) items.push(menuItem('header-menu-settings', 'edit', 'Channel settings', () => openSettings()));
     items.push(...muteItems(conv));
     if (sectionsOn()) items.push(menuItem('conv-menu-move', 'folder', 'Move to section…', () => openMoveMenu($('header-more'), conv)));
     items.push(menuItem('header-menu-leave', 'close', group ? 'Leave conversation' : isChan ? 'Leave channel' : 'Close conversation', leaveActive, isChan));
     openPopover(e.currentTarget, h('div', { class: 'menu-list', role: 'menu', dataset: { testid: 'header-menu' } }, items));
+  });
+
+  // ---------------------------------------------------------------- channel settings
+  // core/moderation.js decides who may change what; this is the dialog.
+  // Everyone in the channel sees the topic and the description; operators
+  // edit them, open the ban list, and archive or unarchive the channel.
+  let settingsFor = null; // channel key
+  let settingsOpened = { topic: '', description: '' }; // field values when the dialog opened
+  const settingsDialog = $('settings-dialog');
+
+  function settingsError(text) {
+    setText($('settings-error'), text || '');
+    $('settings-error').hidden = !text;
+  }
+
+  function settingsConv() {
+    const conv = settingsFor ? state.conversations.get(settingsFor) : null;
+    return conv && isModeratable(conv) ? conv : null;
+  }
+
+  /** Show the main step (fields) or the archive confirm step. */
+  function settingsStep(step) {
+    $('settings-main').hidden = step !== 'main';
+    $('archive-step').hidden = step !== 'archive';
+  }
+
+  /** Who may edit what right now (op status can change while the dialog is open). */
+  function renderSettingsControls() {
+    const conv = settingsConv();
+    if (!conv || !settingsDialog.open) return;
+    const mod = features.moderation;
+    const op = mod.canModerate(conv);
+    const topicEditable = canEditTopic(state, conv);
+    const descOn = features.isOk() && mod.available !== false;
+    const archived = archivedConv(conv);
+    $('settings-topic').readOnly = !topicEditable;
+    $('settings-description').readOnly = !(op && descOn);
+    const hint = !op
+      ? 'Only channel operators can change these settings.'
+      : !descOn
+        ? 'Descriptions need the history service, which is not available right now.'
+        : 'Everyone in the channel sees the topic and the description.';
+    setText($('settings-hint'), hint);
+    $('settings-admin').hidden = !op;
+    const canArchive = op && mod.canArchive();
+    $('settings-archive').hidden = !(canArchive && !archived);
+    $('settings-unarchive').hidden = !(canArchive && archived);
+    $('settings-save').hidden = !(topicEditable || (op && descOn));
+  }
+
+  function openSettings() {
+    const conv = activeConversation(state);
+    if (!isModeratable(conv) || !conv.joined) return;
+    closePopover();
+    settingsFor = conv.key;
+    setText($('settings-title'), `${conv.name} settings`);
+    settingsOpened = { topic: conv.topic || '', description: features.moderation.description(conv) };
+    $('settings-topic').value = settingsOpened.topic;
+    $('settings-description').value = settingsOpened.description;
+    settingsError('');
+    settingsStep('main');
+    $('settings-save').disabled = false;
+    if (!settingsDialog.open) settingsDialog.showModal();
+    renderSettingsControls();
+  }
+
+  $('channel-description').addEventListener('click', () => openSettings());
+  $('settings-close').addEventListener('click', () => settingsDialog.close());
+  settingsDialog.addEventListener('close', () => {
+    if (settingsDialog.open) return; // reopened before this queued event ran
+    settingsFor = null;
+  });
+  $('settings-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const conv = settingsConv();
+    const save = $('settings-save');
+    if (!conv || save.disabled || save.hidden) return;
+    save.disabled = true;
+    settingsError('');
+    const topic = $('settings-topic');
+    const desc = $('settings-description');
+    // Only what was edited here: a topic or description changed elsewhere meanwhile stays.
+    const res = await features.moderation.saveSettings(conv, {
+      topic: topic.readOnly || topic.value === settingsOpened.topic ? null : topic.value,
+      description: desc.readOnly || desc.value === settingsOpened.description ? null : desc.value,
+    });
+    save.disabled = false;
+    if (res.ok) {
+      settingsDialog.close();
+      schedule();
+      return;
+    }
+    settingsError(res.error);
+  });
+  $('settings-bans').addEventListener('click', () => {
+    const conv = settingsConv();
+    if (conv) openBans(conv);
+  });
+  function askArchive(on) {
+    const conv = settingsConv();
+    if (!conv) return;
+    setText(
+      $('archive-message'),
+      on
+        ? `Archive ${conv.name}? It becomes read-only for everyone: no new messages, reactions, edits, or uploads. History, search, and links keep working, and an operator can unarchive it.`
+        : `Unarchive ${conv.name}? Everyone in it can send messages again.`,
+    );
+    const ok = $('archive-confirm');
+    setText(ok, on ? 'Archive' : 'Unarchive');
+    ok.className = on ? 'btn btn-danger' : 'btn btn-primary';
+    ok.dataset.archive = String(on);
+    settingsStep('archive');
+    ok.focus();
+  }
+  $('settings-archive').addEventListener('click', () => askArchive(true));
+  $('settings-unarchive').addEventListener('click', () => askArchive(false));
+  $('archive-cancel').addEventListener('click', () => {
+    settingsStep('main');
+    renderSettingsControls();
+  });
+  $('archive-confirm').addEventListener('click', () => {
+    const conv = settingsConv();
+    if (conv && features.moderation.setArchived(conv, $('archive-confirm').dataset.archive === 'true')) settingsDialog.close();
+    else settingsStep('main');
+  });
+  $('archived-unarchive').addEventListener('click', () => {
+    const conv = activeConversation(state);
+    if (conv) features.moderation.setArchived(conv, false);
+  });
+
+  // ---------------------------------------------------------------- moderation (kick, ban, operators)
+  /**
+   * The moderation menu for `nick` in `conv` (operators only, never yourself
+   * or in a group DM): Make / Remove operator (connected members), Remove,
+   * Ban. `account` is the message's account, for an author who is offline.
+   */
+  function openModerateMenu(anchor, conv, nick, account = null) {
+    const mod = features.moderation;
+    if (!anchor || !mod.canModerateTarget(conv, nick)) return;
+    const t = mod.target(conv, nick, account);
+    const items = moderationItems({ nick: t.nick, connected: t.connected, op: t.op }).map((it) =>
+      menuItem(it.testid, it.icon, it.label, () => {
+        if (it.id === 'op') mod.setOp(conv, t.nick, !t.op);
+        else openModerateDialog(it.id, conv, t.nick);
+      }, Boolean(it.danger)),
+    );
+    openPopover(
+      anchor,
+      h('div', { class: 'menu-list', role: 'menu', 'aria-label': `Moderate ${t.nick}`, dataset: { testid: 'moderate-menu', nick: t.nick } }, h('div', { class: 'menu-heading' }, t.nick), items),
+    );
+  }
+
+  let moderateFor = null; // {kind: 'kick' | 'ban', key, nick}
+  const moderateDialog = $('moderate-dialog');
+  function openModerateDialog(kind, conv, nick) {
+    moderateFor = { kind, key: conv.key, nick };
+    const text = confirmText(kind, nick, conv.name);
+    setText($('moderate-title'), text.title);
+    setText($('moderate-message'), text.body);
+    setText($('moderate-confirm'), text.ok);
+    moderateDialog.dataset.kind = kind;
+    $('moderate-reason').value = '';
+    $('moderate-also-kick-row').hidden = kind !== 'ban';
+    $('moderate-also-kick').checked = true;
+    moderateDialog.showModal();
+    $('moderate-reason').focus();
+  }
+  $('moderate-cancel').addEventListener('click', () => moderateDialog.close());
+  moderateDialog.addEventListener('close', () => {
+    if (moderateDialog.open) return; // reopened before this queued event ran
+    moderateFor = null;
+  });
+  $('moderate-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const f = moderateFor;
+    const conv = f ? state.conversations.get(f.key) : null;
+    if (conv) {
+      const reason = $('moderate-reason').value;
+      if (f.kind === 'ban') features.moderation.ban(conv, f.nick, { reason, alsoKick: $('moderate-also-kick').checked });
+      else features.moderation.kick(conv, f.nick, reason);
+    }
+    moderateDialog.close();
+  });
+
+  // Ban list: MODE #c b, kept current by live +b / -b (conv.bans).
+  let bansFor = null;
+  let bansSig = null;
+  const bansDialog = $('bans-dialog');
+  function openBans(conv) {
+    bansFor = conv.key;
+    bansSig = null;
+    setText($('bans-title'), `Banned from ${conv.name}`);
+    features.moderation.listBans(conv);
+    if (!bansDialog.open) bansDialog.showModal();
+    renderBans();
+  }
+  function renderBans() {
+    if (!bansDialog.open) return;
+    const conv = bansFor ? state.conversations.get(bansFor) : null;
+    const b = conv ? conv.bans : null;
+    const canRemove = Boolean(conv && features.moderation.canModerate(conv));
+    const sig = `${bansFor}|${b ? `${b.loading}|${b.masks.join(',')}` : 'none'}|${canRemove}`;
+    if (sig === bansSig) return;
+    bansSig = sig;
+    const loading = !b || b.loading;
+    $('bans-status').hidden = !loading;
+    setText($('bans-status'), loading ? (conv && conv.joined ? 'Loading…' : 'Join the channel to see its bans.') : '');
+    $('bans-empty').hidden = loading || b.masks.length > 0;
+    $('bans-list').replaceChildren(
+      ...(loading ? [] : b.masks).map((mask) =>
+        h(
+          'li',
+          { class: 'ban-item', dataset: { testid: 'ban-item', mask } },
+          h('span', { class: 'ban-mask', dataset: { testid: 'ban-label' } }, maskLabel(mask), maskLabel(mask) !== mask ? h('code', {}, ` ${mask}`) : null),
+          canRemove
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-small',
+                  dataset: { testid: 'ban-remove', mask },
+                  'aria-label': `Lift the ban on ${maskLabel(mask)}`,
+                  onclick: () => features.moderation.unban(conv, mask),
+                },
+                'Lift ban',
+              )
+            : null,
+        ),
+      ),
+    );
+  }
+  $('bans-close').addEventListener('click', () => bansDialog.close());
+  bansDialog.addEventListener('close', () => {
+    if (bansDialog.open) return; // reopened before this queued event ran
+    bansFor = null;
+    bansSig = null;
   });
 
   // ---------------------------------------------------------------- custom sidebar sections
@@ -1526,7 +1788,8 @@ async function main() {
   const mainPane = $('conversation');
   const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
   mainPane.addEventListener('dragover', (e) => {
-    if (!features.isOk() || !hasFiles(e) || !activeConversation(state)) return;
+    const conv = activeConversation(state);
+    if (!features.isOk() || !hasFiles(e) || !conv || archivedConv(conv)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
     $('drop-hint').hidden = false;
@@ -1790,6 +2053,9 @@ async function main() {
   // draft (the same one the thread pane's composer shows).
   const replyBoxes = new Map();
   function threadReplyBox(it) {
+    // An archived channel takes no replies: the thread is read-only here.
+    const pc = parseConvLabel(it.conv);
+    if (pc && pc.type === 'channel' && features.moderation.isArchived(pc.name)) return null;
     const key = `${it.conv}\u001f${it.rootId}`;
     const have = replyBoxes.get(key);
     if (have) {
@@ -2069,7 +2335,8 @@ async function main() {
   /** The sidebar's channels and direct-message rows, in default order (no custom sections). */
   function sidebarRows() {
     // Group DMs are channels on IRC but direct messages here.
-    const chans = channelList(state).filter((c) => !isGroupDmName(c.name));
+    // Archived channels leave the sidebar (custom sections too); Browse lists them.
+    const chans = channelList(state).filter((c) => !isGroupDmName(c.name) && !features.moderation.isArchived(c));
     const rows = [
       ...dmList(state).map((d) => ({ conv: d, sort: casefold(d.name) })),
       ...features.groupDmList().map((g) => {
@@ -2335,6 +2602,12 @@ async function main() {
     const noun = members.length === 1 ? 'member' : 'members';
     setText($('member-count-label'), ` ${noun}`);
     $('member-count').title = `${members.length} ${noun}`;
+    // The sidecar's channel description: one line under the header; a click opens settings.
+    const desc = isModeratable(conv) ? features.moderation.description(conv) : '';
+    const descEl = $('channel-description');
+    descEl.hidden = !desc;
+    setText(descEl, desc ? desc.replace(/\s*\n\s*/g, ' · ') : '');
+    descEl.title = desc;
     const tabs = $('conv-tabs');
     tabs.hidden = !(conv && features.enabled);
     const tab = currentTab(conv);
@@ -2352,22 +2625,33 @@ async function main() {
   function renderMembers(conv, threadShown) {
     const panel = $('member-panel');
     panel.hidden = !(conv && ui.membersOpen && !threadShown && ui.view === 'conversation' && convVisible());
+    // Offline members come from the sidecar while the panel shows a channel.
+    features.moderation.watch(panel.hidden ? null : conv.name);
     if (panel.hidden) return;
     const ul = $('member-list');
     clear(ul);
     const selfKey = state.self.nick ? casefold(state.self.nick) : null;
-    for (const m of memberList(state, conv)) {
+    const mod = features.moderation;
+    const canMod = mod.canModerate(conv);
+    let offlineHead = false;
+    // Connected members first (ops, then by name), then members who are not connected.
+    for (const m of mod.rows(conv)) {
       const isSelfMember = casefold(m.nick) === selfKey;
+      if (m.offline && !offlineHead) {
+        offlineHead = true;
+        ul.appendChild(h('li', { class: 'member-section', dataset: { testid: 'member-offline-head' } }, 'Not connected'));
+      }
+      const presence = m.offline ? 'presence offline' : m.away ? 'presence away' : 'presence';
       ul.appendChild(
         h(
           'li',
-          {},
+          { class: m.offline ? 'member-row offline' : 'member-row' },
           h(
             'button',
             {
               class: 'member',
-              dataset: { testid: 'member-item', nick: m.nick, away: String(m.away), op: String(m.op) },
-              title: isSelfMember ? 'You' : `Message ${m.nick}`,
+              dataset: { testid: 'member-item', nick: m.nick, away: String(m.away), op: String(m.op), offline: String(Boolean(m.offline)) },
+              title: isSelfMember ? 'You' : m.offline ? `${m.nick} is not connected. Message ${m.nick}` : `Message ${m.nick}`,
               onclick: () => {
                 if (isSelfMember) return;
                 client.openDm(m.nick);
@@ -2375,11 +2659,22 @@ async function main() {
                 composer.focus();
               },
             },
-            h('span', { class: m.away ? 'presence away' : 'presence', dataset: { testid: 'member-presence' } }),
+            h('span', { class: presence, dataset: { testid: 'member-presence' } }),
             h('span', { class: 'member-name' }, m.nick, isSelfMember ? ' (you)' : ''),
             m.away && m.awayMessage ? h('span', { class: 'away-text' }, m.awayMessage) : null,
             m.op ? h('span', { class: 'badge', title: 'Channel operator' }, 'op') : null,
           ),
+          canMod && !isSelfMember
+            ? h('button', {
+                type: 'button',
+                class: 'icon-btn member-menu',
+                title: `Moderate ${m.nick}`,
+                'aria-label': `Moderate ${m.nick}`,
+                'aria-haspopup': 'menu',
+                dataset: { testid: 'member-menu', nick: m.nick },
+                onclick: (e) => openModerateMenu(e.currentTarget, conv, m.nick),
+              }, icon('more', { size: 16 }))
+            : null,
         ),
       );
     }
@@ -2442,7 +2737,8 @@ async function main() {
     }
     const which = tab === 'files' ? side().files : side().pins;
     const data = which.key === conv.key ? which : { items: [], loading: true, error: null, loaded: false };
-    const sig = `${tab}|${conv.key}|${data.items.map((x) => x.id || x.message?.msgid).join(',')}|${data.loading}|${data.error}|${data.loaded}`;
+    const archived = archivedConv(conv);
+    const sig = `${tab}|${conv.key}|${data.items.map((x) => x.id || x.message?.msgid).join(',')}|${data.loading}|${data.error}|${data.loaded}|${archived}`;
     if (sig === ui.paneSig) return;
     ui.paneSig = sig;
     if (tab === 'files') {
@@ -2450,15 +2746,18 @@ async function main() {
         now: Date.now(),
         selfAccount: state.self.account,
         onDownload: downloadFile,
-        onDelete: async (f) => {
-          if (await confirmDialog(`Delete "${f.name}"? It is removed for everyone.`)) features.deleteFile(f);
-        },
+        // An archived channel refuses file deletes.
+        onDelete: archived
+          ? null
+          : async (f) => {
+              if (await confirmDialog(`Delete "${f.name}"? It is removed for everyone.`)) features.deleteFile(f);
+            },
       });
     } else {
       renderPins(pinsPane, data, {
         now: Date.now(),
         onJump: (p) => jump(convLabel(conv), p.message.msgid),
-        onUnpin: (p) => features.setPinned(conv.name, p.message, false),
+        onUnpin: archived ? null : (p) => features.setPinned(conv.name, p.message, false),
       });
     }
   }
@@ -2467,8 +2766,14 @@ async function main() {
     $('empty-state').hidden = Boolean(conv);
     const tab = currentTab(conv);
     const showList = Boolean(conv) && tab === 'messages';
+    const archived = archivedConv(conv);
     list.hidden = !showList;
-    $('composer').hidden = Boolean(conv) && tab !== 'messages';
+    // An archived channel is read-only: no composer, a banner instead.
+    $('composer').hidden = Boolean(conv) && (tab !== 'messages' || archived);
+    $('archived-banner').hidden = !(showList && archived);
+    setText($('archived-text'), MODERATION_TEXT.archivedBanner);
+    $('archived-unarchive').hidden = !(archived && features.moderation.canModerate(conv) && features.moderation.canArchive());
+    if (archived) $('composer-error').hidden = true;
     $('uploads').hidden = !showList;
     $('composer-attach').hidden = !features.enabled;
     composer.setEnabled(Boolean(conv) && client.isReady());
@@ -2494,7 +2799,8 @@ async function main() {
     const sig = [
       conv.key, conv.log.rev, state.self.nick, conv.log.loadingOlder, canOlder, hl?.seq, editingId,
       JSON.stringify(conv.divider), side().blobRev, features.threadsOn(), ctx?.anchor, ui.toolsFor, side().status,
-      client.isReady(), features.title(conv), customEmoji?.rev, groupsSig(), state.self.account,
+      client.isReady(), features.title(conv), customEmoji?.rev, groupsSig(), state.self.account, archived,
+      features.moderation.canModerate(conv),
     ].join('|');
     if (sig === ui.renderedSig) return;
     const same = ui.renderedKey === conv.key;
@@ -2526,6 +2832,7 @@ async function main() {
       customEmoji: emojiView(),
       convTitle: (l) => features.title(l),
       quotesLive: features.isOk(),
+      readOnly: archived,
     });
     if ((editorFocused || ui.focusEditor) && editingId && ui.editorInput) {
       ui.focusEditor = false;
@@ -2584,12 +2891,16 @@ async function main() {
     const replies = threadItems(conv.log, t.root);
     const hl = highlightFor(conv, 'thread');
     const editingId = editorFor(conv, 'thread');
+    const archived = archivedConv(conv);
     const sig = [
       t.root, conv.log.rev, t.loading, t.error, hl?.seq, editingId, side().blobRev, ui.toolsFor, state.self.nick,
-      client.isReady(), side().status, customEmoji?.rev, groupsSig(), state.self.account,
+      client.isReady(), side().status, customEmoji?.rev, groupsSig(), state.self.account, archived,
+      features.moderation.canModerate(conv),
     ].join('|');
-    threadComposer.setEnabled(client.isReady() && Boolean(root) && !root.deleted);
-    threadComposer.setScheduleAvailable(Boolean(root) && !root.deleted && scheduleOn());
+    $('thread-composer').hidden = archived;
+    if (archived) $('thread-composer-error').hidden = true;
+    threadComposer.setEnabled(client.isReady() && Boolean(root) && !root.deleted && !archived);
+    threadComposer.setScheduleAvailable(Boolean(root) && !root.deleted && scheduleOn() && !archived);
     if (sig === ui.threadSig) return true;
     const wasThread = ui.threadSig && ui.threadSig.startsWith(`${t.root}|`);
     ui.threadSig = sig;
@@ -2618,6 +2929,7 @@ async function main() {
       customEmoji: emojiView(),
       convTitle: (l) => features.title(l),
       quotesLive: features.isOk(),
+      readOnly: archived,
     });
     if (root) {
       const rootEl = tlist.querySelector(`[data-msgid="${CSS.escape(root.msgid)}"]`);
@@ -2747,6 +3059,7 @@ async function main() {
     const narrow = NARROW.matches;
     const sig = [
       ui.view, labels, triage.rev, narrow, mutes, groupsSig(), customEmoji?.rev, side().blobRev, state.self.nick,
+      features.moderation.archivedChannels().map((a) => a.name).join(','),
     ].join('|');
     if (sig === ui.viewSig) return;
     ui.viewSig = sig;
@@ -2883,12 +3196,16 @@ async function main() {
     const filter = casefold($('browse-filter').value.trim());
     const ul = $('browse-list');
     clear(ul);
-    const items = state.directory.items.filter(
+    // Archived channels are listed apart, never also as an ordinary row.
+    const sections = browseSections(state.directory.items, features.moderation.archivedChannels());
+    const items = sections.active.filter(
       (i) => !filter || casefold(i.channel).includes(filter) || casefold(i.topic).includes(filter),
     );
+    const archivedItems = sections.archived.filter((a) => !filter || casefold(a.name).includes(filter));
+    renderBrowseArchived(archivedItems);
     setText(
       $('browse-status'),
-      state.directory.loading ? 'Loading channels…' : items.length ? `${items.length} channel${items.length === 1 ? '' : 's'}` : 'No channels found.',
+      state.directory.loading ? 'Loading channels…' : items.length ? `${items.length} channel${items.length === 1 ? '' : 's'}` : archivedItems.length ? 'No active channels found.' : 'No channels found.',
     );
     for (const item of items) {
       const conv = state.conversations.get(casefold(item.channel));
@@ -2920,6 +3237,36 @@ async function main() {
         ),
       );
     }
+  }
+
+  /** Browse: the Archived section; a row opens the channel (read-only). */
+  function renderBrowseArchived(archived) {
+    $('browse-archived').hidden = !archived.length;
+    $('browse-archived-list').replaceChildren(
+      ...archived.map((a) =>
+        h(
+          'li',
+          { class: 'browse-item archived', dataset: { testid: 'browse-archived-item', channel: a.name } },
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'browse-open linkish',
+              dataset: { testid: 'browse-archived-open' },
+              onclick: () => {
+                if (a.joined) client.setActive(a.name);
+                else client.join(a.name, { focus: true });
+                browseDialog.close();
+                ui.tab = 'messages';
+                showConversation('list');
+              },
+            },
+            h('span', { class: 'browse-name' }, a.name),
+            h('span', { class: 'muted' }, ' · archived'),
+          ),
+        ),
+      ),
+    );
   }
 
   /**
@@ -2960,6 +3307,8 @@ async function main() {
       // Never show one account's scheduled messages to the next sign-in.
       if (scheduled && (scheduled.loaded || scheduled.loading)) scheduled.reset();
       if (scheduleDialog.isOpen()) $('schedule-dialog').close();
+      // Moderation dialogs belong to the signed-in account.
+      for (const id of ['settings-dialog', 'moderate-dialog', 'bans-dialog']) if ($(id).open) $(id).close();
       // The next sign-in starts with no switcher history.
       switcher.close();
       shortcutsDialog.close();
@@ -2998,6 +3347,12 @@ async function main() {
         ui.editorInput = null;
       }
     }
+    // An archived channel cannot be edited in: drop an editor left open.
+    if (ui.editing && archivedConv(state.conversations.get(ui.editing.key))) {
+      ui.editing = null;
+      ui.editor = null;
+      ui.editorInput = null;
+    }
     restoreDrafts(conv);
     renderShell(conv);
     renderRail();
@@ -3025,6 +3380,8 @@ async function main() {
     }
     renderToasts();
     renderDirectory();
+    renderBans();
+    renderSettingsControls();
     if ($('invite-dialog').open) renderInvitePeople();
     switcher.refresh();
     if (!$('dm-dialog').open) return;

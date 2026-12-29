@@ -19,7 +19,12 @@ This runs:
   `pins`, `saves`, `ops` (the `dsc/op` JOIN tag, `OP` / `DEOP`, an ignored
   `OP` for a non-member, `PART` / `KICK`, `+dsc/op` never trusted), and
   `bookmarks` (URL and title rules, member-only access, delete by the adder,
-  an operator, or nobody else, the per-conversation cap);
+  an operator, or nobody else, the per-conversation cap), and
+  `channel_meta` (`ARCHIVE` / `UNARCHIVE` ingest deduplicated and never a
+  membership change, details defaults and authz, description operator-only
+  and validated, the members route, every refused mutation in an archived
+  channel answering `403` and working again after `UNARCHIVE`, reads still
+  `200`, and a kicked member getting `404` for history and `in:` search);
 - `tests/e2e.rs`, which starts the service on an ephemeral loopback port with
   a temp event log and database, appends fixture records for alice and bob
   (JOIN, channel PRIVMSG, DM, thread reply, reactions, typing), logs in over
@@ -47,7 +52,12 @@ This runs:
   and `DEOP` records changing that, the operator removing someone else's,
   `has:link` / `has:file` / `has:pin` / `has:reaction` alone and combined
   (the upload's own URL is not a link), a restart, and `PART` ending both
-  operator status and access.
+  operator status and access. Another covers channel metadata: details,
+  an operator-only description, the members route, an `ARCHIVE` record
+  making uploads, pins, bookmarks, and file deletes answer `403` while
+  reads keep working, a restart that keeps the archive state and
+  description, an offline `KICK` ending the member's history, search, and
+  member-list access, and `UNARCHIVE` making it writable again.
 
 ## Coverage
 

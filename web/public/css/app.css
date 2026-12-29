@@ -845,3 +845,51 @@ button.view-item:hover, .view-item:hover { background: var(--hover); }
   .conversation, .side-panel, .view-pane, .topbar, .action-sheet { animation: none !important; }
 }
 .side-item .draft-count { color: inherit; opacity: .85; }
+
+/* ------------------------------------------------ moderation, channel settings, archived channels */
+/* Channel description: one quiet line under the header (never wraps, so it cannot crowd a phone). */
+.channel-description {
+  display: block; width: 100%; min-width: 0; flex: 0 0 auto; border: none; border-bottom: 1px solid var(--border);
+  background: transparent; padding: 3px 16px 4px; font-size: 12px; color: var(--muted); text-align: left;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
+}
+.channel-description[hidden] { display: none; }
+.channel-description:hover { color: var(--text); }
+.archived-banner {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 16px 12px; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--hover); color: var(--text); font-size: 14px;
+}
+.archived-banner[hidden] { display: none; }
+.archived-banner .archived-icon { display: inline-flex; color: var(--muted); }
+.archived-banner #archived-text { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+/* Member rows: the name button, and (for operators) a separate menu button. */
+.member-row { display: flex; align-items: center; min-width: 0; }
+.member-row .member { flex: 1 1 auto; min-width: 0; }
+.member-row.offline .member { color: var(--muted); }
+.member-row.offline .member-name { font-style: italic; }
+.member-menu { flex: 0 0 auto; margin-right: 8px; opacity: 0.6; }
+.member-row:hover .member-menu, .member-menu:focus-visible { opacity: 1; }
+.member-section { margin: 8px 16px 2px; font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.settings-dialog textarea, .dialog-body #settings-description {
+  border: 1px solid #bbb; border-radius: 6px; padding: 10px; width: 100%; font: inherit; resize: vertical; min-height: 80px;
+}
+.dialog-body input[readonly], .dialog-body textarea[readonly] { background: var(--hover); color: var(--text); }
+.settings-main { display: flex; flex-direction: column; gap: 8px; }
+.settings-main .dialog-hint { margin: 0; }
+.settings-admin { display: flex; flex-wrap: wrap; gap: 8px; }
+.settings-admin[hidden], .archive-step[hidden], .settings-main[hidden] { display: none; }
+.archive-step { display: flex; flex-direction: column; gap: 10px; }
+.browse-archived { margin-top: 8px; }
+.browse-archived[hidden] { display: none; }
+.browse-archived-title { margin: 4px 0; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.browse-item.archived .browse-name { color: var(--muted); }
+.bans-list { list-style: none; margin: 0; padding: 0; max-height: 50vh; overflow-y: auto; }
+.ban-item { display: flex; align-items: center; gap: 8px; padding: 8px 4px; border-bottom: 1px solid var(--border); min-width: 0; }
+.ban-item .ban-mask { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ban-item .ban-mask code { color: var(--muted); font-size: 12px; }
+@media (max-width: 768px) {
+  .member-menu { opacity: 1; }
+  .archived-banner { margin: 0 8px 8px; }
+}
+.browse-open { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 6px; border: none; background: transparent; padding: 0; text-align: left; cursor: pointer; color: inherit; }
+.browse-open:hover .browse-name { text-decoration: underline; }

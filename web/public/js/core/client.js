@@ -138,13 +138,47 @@ export function createClient({
   const pendingFocus = new Set();
   let whoSeen = []; // nicks listed by the WHO reply in progress
   const pendingPrivate = new Set();
-  const opAction = new Map(); // channel key -> 'topic' | 'mode' | 'invite'
+  const opAction = new Map(); // channel key -> 'topic' | 'mode' | 'invite' | 'kick' | 'op' | 'ban' | 'archive'
+
+  // Recent DM sends per nick, in wire order, so a 401 answering a typing
+  // TAGMSG is not reported as a failed message.
+  const dmSends = new Map(); // nick key -> [{ typing, at }]
+  const DM_SEND_TTL_MS = 15_000;
+
+  function recentDmSends(key) {
+    const list = (dmSends.get(key) || []).filter((e) => now() - e.at < DM_SEND_TTL_MS);
+    if (list.length) dmSends.set(key, list);
+    else dmSends.delete(key);
+    return list;
+  }
+
+  function trackDmSend(line) {
+    const m = /^(?:@(\S+) )?(?:PRIVMSG|TAGMSG) ([^\s#&]+)/.exec(line);
+    if (!m) return;
+    const key = casefold(m[2]);
+    const list = recentDmSends(key);
+    list.push({ typing: Boolean(m[1] && m[1].startsWith(`${TYPING_TAG}=`)), at: now() });
+    dmSends.set(key, list);
+  }
+
+  /** An echo proves this send and everything before it reached the peer. */
+  function settleDmSend(target, typing) {
+    const key = casefold(target);
+    const list = recentDmSends(key);
+    const i = list.findIndex((e) => e.typing === typing);
+    if (i !== -1) list.splice(0, i + 1);
+  }
+
+  function takeDmSend(nick) {
+    return recentDmSends(casefold(nick)).shift();
+  }
 
   const pacer = createPacer({
     send: (line) => {
       if (socket && open) {
         try {
           socket.send(line);
+          trackDmSend(line);
         } catch (e) {
           log('send failed', e);
         }
@@ -217,6 +251,7 @@ export function createClient({
     socket = null;
     open = false;
     clearTypingTimer();
+    dmSends.clear();
     pacer.reset();
     history.reset();
     if (s) {
@@ -546,6 +581,7 @@ export function createClient({
     const self = isSelf(state, msg.nick);
     const channel = isChannelName(target);
     const convName = channel || self ? target : msg.nick;
+    if (self && !channel && msg.command === 'PRIVMSG') settleDmSend(target, false);
     const editOf = msg.command === 'PRIVMSG' ? msg.tags[TAGS.edit] : null;
     if (editOf) {
       // An edit replaces the target's text; it is never a message of its own.
@@ -601,6 +637,7 @@ export function createClient({
     if (!target || !msg.nick) return;
     const self = isSelf(state, msg.nick);
     const convName = isChannelName(target) || self ? target : msg.nick;
+    if (self && !isChannelName(target)) settleDmSend(target, Boolean(msg.tags[TYPING_TAG]));
     const sender = { account: msg.tags.account || null, nick: msg.nick };
     const del = msg.tags[TAGS.del];
     if (del) {
@@ -653,7 +690,10 @@ export function createClient({
     const self = isSelf(state, msg.nick);
     const focus = self && pendingFocus.delete(key);
     dispatch({ type: 'join', channel, nick: msg.nick, account: msg.tags.account || null, focus });
-    if (!self) return;
+    if (!self) {
+      emit({ type: 'memberJoined', channel, nick: msg.nick, account: msg.tags.account || null });
+      return;
+    }
     emit({ type: 'selfJoin', channel });
     memory.add(state.self.account, channel);
     sendBackground(serializeLine('MODE', [channel]));
@@ -672,7 +712,7 @@ export function createClient({
     405: (c) => `You have joined too many channels to join ${c}.`,
     471: (c) => `${c} is full.`,
     473: (c) => `${c} is private. Ask a member to invite you.`,
-    474: (c) => `You are banned from ${c}.`,
+    474: (c) => `You are banned from ${c}, so you cannot join it. Ask one of its operators to lift the ban.`,
     475: (c) => `${c} needs a key to join.`,
   };
 
@@ -693,7 +733,13 @@ export function createClient({
             ? `Only channel operators can change the settings of ${channel}.`
             : what === 'kick'
               ? `Only channel operators can remove people from ${channel}.`
-              : `You need to be a channel operator in ${channel} to do that.`;
+              : what === 'op'
+                ? `Only channel operators can make others operators in ${channel}.`
+                : what === 'ban'
+                  ? `Only channel operators can ban people from ${channel}.`
+                  : what === 'archive'
+                    ? `Only channel operators can archive or unarchive ${channel}.`
+                    : `You need to be a channel operator in ${channel} to do that.`;
     dispatch({ type: 'toast', text });
   }
 
@@ -781,12 +827,15 @@ export function createClient({
         if (isSelf(state, msg.nick)) {
           memory.remove(state.self.account, p[0]);
           emit({ type: 'selfPart', channel: p[0] });
+        } else {
+          emit({ type: 'memberLeft', channel: p[0], nick: msg.nick });
         }
         return;
       case 'KICK':
         if (!p[0] || !p[1]) return;
         if (isSelf(state, p[1])) memory.remove(state.self.account, p[0]);
         dispatch({ type: 'kick', channel: p[0], nick: p[1], by: msg.nick || msg.server, reason: p[2] || '', time });
+        if (!isSelf(state, p[1])) emit({ type: 'memberLeft', channel: p[0], nick: p[1], kicked: true });
         return;
       case 'QUIT':
         if (msg.nick) dispatch({ type: 'quit', nick: msg.nick });
@@ -797,7 +846,9 @@ export function createClient({
       case 'MODE':
         if (isChannelName(p[0]) && p[1]) {
           opAction.delete(casefold(p[0]));
-          dispatch({ type: 'mode', channel: p[0], changes: parseModeChanges(p[1], p.slice(2), isupport) });
+          const changes = parseModeChanges(p[1], p.slice(2), isupport);
+          dispatch({ type: 'mode', channel: p[0], changes });
+          emit({ type: 'modeChange', channel: p[0], changes, by: msg.nick || msg.server || null });
         }
         return;
       case 'TOPIC':
@@ -849,7 +900,30 @@ export function createClient({
         return;
       case '324':
         dispatch({ type: 'modeIs', channel: p[1], modes: p[2] || '' });
+        emit({ type: 'modeIs', channel: p[1] });
         return;
+      case '367':
+        // 367 <me> <#c> <mask> [setter time]: one ban (MODE #c b).
+        if (p[1] && p[2]) dispatch({ type: 'banItem', channel: p[1], mask: p[2] });
+        return;
+      case '368':
+        if (p[1]) dispatch({ type: 'bansEnd', channel: p[1] });
+        return;
+      case '441': {
+        // 441 <me> <nick> <#c>: the target is not in the channel (or, for +o, not connected).
+        const key = casefold(p[2] || '');
+        const what = opAction.get(key);
+        opAction.delete(key);
+        const where = shownName(p[2] || 'that channel');
+        const text =
+          what === 'op'
+            ? `${p[1]} is not online right now. Only people who are connected can be made operators or have it removed.`
+            : what === 'kick'
+              ? `${p[1]} is not a member of ${where}.`
+              : `${p[1]} is not in ${where}.`;
+        dispatch({ type: 'toast', text });
+        return;
+      }
       case '315': {
         const mask = p[1] || '';
         if (mask && !isChannelName(mask)) dispatch({ type: 'whoEnd', mask: mask === '0' ? '*' : mask, seen: whoSeen });
@@ -892,15 +966,22 @@ export function createClient({
       case '401': {
         const nick = p[1];
         if (nick) dispatch({ type: 'whoEnd', mask: nick, seen: [] });
+        if (nick && takeDmSend(nick)?.typing) return; // typing is best effort
         const conv = getConversation(state, nick);
         const text = `${nick} is not online.`;
         if (conv && conv.type === 'dm') dispatch({ type: 'sendFailed', target: nick, reason: text, time });
         else dispatch({ type: 'toast', text });
         return;
       }
-      case '404':
-        dispatch({ type: 'sendFailed', target: p[1], reason: `Your message could not be sent to ${shownName(p[1])}.`, time });
+      case '404': {
+        // An archived channel refuses everything sent to it (protocol.md "Archived channels").
+        const c = getConversation(state, p[1]);
+        const why = c && c.modes.has('A')
+          ? `${shownName(p[1])} is archived, so nothing can be sent to it.`
+          : `Your message could not be sent to ${shownName(p[1])}.`;
+        dispatch({ type: 'sendFailed', target: p[1], reason: why, time });
         return;
+      }
       case '442':
         if (history.error(p[1], 'not on channel')) return;
         dispatch({ type: 'toast', text: `You are not in ${shownName(p[1])}.` });
@@ -1122,6 +1203,32 @@ export function createClient({
     },
 
     /**
+     * Change channel modes: `MODE <channel> <modes> [args...]`, e.g.
+     * setMode('#c', '+o', ['bob']), setMode('#c', '+b', ['bob!*@*']),
+     * setMode('#c', '+A'). `action` names it for a 482 toast:
+     * 'mode' | 'op' | 'ban' | 'archive'.
+     */
+    setMode(channel, modes, args = [], { action = 'mode' } = {}) {
+      const m = String(modes || '');
+      if (!isChannelName(channel || '') || !/^[+-][A-Za-z]+$/.test(m)) return false;
+      const params = (args || []).map((x) => String(x || '').trim());
+      if (params.some((x) => !x || /[\s\x00-\x1f]/.test(x) || x.startsWith(':'))) return false;
+      if (!requireReady()) return false;
+      opAction.set(casefold(channel), action);
+      sendLine(serializeLine('MODE', [channel, m, ...params]));
+      return true;
+    },
+
+    /** Ask for the ban list (MODE #c b): 367 lines, then 368, fill conv.bans. */
+    listBans(channel) {
+      const conv = getConversation(state, channel);
+      if (!conv || conv.type !== 'channel' || !conv.joined || !ready()) return false;
+      dispatch({ type: 'bansStart', channel: conv.name });
+      sendLine(serializeLine('MODE', [conv.name, 'b']));
+      return true;
+    },
+
+    /**
      * Send a `+typing` notification (active | paused | done). Silent no-op when
      * not connected or the server lacks message-tags: typing is best effort.
      */
@@ -1129,6 +1236,8 @@ export function createClient({
       if (!target || !['active', 'paused', 'done'].includes(status)) return false;
       if (!ready() || !hasCap('message-tags')) return false;
       if (isSelf(state, target)) return false;
+      // An archived channel answers every TAGMSG with 404: never send typing there.
+      if (getConversation(state, target)?.modes.has('A')) return false;
       const tags = { [TYPING_TAG]: status };
       if (replyTo) tags[TAGS.reply] = replyTo;
       sendBackground(serializeLine('TAGMSG', [target], tags));

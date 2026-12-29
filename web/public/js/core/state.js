@@ -74,6 +74,7 @@ export function createSide() {
     triageRev: 0, // core/triage.js store revision (Unreads and Threads views)
     sectionsRev: 0, // core/sections.js store revision (custom sidebar sections)
     bookmarksRev: 0, // core/bookmarks.js revision (the open conversation's bookmark bar)
+    moderationRev: 0, // core/moderation.js revision (channel details, offline members)
     // Mutes (GET /v1/mutes and the `muted` flags of GET /v1/unread):
     // conversation key -> {muteMentions}. See core/notify-prefs.js.
     mutes: new Map(),
@@ -95,6 +96,10 @@ function newConversation(name, type) {
     joined: false,
     topic: '',
     modes: new Set(['n', 't']), // ircd default for new channels until 324 says otherwise
+    modesLoaded: false, // a 324 has arrived: `modes` (and the archived flag `A`) is the server's
+    // Ban masks (MODE #c b): null until asked; {loading, masks} after.
+    // Live +b / -b keep a loaded list current (core/moderation.js).
+    bans: null,
     members: new Map(), // key -> {nick, op}
     namesBuffer: null,
     log: createLog(),
@@ -363,6 +368,29 @@ export function reduce(state, action) {
       const conv = getConversation(state, a.channel);
       if (!conv) break;
       conv.modes = new Set(String(a.modes || '').replace(/^\+/, '').split('').filter(Boolean));
+      conv.modesLoaded = true;
+      break;
+    }
+
+    case 'bansStart': {
+      // MODE #c b sent: 367 lines follow, then 368.
+      const conv = getConversation(state, a.channel);
+      if (conv) conv.bans = { loading: true, masks: [], buffer: [] };
+      break;
+    }
+
+    case 'banItem': {
+      const conv = getConversation(state, a.channel);
+      if (!conv || !a.mask) break;
+      if (!conv.bans || !conv.bans.loading) conv.bans = { loading: true, masks: conv.bans ? conv.bans.masks : [], buffer: [] };
+      if (!conv.bans.buffer.some((m) => casefold(m) === casefold(a.mask))) conv.bans.buffer.push(a.mask);
+      break;
+    }
+
+    case 'bansEnd': {
+      const conv = getConversation(state, a.channel);
+      if (!conv) break;
+      conv.bans = { loading: false, masks: conv.bans && conv.bans.buffer ? conv.bans.buffer : [] };
       break;
     }
 
@@ -378,6 +406,13 @@ export function reduce(state, action) {
           const key = casefold(ch.param);
           const m = conv.members.get(key);
           if (m && ch.mode === 'o') m.op = ch.add;
+        } else if (ch.mode === 'b' && typeA.includes('b')) {
+          // A loaded ban list follows live changes.
+          if (!ch.param || !conv.bans || conv.bans.loading) continue;
+          const k = casefold(ch.param);
+          const masks = conv.bans.masks.filter((m) => casefold(m) !== k);
+          if (ch.add) masks.push(ch.param);
+          conv.bans = { loading: false, masks };
         } else if (!typeA.includes(ch.mode)) {
           if (ch.add) conv.modes.add(ch.mode);
           else conv.modes.delete(ch.mode);

@@ -217,6 +217,28 @@ working. The client retries every 30 s.
   loads when a conversation opens, refreshes every 15 s, and is hidden when
   the sidecar is off, down, or too old to have bookmarks. On a phone it
   scrolls sideways inside itself.
+- **Moderation and channel settings**: the member panel lists connected
+  members, then members who are not connected (from
+  `/v1/channels/{channel}/members`, shown muted). Someone who leaves or is
+  removed disappears at once. A channel operator gets a "⋯" button on every
+  other member (and "Moderate…" in the menu or phone action sheet of their
+  messages): Make / Remove operator (connected members only), Remove from
+  channel, and Ban (`nick!*@*`, also removing them by default), with an
+  optional reason. Never offered in group messages or on yourself. **Channel
+  settings** in the header's "⋯" menu shows the topic and the description
+  (sidecar, up to 500 characters, shown in one line under the header) to
+  everyone; operators edit them, see and lift bans, and archive or unarchive
+  the channel (only on servers that support it). The server's "not an
+  operator", "not in the channel", and "banned" answers read as plain
+  sentences.
+- **Archived channels**: an archived channel leaves the sidebar (and custom
+  sections) and the forward list; Browse channels lists it under
+  **Archived**, where it still opens. Inside, the composer is replaced by
+  "This channel is archived" (with Unarchive for operators); reactions,
+  edit, delete, pins, uploads, bookmark changes, thread replies, scheduled
+  send, and typing are off. History, search, permalinks, Copy link, Forward
+  to another conversation, and Save for later keep working. Everyone sees an
+  archive or unarchive at once.
 - **Drafts & sent**: unsent composer text (main composer and each thread's
   reply box) is kept per conversation. It is written to `localStorage` at
   once, under a key per account (text only, never credentials), and sent to
@@ -287,6 +309,7 @@ as a separate message after a reload.
 | `public/js/core/meta.js` | Message metadata: reply/react tags, reactions, edits, deletes, sidecar merges, timeline selectors |
 | `public/js/core/files.js`, `search.js` | File helpers and blob-URL cache; search hints, `has:` filters, and safe highlighting |
 | `public/js/core/bookmarks.js` | Conversation bookmarks: URL and title rules, the open conversation's list, add and remove |
+| `public/js/core/moderation.js` | Kick, ban, and operator actions; channel settings and descriptions; archived channels; offline members |
 | `public/js/core/mobile.js` | Mobile shell decisions: bottom nav, sheet stack, message actions, viewport box, connection banner |
 | `public/js/core/permalink.js` | Message links: hash routes, building and copying links, opening a link once signed in |
 | `public/js/core/switcher.js` | Quick switcher and shortcuts: candidates, fuzzy matching and ranking, recent visits, unread cycling, key mapping |

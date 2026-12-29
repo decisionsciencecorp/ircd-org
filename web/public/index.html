@@ -179,6 +179,7 @@
             <button id="header-more" class="icon-btn" data-testid="header-more" title="More" aria-label="More conversation actions" aria-haspopup="menu" data-icon="more" hidden></button>
           </div>
         </header>
+        <button id="channel-description" type="button" class="channel-description" data-testid="channel-description" title="Channel settings" hidden></button>
         <nav id="conv-tabs" class="conv-tabs" data-testid="conv-tabs" aria-label="Conversation views" hidden>
           <button id="tab-messages" type="button" class="conv-tab active" data-testid="tab-messages" data-tab="messages" aria-pressed="true">Messages</button>
           <button id="tab-files" type="button" class="conv-tab" data-testid="tab-files" data-tab="files" aria-pressed="false">Files</button>
@@ -203,6 +204,11 @@
         <div id="drop-hint" class="drop-hint" data-testid="drop-hint" hidden>Drop files to upload</div>
         <ul id="uploads" class="uploads" data-testid="uploads"></ul>
         <div id="typing-status" class="typing-status muted" data-testid="typing-status" aria-live="polite"></div>
+        <div id="archived-banner" class="archived-banner" data-testid="archived-banner" role="status" hidden>
+          <span class="archived-icon" aria-hidden="true" data-icon="lock" data-icon-size="14"></span>
+          <span id="archived-text" data-testid="archived-text">This channel is archived. It is read-only.</span>
+          <button id="archived-unarchive" type="button" class="btn btn-small" data-testid="archived-unarchive" hidden>Unarchive</button>
+        </div>
         <div id="composer-error" class="composer-error" data-testid="composer-error" role="alert" hidden></div>
         <form id="composer" class="composer" data-testid="composer" autocomplete="off">
           <div id="composer-toolbar" class="composer-toolbar" data-testid="composer-toolbar" role="toolbar" aria-label="Formatting">
@@ -283,6 +289,10 @@
       <input id="browse-filter" data-testid="browse-filter" placeholder="Search channels" autocomplete="off">
       <p id="browse-status" class="muted" data-testid="browse-status"></p>
       <ul id="browse-list" class="browse-list" data-testid="browse-list"></ul>
+      <section id="browse-archived" class="browse-archived" data-testid="browse-archived" aria-labelledby="browse-archived-title" hidden>
+        <h3 id="browse-archived-title" class="browse-archived-title">Archived</h3>
+        <ul id="browse-archived-list" class="browse-list" data-testid="browse-archived-list"></ul>
+      </section>
     </form>
   </dialog>
 
@@ -397,6 +407,59 @@
       <p id="schedule-error" class="login-error" data-testid="schedule-error" role="alert" hidden></p>
       <footer class="dialog-foot"><button id="schedule-submit" type="submit" class="btn btn-primary" data-testid="schedule-submit">Schedule</button></footer>
     </form>
+  </dialog>
+
+  <dialog id="settings-dialog" class="dialog settings-dialog" data-testid="settings-dialog" aria-labelledby="settings-title">
+    <form id="settings-form" class="dialog-body" novalidate>
+      <header class="dialog-head"><h2 id="settings-title" data-testid="settings-title">Channel settings</h2><button id="settings-close" type="button" class="icon-btn" data-testid="settings-close" aria-label="Close" data-icon="close"></button></header>
+      <div id="settings-main" class="settings-main" data-testid="settings-main">
+        <label for="settings-topic">Topic</label>
+        <input id="settings-topic" data-testid="settings-topic" maxlength="390" autocomplete="off">
+        <label for="settings-description">Description</label>
+        <textarea id="settings-description" data-testid="settings-description" rows="4" maxlength="500" placeholder="What this channel is for"></textarea>
+        <p id="settings-hint" class="muted dialog-hint" data-testid="settings-hint"></p>
+        <p id="settings-error" class="login-error" data-testid="settings-error" role="alert" hidden></p>
+        <div id="settings-admin" class="settings-admin" data-testid="settings-admin" hidden>
+          <button id="settings-bans" type="button" class="btn btn-small" data-testid="settings-bans">Banned people</button>
+          <button id="settings-archive" type="button" class="btn btn-small btn-danger" data-testid="settings-archive" hidden>Archive channel</button>
+          <button id="settings-unarchive" type="button" class="btn btn-small" data-testid="settings-unarchive" hidden>Unarchive channel</button>
+        </div>
+        <footer class="dialog-foot"><button id="settings-save" type="submit" class="btn btn-primary" data-testid="settings-save">Save</button></footer>
+      </div>
+      <div id="archive-step" class="archive-step" data-testid="archive-step" hidden>
+        <p id="archive-message" data-testid="archive-message"></p>
+        <footer class="dialog-foot">
+          <button id="archive-cancel" type="button" class="btn" data-testid="archive-cancel">Cancel</button>
+          <button id="archive-confirm" type="button" class="btn btn-danger" data-testid="archive-confirm">Archive</button>
+        </footer>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="moderate-dialog" class="dialog" data-testid="moderate-dialog" aria-labelledby="moderate-title">
+    <form id="moderate-form" class="dialog-body" novalidate>
+      <header class="dialog-head"><h2 id="moderate-title" data-testid="moderate-title">Remove</h2></header>
+      <p id="moderate-message" data-testid="moderate-message"></p>
+      <label for="moderate-reason">Reason (optional)</label>
+      <input id="moderate-reason" data-testid="moderate-reason" maxlength="300" autocomplete="off" placeholder="Shown to everyone in the channel">
+      <label id="moderate-also-kick-row" class="check" data-testid="moderate-also-kick-row">
+        <input id="moderate-also-kick" type="checkbox" data-testid="moderate-also-kick" checked>
+        <span>Also remove them from the channel now</span>
+      </label>
+      <footer class="dialog-foot">
+        <button id="moderate-cancel" type="button" class="btn" data-testid="moderate-cancel">Cancel</button>
+        <button id="moderate-confirm" type="submit" class="btn btn-danger" data-testid="moderate-confirm">Remove</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="bans-dialog" class="dialog bans-dialog" data-testid="bans-dialog" aria-labelledby="bans-title">
+    <div class="dialog-body">
+      <header class="dialog-head"><h2 id="bans-title" data-testid="bans-title">Banned people</h2><button id="bans-close" type="button" class="icon-btn" data-testid="bans-close" aria-label="Close" data-icon="close"></button></header>
+      <p id="bans-status" class="muted" data-testid="bans-status" hidden></p>
+      <p id="bans-empty" class="muted" data-testid="bans-empty" hidden>No one is banned from this channel.</p>
+      <ul id="bans-list" class="bans-list" data-testid="bans-list"></ul>
+    </div>
   </dialog>
 
   <dialog id="confirm-dialog" class="dialog" data-testid="confirm-dialog">

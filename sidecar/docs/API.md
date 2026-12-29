@@ -102,7 +102,12 @@ counter.
   change a current member's status (an `OP` for a non-member is ignored), and
   `PART` / `KICK` end it. Only the exact key `dsc/op` counts; a client
   `+dsc/op` tag is ignored. Operator status only matters for removing other
-  people's [bookmarks](#bookmarks).
+  people's [bookmarks](#bookmarks) and for editing a channel's
+  [description](#put-v1channelschannelmeta).
+- **Archived channels** (org mode, `MODE #c +A`) come from `ARCHIVE` /
+  `UNARCHIVE` records in the event log; `account` there is the operator who
+  acted, and they change no one's membership. An archived channel is
+  read-only here too: see [Archived channels](#archived-channels).
 
 ### Conversation addresses (`conv`)
 
@@ -372,6 +377,95 @@ Channels whose name starts with `#gdm-` (any case) are left out: they are
 group DMs, listed by [`GET /v1/group-dms`](#group-dms). They are still
 ordinary channels everywhere else (`/v1/messages`, unread, search, pins, ...)
 for their current members.
+
+### `GET /v1/channels/details`
+
+The same channels as `GET /v1/channels` (current memberships, no `#gdm-`
+group DMs, sorted), each with its metadata:
+
+```json
+{
+  "channels": [
+    {
+      "name": "#lab",
+      "archived": true,
+      "archived_at": "2026-12-29T09:30:00.000Z",
+      "archived_by": "alice",
+      "description": "Release planning\nFridays only",
+      "is_op": false
+    }
+  ]
+}
+```
+
+- `archived`, `archived_at`, `archived_by`: from the latest `ARCHIVE` /
+  `UNARCHIVE` record (the record's `ts` and lowercased `account`).
+  `UNARCHIVE` sets `archived` to `false` and both others to `null`. A
+  channel that was never archived (or has no metadata) is `false`, `null`,
+  `null`.
+- `description`: `""` when unset.
+- `is_op`: the caller is a channel operator right now.
+
+There is no API to change `archived`: only the IRC server does that
+(`MODE #c +A` / `-A`).
+
+### `PUT /v1/channels/{channel}/meta`
+
+Set the channel description. Body:
+
+```json
+{"description": "Release planning\nFridays only"}
+```
+
+`{channel}` is URL-encoded like the tags route (`%23lab`). Answers `200`
+with the channel's detail object (as in `GET /v1/channels/details`).
+
+- The description is trimmed; at most 500 characters; an empty one clears
+  it. Control characters other than newline (`\n`) are refused.
+- Allowed while the channel is archived.
+
+| Status | When |
+|---|---|
+| 400 | `{channel}` does not start with `#`, bad JSON, missing or bad `description`, or any `archived` field |
+| 403 | The caller is a member but not a channel operator |
+| 404 | The caller is not a member |
+| 413 | Body over 8 KiB |
+
+### `GET /v1/channels/{channel}/members`
+
+Current member accounts of a channel the caller is a member of, from the
+event log, online or not (IRC `NAMES` only lists connected ones). Sorted,
+lowercased. `404` for a channel the caller is not in (also after being
+kicked), `400` when `{channel}` does not start with `#`.
+
+```json
+{
+  "channel": "#lab",
+  "members": [
+    {"account": "alice", "is_op": true},
+    {"account": "bob", "is_op": false}
+  ]
+}
+```
+
+### Archived channels
+
+While a channel is archived (between an `ARCHIVE` record and the next
+`UNARCHIVE`), these answer `403` with
+
+```json
+{"error": "channel is archived"}
+```
+
+for its members (operators included): `POST /v1/files` to the channel,
+`DELETE /v1/files/{id}` of a file in it, `PUT` and `DELETE /v1/pins/{msgid}`
+for its messages, `POST /v1/bookmarks` and `DELETE /v1/bookmarks/{id}` in
+it, and `POST /v1/scheduled` to it. The visibility check comes first, so a
+non-member still gets `404`. Everything else keeps working: messages,
+context, threads, search, the pins, bookmarks, and files lists, file
+downloads, read markers, mutes, saves, members, and description edits. The
+IRC server itself refuses new messages, edits, deletes, and reactions in an
+archived channel.
 
 ### `GET /v1/messages?conv=<conv>&before=<msgid>&limit=N&top_level=1`
 
@@ -733,6 +827,7 @@ The request body is the raw file bytes. The caller must be able to see
 |---|---|
 | 201 | The file object |
 | 400 | Missing/bad `conv`, or an empty body |
+| 403 | `conv` is an [archived channel](#archived-channels) |
 | 404 | The caller cannot see `conv` |
 | 413 | Body larger than `max_upload_bytes` (default 20 MiB) |
 
@@ -758,8 +853,9 @@ Files uploaded to a conversation, newest first.
 
 ### `DELETE /v1/files/{id}`
 
-Uploader only. `204`; `403` for another account that can see the file;
-`404` if it is not visible. Removes the bytes and unlinks it from messages.
+Uploader only. `204`; `403` for another account that can see the file,
+and for anyone while its channel is [archived](#archived-channels); `404`
+if it is not visible. Removes the bytes and unlinks it from messages.
 
 ### Linking a file to a message
 
@@ -934,12 +1030,13 @@ again is a no-op. `200`:
 {"msgid": "dsc4182", "conv": "#lab", "pinned": true}
 ```
 
-`404` for an unknown, invisible, or deleted message.
+`404` for an unknown, invisible, or deleted message; `403` in an
+[archived channel](#archived-channels).
 
 ### `DELETE /v1/pins/{msgid}`
 
 Any account that can see the message unpins it. `204` (also when it was not
-pinned); `404` if not visible.
+pinned); `404` if not visible; `403` in an archived channel.
 
 ### `GET /v1/pins?conv=<conv>`
 
@@ -1003,13 +1100,15 @@ Bookmarks in a conversation, oldest first. `400` without a good `conv`.
   `mailto:`, ...), whitespace, control or invisible (bidi, zero-width)
   characters, backslashes, and userinfo (`https://user@host/`).
 - `400` for a bad `conv`, `title`, `url`, or JSON body; `404` if the caller
-  cannot read the conversation; `409` when it already has 50 bookmarks;
-  `413` for a body over 8 KiB.
+  cannot read the conversation; `403` for an
+  [archived channel](#archived-channels); `409` when it already has 50
+  bookmarks; `413` for a body over 8 KiB.
 
 ### `DELETE /v1/bookmarks/{id}`
 
 `204`. Allowed for whoever added it, or a current channel operator of its
-channel; in a DM only for the adder. `403` for another member; `404` for an
+channel; in a DM only for the adder. `403` for another member, and for
+everyone while the channel is [archived](#archived-channels); `404` for an
 unknown id or a conversation the caller cannot read.
 
 ## Saves
@@ -1188,6 +1287,7 @@ Body `{"conv": "#lab", "reply_to": "<msgid>", "text": "...", "send_at":
 | Status | When |
 |---|---|
 | 400 | Bad JSON, `conv`, or `reply_to`; missing or bad `send_at`; `send_at` not in the future or too far ahead; blank text |
+| 403 | `conv` is an [archived channel](#archived-channels) (`{"error": "channel is archived"}`) |
 | 404 | The caller cannot see `conv` (not a member), a DM peer is not a configured account, or `reply_to` is not a visible message in `conv` |
 | 409 | The caller already has 50 pending rows |
 | 413 | Text over 8 KiB or over 20 lines |

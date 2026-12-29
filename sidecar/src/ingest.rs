@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use crate::activity::{self, Event};
 use crate::edits::{self, DELETE_TAG, EDIT_TAG};
 use crate::store::{self, Conv, NewMessage};
-use crate::{files, ops, push, quotes, unread};
+use crate::{channel_meta, files, ops, push, quotes, unread};
 
 /// Most bytes read from the log per poll. A record is far smaller.
 pub const MAX_CHUNK: usize = 4 * 1024 * 1024;
@@ -75,6 +75,8 @@ pub enum Applied {
     Left,
     /// `OP` / `DEOP` changed (or confirmed) a member's operator status.
     OpChanged,
+    /// `ARCHIVE` / `UNARCHIVE` set or cleared a channel's archive state.
+    Archived,
     Duplicate,
     /// Valid record the sidecar does not keep (typing, unauthenticated DM,
     /// orphan or cross-conversation reaction, reaction over the limits,
@@ -168,6 +170,22 @@ pub fn apply_line(conn: &Connection, line: &[u8]) -> Result<Applied> {
             } else {
                 Ok(Applied::Dropped)
             }
+        }
+        // Org-mode archive records (section 4.2): `account` is the operator
+        // who acted. Not membership changes.
+        "ARCHIVE" | "UNARCHIVE" => {
+            if !is_channel(&rec.target) {
+                return Ok(Applied::Dropped);
+            }
+            if !rec.msgid.is_empty() && !store::mark_seen(conn, &rec.msgid)? {
+                return Ok(Applied::Duplicate);
+            }
+            if command == "ARCHIVE" {
+                channel_meta::on_archive(conn, &rec.target, account.as_deref(), &rec.ts)?;
+            } else {
+                channel_meta::on_unarchive(conn, &rec.target)?;
+            }
+            Ok(Applied::Archived)
         }
         "PRIVMSG" | "NOTICE" => apply_message(
             conn,

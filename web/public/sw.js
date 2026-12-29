@@ -48,6 +48,7 @@ const SHELL = [
   '/js/core/messages.js',
   '/js/core/meta.js',
   '/js/core/mobile.js',
+  '/js/core/moderation.js',
   '/js/core/notify-prefs.js',
   '/js/core/pacer.js',
   '/js/core/permalink.js',

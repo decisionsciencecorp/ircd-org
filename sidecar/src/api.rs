@@ -137,6 +137,7 @@ pub fn router(state: Shared) -> Router {
         .merge(crate::sections::routes())
         .merge(crate::quotes::routes())
         .merge(crate::bookmarks::routes())
+        .merge(crate::channel_meta::routes())
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(Arc::clone(&state), cors))
         .with_state(state)

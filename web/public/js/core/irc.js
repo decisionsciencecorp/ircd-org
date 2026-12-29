@@ -176,7 +176,13 @@ export function serializeLine(command, params = [], tags = null, { trailing = fa
 
 /** Parse ISUPPORT tokens from a 005 params list (excluding nick and trailing text). */
 export function parseIsupport(params, into = {}) {
-  const tokens = params.slice(1, -1);
+  let tokens = params.slice(1, -1);
+  // dsc-ircd packs every token into the one trailing param:
+  // `005 me :CASEMAPPING=ascii CHANMODES=b,,,ntiA :are supported by this server`.
+  const packed = params.length === 2 ? /^([A-Z][A-Z0-9_]*=.*?) :/.exec(params[1]) : null;
+  // Only CHANMODES (needed to detect +A archive support) is taken from that
+  // form, so the other defaults this client has always used stay in place.
+  if (packed) tokens = packed[1].split(' ').filter((t) => t.startsWith('CHANMODES='));
   for (const tok of tokens) {
     if (tok.startsWith('-')) {
       delete into[tok.slice(1)];

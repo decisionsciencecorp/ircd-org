@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::api::{caller, check_msgid, parse_conv, with_db, ApiError, ApiResult, Shared};
-use crate::clock;
+use crate::{channel_meta, clock};
 use crate::store::{self, Conv, Message};
 
 const SCHEMA: &str = "
@@ -130,16 +130,18 @@ async fn put_pin(
     let id = msgid.clone();
     let label = with_db(&st, move |c| {
         let Some((conv, m)) = store::visible_message(c, &me, &id)? else {
-            return Ok(None);
+            return Ok(Err(ApiError::not_found()));
         };
         if m.deleted {
-            return Ok(None);
+            return Ok(Err(ApiError::not_found()));
+        }
+        if channel_meta::conv_archived(c, &conv)? {
+            return Ok(Err(channel_meta::ARCHIVED));
         }
         pin(c, &id, &conv.key(), &me)?;
-        Ok(Some(conv.label(&me)))
+        Ok(Ok(conv.label(&me)))
     })
-    .await?
-    .ok_or_else(ApiError::not_found)?;
+    .await??;
     Ok(Json(
         json!({ "msgid": msgid, "conv": label, "pinned": true }),
     ))
@@ -152,19 +154,18 @@ async fn delete_pin(
 ) -> ApiResult<StatusCode> {
     let me = caller(&st, &headers)?;
     check_msgid(&msgid)?;
-    let found = with_db(&st, move |c| {
-        if store::visible_message(c, &me, &msgid)?.is_none() {
-            return Ok(false);
+    with_db(&st, move |c| {
+        let Some((conv, _)) = store::visible_message(c, &me, &msgid)? else {
+            return Ok(Err(ApiError::not_found()));
+        };
+        if channel_meta::conv_archived(c, &conv)? {
+            return Ok(Err(channel_meta::ARCHIVED));
         }
         unpin(c, &msgid)?;
-        Ok(true)
+        Ok(Ok(()))
     })
-    .await?;
-    if found {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::not_found())
-    }
+    .await??;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

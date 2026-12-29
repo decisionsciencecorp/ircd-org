@@ -791,6 +791,38 @@ test('typing: sendTyping emits +typing TAGMSGs (thread adds +draft/reply), best 
   assert.equal(state.toasts.length, 0);
 });
 
+test('typing: a 401 for a DM typing TAGMSG is silent; the one for the message still shows', () => {
+  const { clock, sf, client, state } = makeClient();
+  client.signIn('alice', 'pw');
+  const s = sf.sockets[0];
+  register(s);
+  client.openDm('carol');
+  const carol = getConversation(state, 'carol');
+  const offline = () => carol.log.items.filter((m) => m.text === 'carol is not online.').length;
+  client.sendTyping('carol', 'active');
+  client.sendMessage('carol', 'anyone there?');
+  client.sendTyping('carol', 'done');
+  s.recv(':srv 401 alice carol :No such nick/channel');
+  assert.equal(offline(), 0);
+  assert.ok(!carol.log.items[0].failed);
+  s.recv(':srv 401 alice carol :No such nick/channel');
+  assert.equal(offline(), 1);
+  assert.equal(carol.log.items[0].failed, true);
+  s.recv(':srv 401 alice carol :No such nick/channel');
+  assert.equal(offline(), 1);
+
+  // Delivered sends are settled by their echo or expire, so a later 401 counts.
+  client.sendTyping('carol', 'active');
+  s.recv('@+typing=active :alice!alice@dsc.local TAGMSG carol');
+  client.sendMessage('carol', 'back?');
+  s.recv('@msgid=dsc9 :alice!alice@dsc.local PRIVMSG carol :back?');
+  s.recv('@msgid=dsc10 :alice!alice@dsc.local PRIVMSG carol :from another session');
+  client.sendTyping('carol', 'active');
+  clock.advance(20_000);
+  s.recv(':srv 401 alice carol :No such nick/channel');
+  assert.equal(offline(), 2);
+});
+
 test('typing: no message-tags, no typing sends and no toast', () => {
   const { sf, client, state } = makeClient();
   client.signIn('alice', 'pw');
