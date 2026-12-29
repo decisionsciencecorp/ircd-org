@@ -55,7 +55,7 @@ struct PageQuery {
 }
 
 /// `true`, `1`, or `yes` (any case).
-fn truthy(raw: Option<&str>) -> bool {
+pub(crate) fn truthy(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| {
         ["1", "true", "yes"]
             .iter()

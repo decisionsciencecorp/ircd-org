@@ -12,6 +12,7 @@ import {
   READ_DELAY_MS,
   RECONCILE_MS,
   SEARCH_PAGE,
+  THREAD_READ_DELAY_MS,
   UNREAD_POLL_MS,
 } from '../public/js/core/features.js';
 import { threadItems } from '../public/js/core/meta.js';
@@ -26,7 +27,7 @@ import { groupIndex, mentionOptions } from '../public/js/core/text.js';
 import { installMiniDom } from './helpers/mini-dom.mjs';
 import { memoryStorage } from '../public/js/core/storage.js';
 import { createFakeClock, socketFactory } from './helpers/fakes.mjs';
-import { apiMsg, createFakeSidecar, flush, settle } from './helpers/fake-sidecar.mjs';
+import { apiMsg, createFakeSidecar, flush, settle, threadItem } from './helpers/fake-sidecar.mjs';
 import { fakePushBrowser, VAPID_KEY } from './helpers/fake-push.mjs';
 
 const HTTPS = { protocol: 'https:', host: 'chat.test' };
@@ -2332,4 +2333,174 @@ test('desktop notifications: the tab-title dot follows the same mute and do-not-
   await t.recv(DM_FROM_BOB('dt6'));
   await t.recv(IN_GENERAL('dt7', '@channel all hands'));
   assert.equal(t.features.tabAlert(), false, 'do-not-disturb');
+});
+
+// ---------------------------------------------------------------- Home triage: Unreads and Threads
+
+test('unreads: live messages join the feed; the covered conversation is not marked read', async () => {
+  const t = await boot();
+  const { features, sc, state } = t;
+  assert.equal(state.activeKey, '#general');
+  // (Set after boot: opening #general at sign-in read it.)
+  sc.feed = [{ conv: '#general', unread: 1, mentions: 0, messages: [apiMsg('dsc3', 'bob', 'history 3')] }];
+  const readsBefore = sc.callsTo('POST', '/v1/read').length;
+  // The app covers the conversation with the view (conversationSeen() false).
+  t.setVisible(false);
+  await features.openUnreads();
+  assert.deepEqual(features.triage.groups().map((g) => g.conv), ['#general']);
+  await t.recv('@msgid=dsc9;account=bob :bob!bob@dsc.local PRIVMSG #general :hello @alice');
+  await t.recv('@msgid=dse-5;account=carol :carol!carol@dsc.local PRIVMSG alice :psst');
+  const [dm, general] = features.triage.groups();
+  assert.equal(dm.conv, '@carol');
+  assert.deepEqual(general.messages.map((m) => m.msgid), ['dsc3', 'dsc9']);
+  assert.equal(general.mentions, 1);
+  assert.ok(state.side.triageRev > 0, 'store changes re-render the app');
+  await settle(t.clock, 3 * READ_DELAY_MS);
+  assert.equal(sc.callsTo('POST', '/v1/read').length, readsBefore, 'nothing was marked read behind the view');
+  assert.ok(t.conv('#general').unread > 0, 'the sidebar badge counts it');
+
+  // Mark as read: up to the newest message shown, and the badge clears.
+  const p = features.triage.markRead(general.key);
+  assert.equal(t.conv('#general').unread, 0);
+  assert.equal(await p, true);
+  assert.deepEqual(sc.callsTo('POST', '/v1/read').at(-1).body, { conv: '#general', msgid: 'dsc9' });
+
+  // Mark all read clears every badge.
+  assert.ok(t.conv('carol').unread > 0);
+  assert.equal(await features.triage.markAllRead(), true);
+  assert.equal(sc.callsTo('POST', '/v1/read/all').length, 1);
+  assert.equal(t.conv('carol').unread, 0);
+  assert.deepEqual(features.triage.groups(), []);
+  features.closeUnreads();
+});
+
+test('unreads: client mutes are respected, and an older sidecar falls back to counts', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.triageOff = true;
+      sc.on('GET', '/v1/unread', () => ({ conversations: [{ conv: '#general', unread: 2, mentions: 0, last_read: 'dsc1' }] }));
+    },
+  });
+  const { features } = t;
+  t.setVisible(false);
+  await features.openUnreads();
+  assert.equal(features.triage.store.unreads.fallback, true);
+  assert.deepEqual(features.triage.groups().map((g) => [g.conv, g.unread]), [['#general', 2]]);
+  await features.mute(t.conv('#general'));
+  assert.deepEqual(features.triage.groups(), [], 'muted here: left out at once');
+  await t.recv('@msgid=dsc9;account=bob :bob!bob@dsc.local PRIVMSG #general :x');
+  assert.deepEqual(features.triage.groups(), []);
+  assert.equal(features.triage.store.unreads.error, null);
+  assert.equal(t.state.side.status, 'ok', 'a 404 from an older sidecar is not an outage');
+});
+
+test('threads: list, read while viewed, inline reply with +draft/reply, live replies, open the pane', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.threadList = [threadItem('#general', apiMsg('dsc1', 'alice', 'history 1'), [apiMsg('dsc2', 'bob', 'history 2')], { unread: 1 })];
+      sc.on('GET', '/v1/threads/([^/]+)', () => ({ parent: apiMsg('dsc1', 'alice', 'history 1'), replies: [], has_more: false }));
+    },
+  });
+  const { features, sc, s, state } = t;
+  t.setVisible(false);
+  await features.openThreads();
+  await flush();
+  assert.equal(sc.callsTo('POST', '/v1/threads/dsc1/read').length, 1);
+  const it = features.triage.store.threads.items[0];
+  assert.equal(features.triage.isUnread(it), true);
+
+  const from = s.sent.length;
+  assert.equal(features.triage.reply('dsc1', 'on it'), true);
+  assert.ok(s.since(from).some((l) => l.includes('+draft/reply=dsc1') && l.endsWith('PRIVMSG #general :on it')));
+  assert.equal(it.replies.at(-1).text, 'on it');
+
+  await t.recv('@msgid=dsc30;account=carol;+draft/reply=dsc1 :carol!carol@dsc.local PRIVMSG #general :me too');
+  assert.equal(features.triage.store.threads.items[0].replies.at(-1).msgid, 'dsc30');
+  await flush();
+  assert.equal(sc.callsTo('POST', '/v1/threads/dsc1/read').length, 2, 'a live reply on screen is read too');
+
+  // A channel you are not in cannot take a reply.
+  sc.threadList.push(threadItem('#elsewhere', apiMsg('dsc40', 'alice', 'x'), [apiMsg('dsc41', 'bob', 'y')]));
+  await features.triage.loadThreads({ quiet: true });
+  assert.equal(features.triage.reply('dsc40', 'hello'), false);
+  assert.match(state.toasts.at(-1).text, /not in #elsewhere/);
+
+  // Open the full thread: its conversation, the pane, and the thread is read.
+  t.setVisible(true);
+  assert.equal(features.openThreadOf('#general', 'dsc1'), true);
+  await flush();
+  assert.equal(state.side.thread.root, 'dsc1');
+  assert.equal(sc.callsTo('POST', '/v1/threads/dsc1/read').length, 3);
+  assert.equal(features.openThreadOf('#elsewhere', 'dsc40'), false);
+  features.closeThreads();
+});
+
+test('threads: an open thread pane reads new replies; an older sidecar says Threads are unavailable', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.triageOff = true;
+      sc.on('GET', '/v1/threads/([^/]+)', () => ({ parent: apiMsg('dsc1', 'alice', 'history 1'), replies: [], has_more: false }));
+    },
+  });
+  const { features, sc, state } = t;
+  features.openThread('#general', 'dsc1');
+  await flush();
+  assert.equal(sc.callsTo('POST', '/v1/threads/dsc1/read').length, 1);
+  await t.recv('@msgid=dsc31;account=bob;+draft/reply=dsc1 :bob!bob@dsc.local PRIVMSG #general :reply');
+  await settle(t.clock, THREAD_READ_DELAY_MS + 100);
+  assert.equal(sc.callsTo('POST', '/v1/threads/dsc1/read').length, 2);
+  assert.equal(state.side.status, 'ok', '404s from an older sidecar are ignored');
+  t.setVisible(false);
+  await features.openThreads();
+  assert.equal(features.triage.store.threads.unavailable, true);
+  // Signing out forgets the lists.
+  features.signOut();
+  assert.equal(features.triage.store.threads.open, false);
+  assert.deepEqual(features.triage.store.threads.items, []);
+});
+
+// ---------------------------------------------------------------- custom sidebar sections
+
+test('sidebar sections: loaded on sign-in, saved with PUT, rolled back with a toast, per account', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.sections.set('alice', [{ id: 'a', name: 'Work', collapsed: false, convs: ['#general'] }]);
+      sc.sections.set('bob', [{ id: 'x', name: "Bob's", collapsed: true, convs: [] }]);
+    },
+  });
+  const sections = t.features.sections;
+  assert.equal(sections.available, true);
+  assert.deepEqual(sections.list, [{ id: 'a', name: 'Work', collapsed: false, convs: ['#general'] }]);
+  const rev = t.state.side.sectionsRev;
+  assert.ok(rev > 0, 'the sidebar re-renders');
+
+  assert.equal(sections.create('Later', { label: '@bob' }).ok, true);
+  await sections.idle();
+  assert.deepEqual(t.sc.sections.get('alice').map((s) => [s.name, s.convs]), [['Work', ['#general']], ['Later', ['@bob']]]);
+  assert.equal(t.sc.sections.get('bob')[0].name, "Bob's", "bob's list is untouched");
+  assert.ok(t.state.side.sectionsRev > rev);
+
+  // The sidecar refuses: back to the stored list, with a toast.
+  t.sc.on('PUT', '/v1/sidebar/sections', () => ({ status: 400, body: { error: 'section names must be unique' } }));
+  assert.equal(sections.move('#general', null).ok, true);
+  assert.equal(sections.sectionOf('#general'), null, 'optimistic');
+  await sections.idle();
+  assert.equal(sections.sectionOf('#general').id, 'a', 'rolled back');
+  assert.ok(t.state.toasts.some((x) => /sidebar sections: section names must be unique/.test(x.text)), JSON.stringify(t.state.toasts));
+
+  t.features.signOut();
+  assert.deepEqual(sections.list, []);
+  assert.equal(sections.available, false);
+});
+
+test('sidebar sections: an older sidecar without the route hides them', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.on('GET', '/v1/sidebar/sections', () => ({ status: 404, body: { error: 'not found' } }));
+    },
+  });
+  assert.equal(t.state.side.status, 'ok');
+  assert.equal(t.features.sections.available, false);
+  assert.equal(t.features.sections.create('Work').ok, false);
+  assert.equal(t.sc.callsTo('PUT', '/v1/sidebar/sections').length, 0);
 });

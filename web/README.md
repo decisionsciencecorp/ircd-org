@@ -77,6 +77,32 @@ browser ──https/wss──▶ gateway (Python stdlib) ──wss──▶ dsc-
   which holds back Web Push accordingly. `/mute` toggles mute for the open
   conversation; `/dnd [30m|1h|2h|tomorrow|quiet|off]` pauses (default 1h) or
   resumes notifications. Rules: `core/notify-prefs.js`.
+- **Custom sidebar sections**: **Create section** under the sidebar lists
+  adds a named section; its **⋯** menu renames or deletes it (deleting puts
+  its conversations back under Channels and Direct messages), and its title
+  collapses or expands it. **Move to section** (right-click a channel, DM,
+  or group DM row, or the header **⋯** menu, which also works on a phone)
+  moves a conversation into a section, back out, or into a new section. A
+  moved conversation shows only in its section; a collapsed section still
+  shows its unread conversations and the open one. The DMs-only sidebar
+  lists every DM. Alt+Shift+↑ / ↓ follows the order shown. Sections are per
+  account and stored on the sidecar (`/v1/sidebar/sections`); each change
+  shows at once and is undone with a notice if the sidecar refuses it.
+  Hidden without the sidecar or with an older one. Rules: `core/sections.js`.
+- **Quick switcher and shortcuts**: Cmd/Ctrl+K (also from the composer) or
+  **Jump to…** at the top of the sidebar (on a phone: the Home / DMs list)
+  opens a switcher over joined channels, DMs, group DMs (by name or by
+  participant, never `#gdm-…`), and people from the sidecar who have no DM
+  yet (picking one starts the DM). Empty: unread first, then recently
+  visited; typing ranks by match (exact, prefix, word, substring, fuzzy) with
+  unread and recent as tie-breakers. `#` limits it to channels, `@` to people
+  and DMs. Arrows move, Enter or a click opens (from any view; on a phone the
+  conversation sheet opens), Escape closes and puts focus back.
+  Alt+Shift+↑ / ↓ (⌥⇧ on a Mac) jumps to the previous / next unread
+  conversation in sidebar order, wrapping and skipping muted ones.
+  Cmd/Ctrl+/ lists the shortcuts. None of these fire on the login screen or
+  over another dialog. Without the sidecar the switcher still lists
+  conversations (no people). Rules: `core/switcher.js`.
 - **Messages**: Enter sends and Shift+Enter adds a newline. Each line is sent as
   its own PRIVMSG with control characters stripped, and long lines are split by
   bytes. URLs are linkified safely. Consecutive messages are grouped, with
@@ -181,6 +207,28 @@ working. The client retries every 30 s.
   not need to stay open. While a message is due the tab refreshes every 2 s
   until the outcome shows. Without scheduled send on the sidecar the button
   stays hidden and the tab says so.
+- **Unreads and Catch Up**: the Home item **Unreads** lists unread messages
+  (`GET /v1/unreads/feed`) grouped by channel, DM, and group DM (by its
+  name, never `#gdm-…`), newest first, drawn like the timeline. Each group
+  can be collapsed, opened at its first unread message, or marked read
+  (`POST /v1/read` up to the newest message shown; the sidebar badge clears).
+  **Mark all read** uses `POST /v1/read/all`. Muted conversations are left
+  out. New messages join the list while it is open, and opening it does not
+  mark the conversation behind it read. On a phone it is **Catch up**: one
+  conversation at a time with "N of M", Mark as read (next), Keep unread,
+  and Open; back from a conversation continues where you were. An older
+  sidecar without the feed shows counts only; "You're all caught up" when
+  nothing is left.
+- **Threads**: the Home item **Threads** lists threads you started or
+  replied to (`GET /v1/threads`), latest reply first, with the root, its
+  newest replies, the reply count, Load more, Open thread, and an inline
+  reply box (sent with `+draft/reply` to the root; its text is the thread's
+  draft, and survives live updates). Threads with new replies get a dot and
+  are marked read while the view is on screen
+  (`POST /v1/threads/{root}/read`); the dot stays until you leave the view.
+  Opening a thread pane anywhere marks that thread read too. New replies
+  show up live; a reply to a thread not listed yet refetches the list after
+  a moment (the sidecar ingests with a small lag).
 
 Without the sidecar (`apiEnabled: false`) these controls are hidden and the
 shell behaves as in slice 4. Thread replies then show inline.
@@ -198,11 +246,13 @@ as a separate message after a reload.
 | `public/js/core/api.js` | Sidecar HTTP client: in-memory token, 401 re-login, ingest-lag retry, every route |
 | `public/js/core/features.js` | Slices 5–9 on top of the IRC controller: DMs, threads, unread, Activity, search, files, pins, saves, drafts and sent |
 | `public/js/core/drafts.js` | Per-account draft store in Web Storage: unsynced edits, pending deletes, merge with the sidecar copy |
+| `public/js/core/triage.js` | Home Unreads (with Catch Up) and Threads: feed and thread lists, mark read, live merges |
 | `public/js/core/scheduled.js` | Scheduled send: the caller's `/v1/scheduled` list and actions, time presets, local date-time helpers |
 | `public/js/core/meta.js` | Message metadata: reply/react tags, reactions, edits, deletes, sidecar merges, timeline selectors |
 | `public/js/core/files.js`, `search.js` | File helpers and blob-URL cache; search hints and safe highlighting |
 | `public/js/core/mobile.js` | Mobile shell decisions: bottom nav, sheet stack, message actions, viewport box, connection banner |
-| `public/js/ui/` | Thin DOM rendering and event wiring (`app.js`, `messages-view.js`, `panels.js`, `icons.js`, `mobile-shell.js`, `schedule-dialog.js`) |
+| `public/js/core/switcher.js` | Quick switcher and shortcuts: candidates, fuzzy matching and ranking, recent visits, unread cycling, key mapping |
+| `public/js/ui/` | Thin DOM rendering and event wiring (`app.js`, `messages-view.js`, `panels.js`, `icons.js`, `mobile-shell.js`, `schedule-dialog.js`, `switcher.js`) |
 | `public/manifest.webmanifest`, `public/sw.js`, `public/icons/` | PWA install: manifest, shell-only service worker, icons |
 | `gateway/gateway.py` | Static files, `/config.json`, `/irc` WebSocket proxy, `/api/` proxy |
 | `tests/*.test.mjs` | `node:test` unit and integration tests |

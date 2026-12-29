@@ -2,7 +2,9 @@
 // threads, reactions, unread state, Activity, search, files, edits and
 // deletes, pins, saves, Web Push, group DMs, and composer drafts with the
 // Drafts & sent view, and per-conversation mute and do-not-disturb
-// (core/notify-prefs.js; GET /v1/mutes and /v1/preferences/notifications).
+// (core/notify-prefs.js; GET /v1/mutes and /v1/preferences/notifications),
+// and custom sidebar sections (core/sections.js, `features.sections`;
+// GET / PUT /v1/sidebar/sections, loaded on each sidecar session start).
 //
 // Drafts (core/drafts.js) are written to Web Storage at once, per account,
 // and sent to the sidecar (PUT/DELETE /v1/drafts) after DRAFT_SYNC_MS of
@@ -12,6 +14,11 @@
 // Group DMs are private (+i) channels named `#gdm-<id>` with sidecar
 // metadata (GET /v1/group-dms). GET /v1/channels hides them, so their
 // membership and labels come from the group-DM routes instead.
+//
+// Home triage (core/triage.js, `features.triage`): the Unreads feed with
+// Catch Up, and the Threads view. Live messages are forwarded to it while a
+// view is open; opening a thread pane marks that thread read
+// (POST /v1/threads/{root}/read).
 //
 // The IRC client stays the source of live events. This module listens to
 // it, calls the sidecar API (api.js), and writes results back through
@@ -52,6 +59,8 @@ import { createBlobCache, fileMessageUrl, uploadName } from './files.js';
 import { isSearchable } from './search.js';
 import { DEFAULT_BROADCAST_CONFIRM, groupIndex, isGroupHandle } from './text.js';
 import { alertFor, alertPreview, dndActive as prefsDndActive, dndPresetBody, muteOf, quietTzStale, tzOffset } from './notify-prefs.js';
+import { createTriage } from './triage.js';
+import { createSectionStore } from './sections.js';
 
 export const UNREAD_POLL_MS = 30_000;
 export const RECONCILE_MS = 15_000;
@@ -65,6 +74,8 @@ export const SENT_PAGE = 30;
 export const RECONCILE_TAGS = 200;
 export const THREAD_LIMIT = 200;
 export const CONTEXT_LIMIT = 25;
+/** Wait before marking an open thread read after a reply arrives (ingest lag). */
+export const THREAD_READ_DELAY_MS = 2_000;
 
 export const NOTICES = {
   down: 'History, threads, search, and files are unavailable right now. Chat still works.',
@@ -144,6 +155,65 @@ export function createFeatures({
     return Boolean(people && people.some((p) => casefold(p) === casefold(name)));
   }
 
+  /** The open conversation for a sidecar label, or null. */
+  function convOfLabel(label) {
+    const p = parseConvLabel(label);
+    return p ? state.conversations.get(p.key) || null : null;
+  }
+
+  const triage = createTriage({
+    api,
+    timers,
+    now,
+    isOk: () => ok(),
+    isMuted: (label) => {
+      const p = parseConvLabel(label);
+      return Boolean(p && muteOf(state.side.mutes, { key: p.key }).muted);
+    },
+    isVisible: () => !isHidden(),
+    self,
+    onConvRead(label) {
+      const conv = convOfLabel(label);
+      if (conv && (conv.unread || conv.mentions)) client.apply({ type: 'clearUnread', target: conv.name });
+    },
+    onEntry: (entry) => client.apply({ type: 'unread', entries: [entry] }),
+    onAllRead: () => mutate((s) => {
+      for (const c of s.conversations.values()) {
+        c.unread = 0;
+        c.mentions = 0;
+      }
+    }),
+    sendReply(label, root, text) {
+      const p = parseConvLabel(label);
+      const conv = convOfLabel(label);
+      if (p.type === 'channel' && !(conv && conv.joined)) {
+        client.toast(`You are not in ${features.title(label)}.`);
+        return 0;
+      }
+      return client.sendMessage(conv ? conv.name : p.name, text, { replyTo: root });
+    },
+    onError: (e, what) => handleError(e, what),
+    toast: (text) => client.toast(text),
+    onChange: () => mutate((s) => {
+      s.side.triageRev = triage.rev;
+    }),
+  });
+
+  // Custom sidebar sections: optimistic, one PUT at a time, rolled back with
+  // a toast when the sidecar refuses or is unreachable.
+  const sections = createSectionStore({
+    api: enabled ? api : null,
+    canWrite: () => ok(),
+    onChange: () => mutate((s) => {
+      s.side.sectionsRev += 1;
+    }),
+    onError(e) {
+      client.toast(`Could not save your sidebar sections: ${errorText(e)}`);
+      handleError(e, 'sidebar sections');
+    },
+    onLoadError: (e) => log('api sidebar sections failed', e && e.status),
+  });
+
   /** Network failures and 5xx mean the sidecar is down; 4xx are per-request. */
   function handleError(e, what = 'request') {
     log(`api ${what} failed`, e && e.status, e && e.message);
@@ -193,6 +263,8 @@ export function createFeatures({
     activityOpen = false;
     openTab = null;
     lastActive = null;
+    triage.reset();
+    sections.reset();
   }
 
   // ---------------------------------------------------------------- session
@@ -235,6 +307,9 @@ export function createFeatures({
         if (c.type === 'channel' && c.joined && c.log.items.length) onSelfJoin({ channel: c.name });
       }
       onActivated(null);
+      // Unreads or Threads opened while the sidecar was away: load them now.
+      if (triage.store.unreads.open) triage.loadUnreads();
+      if (triage.store.threads.open) triage.loadThreads();
       // Subscribes only if notifications are already allowed: never a prompt here.
       syncPush(gen);
     } catch (e) {
@@ -281,6 +356,7 @@ export function createFeatures({
     await refreshActivityCount(gen);
     await refreshGroups(gen);
     await refreshNotify(gen);
+    if (gen === session) await sections.load();
   }
 
   // ---------------------------------------------------------------- mute and do-not-disturb
@@ -790,6 +866,30 @@ export function createFeatures({
     if (notify) bumpActivity();
     if (msg.fileId && !msg.file && ok()) resolveFile(conv, msg);
     alertIncoming(conv, msg, Boolean(ev.mention));
+    // An open thread pane on screen reads its new replies.
+    const t = state.side.thread;
+    if (here && msg.replyTo && t && t.key === conv.key && t.root === msg.replyTo) scheduleThreadRead(t.root);
+    triage.onIncoming({ label: convLabel(conv), msg, mention: Boolean(ev.mention) });
+  }
+
+  /** POST /v1/threads/{root}/read, best effort (an older sidecar answers 404). */
+  function markThreadRead(root) {
+    if (!ok() || !root) return;
+    api.threadRead(root).catch((e) => {
+      if (e && e.status !== 404) handleError(e, 'thread read');
+    });
+  }
+
+  function scheduleThreadRead(root) {
+    const key = `thread\u001f${root}`;
+    if (readTimers.has(key)) timers.clearTimeout(readTimers.get(key));
+    readTimers.set(
+      key,
+      timers.setTimeout(() => {
+        readTimers.delete(key);
+        markThreadRead(root);
+      }, THREAD_READ_DELAY_MS),
+    );
   }
 
   // ---------------------------------------------------------------- desktop notifications
@@ -1207,6 +1307,8 @@ export function createFeatures({
     enabled,
     client,
     state,
+    /** Custom sidebar sections (core/sections.js createSectionStore). */
+    sections,
 
     /**
      * Sign in to IRC with the password, holding it in memory for the sidecar
@@ -1574,6 +1676,9 @@ export function createFeatures({
         return;
       }
       loadThread(conv, root);
+      // Opening the pane reads the thread (its Threads entry loses the dot).
+      markThreadRead(root);
+      triage.threadOpened(root);
     },
 
     closeThread() {
@@ -2021,11 +2126,29 @@ export function createFeatures({
 
     loadFiles,
     loadPins,
+
+    // ---- Home triage: Unreads (Catch Up) and Threads (core/triage.js)
+    triage,
+    openUnreads: (opts) => triage.openUnreads(opts),
+    closeUnreads: () => triage.closeUnreads(),
+    openThreads: () => triage.openThreads(),
+    closeThreads: () => triage.closeThreads(),
+
+    /** Open a thread from the Threads view: its conversation, then the pane. */
+    openThreadOf(label, root) {
+      if (!features.openConversation(label)) {
+        client.toast(`You are not in ${features.title(label)}.`);
+        return false;
+      }
+      const conv = convOfLabel(label);
+      if (conv) features.openThread(conv.name, root);
+      return true;
+    },
   };
 
   // Actions taken while the sidecar session is still opening wait for it.
   for (const name of ['openThread', 'setPinned', 'saveForLater', 'loadSaves', 'setSaveDone', 'removeSave',
-    'loadSent', 'markUnread', 'loadActivity', 'search', 'jumpTo', 'uploadFiles', 'deleteFile', 'setTab']) {
+    'loadSent', 'markUnread', 'loadActivity', 'search', 'jumpTo', 'uploadFiles', 'deleteFile', 'setTab', 'openUnreads', 'openThreads']) {
     const fn = features[name];
     features[name] = (...args) => {
       if (!starting || ok()) return fn.apply(features, args);

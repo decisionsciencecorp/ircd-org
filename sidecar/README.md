@@ -140,6 +140,8 @@ GET    /v1/dms
 GET    /v1/dms/{peer}/messages?before=<msgid>&limit=N
 GET    /v1/channels/{channel}/tags?msgids=a,b,c
 GET    /v1/threads/{msgid}
+GET    /v1/threads?before=<root msgid>&limit=N      (threads you wrote or replied to)
+POST   /v1/threads/{msgid}/read
 GET    /v1/people
 GET    /v1/channels
 GET    /v1/messages?conv=<conv>&before=<msgid>&limit=N
@@ -147,6 +149,8 @@ GET    /v1/messages/{msgid}/context?limit=N
 GET    /v1/unread
 POST   /v1/read                         {"conv","msgid"?}
 POST   /v1/unread                       {"conv","msgid"}
+GET    /v1/unreads/feed?include_muted=0&limit_per_conv=50
+POST   /v1/read/all
 GET    /v1/activity?before=<id>&limit=N
 POST   /v1/activity/read
 GET    /v1/search?q=<query>&limit=N&offset=N
@@ -180,6 +184,8 @@ PUT    /v1/mutes/{conv}                 {"mute_mentions"?}
 DELETE /v1/mutes/{conv}
 GET    /v1/preferences/notifications
 PUT    /v1/preferences/notifications    {"dnd_until"?,"quiet_start"?,"quiet_end"?,"quiet_tz"?,"desktop_mode"?}
+GET    /v1/sidebar/sections
+PUT    /v1/sidebar/sections             {"sections":[{"id","name","collapsed","convs":[...]}]}  (whole list)
 ```
 
 `conv` is `#channel` or `@peer` (the caller's DM with `peer`).

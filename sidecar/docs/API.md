@@ -262,6 +262,78 @@ Returns `404` when the message does not exist **or** the caller may not see
 its conversation (not a party to the DM, or not a current channel member), so
 the response does not reveal whether a msgid exists.
 
+### Threads index
+
+A thread is a top-level message (the **root**) with at least one reply. The
+caller **follows** a thread when they wrote its root or replied to it. A
+followed thread is listed only while the caller can still see its
+conversation (DM party, or current channel member); leaving a channel hides
+its threads, rejoining brings them back.
+
+Each account has one read marker per thread. The **effective** marker is
+the later of:
+
+- the stored marker, set by `POST /v1/threads/{msgid}/read` or
+  `POST /v1/read/all`, and never moved backwards;
+- the caller's own newest message in the thread (the root they wrote, or
+  their latest reply, deleted or not).
+
+So a thread with no stored marker counts replies after the caller's own
+last participation, and replying to a thread reads it, like sending a
+message moves a conversation marker. Thread markers are separate from
+conversation markers: `POST /v1/read` does not touch them, and thread
+replies never count in `GET /v1/unread`'s `unread` (only in `mentions`).
+
+### `GET /v1/threads?before=<msgid>&limit=N`
+
+Threads the caller follows, ordered by their **latest reply, newest first**.
+`limit` defaults to 20 and is clamped to 1..100. `before` is the root msgid
+of the last thread of the previous page; it must be a visible root with
+replies, else `404`.
+
+```json
+{
+  "threads": [
+    {
+      "conv": "#lab",
+      "root": { ...message..., "msgid": "dsc4182", "reply_count": 4 },
+      "reply_count": 4,
+      "latest_replies": [
+        { ...message..., "msgid": "dsc4190", "reply_to": "dsc4182" },
+        { ...message..., "msgid": "dsc4193", "reply_to": "dsc4182" },
+        { ...message..., "msgid": "dsc4201", "reply_to": "dsc4182" }
+      ],
+      "participants": ["alice", "bob", "carol"],
+      "unread_count": 2,
+      "last_read": "dsc4190"
+    }
+  ],
+  "has_more": false
+}
+```
+
+- `conv`: `#channel` or `@peer`, as seen by the caller.
+- `root`: the root as a [message object](#message-object).
+- `reply_count`: all replies, deleted ones included (same as
+  `root.reply_count`).
+- `latest_replies`: the newest three replies, **oldest first**.
+- `participants`: the root author, then each replier, in order of their
+  first message in the thread; spelled as in the event log, no repeats.
+- `unread_count`: replies after the effective marker, not deleted, from
+  anyone but the caller.
+- `last_read`: the newest reply at or before the effective marker, or
+  `null`.
+
+### `POST /v1/threads/{msgid}/read`
+
+Marks every current reply of the thread rooted at `msgid` read for the
+caller (body ignored). Works on any root the caller can see, followed or
+not. `200` with the thread in the `GET /v1/threads` item shape
+(`unread_count` is `0`).
+
+`404` when `msgid` does not exist, is in a conversation the caller cannot
+see, or is itself a reply (not a root).
+
 ## Directory and conversations
 
 ### `GET /v1/people`
@@ -375,6 +447,68 @@ not in it.
 Body: `{"conv": "#lab", "msgid": "dsc4182"}` (`msgid` required). Sets the
 marker to just before that message, so it and everything after it are
 unread. Same responses as `POST /v1/read`.
+
+### `GET /v1/unreads/feed?include_muted=0&limit_per_conv=50`
+
+Conversations with something unread, grouped, with the messages behind the
+counts. A conversation is listed when its `unread` or `mentions` (exactly as
+in `GET /v1/unread`) is above zero. Conversations are ordered by their
+newest listed message, newest first.
+
+- `include_muted`: `1`, `true`, or `yes` includes conversations the caller
+  [muted](#mutes-and-do-not-disturb); by default they are left out.
+- `limit_per_conv`: most messages per conversation, default 50, clamped to
+  1..200; `400` if not an integer. The newest ones are kept.
+
+```json
+{
+  "conversations": [
+    {
+      "conv": "#lab", "unread": 2, "mentions": 2, "last_read": "dsc4170",
+      "muted": false, "mute_mentions": false,
+      "messages": [
+        { ...message..., "msgid": "dsc4182", "reply_to": null },
+        { ...message..., "msgid": "dsc4185", "reply_to": null, "text": "ping @alice" },
+        { ...message..., "msgid": "dsc4190", "reply_to": "dsc4182", "text": "@alice look" }
+      ],
+      "has_more": false
+    },
+    {
+      "conv": "@bob", "unread": 1, "mentions": 0, "last_read": null,
+      "muted": false, "mute_mentions": false,
+      "messages": [ { ...message..., "msgid": "dsc4177" } ],
+      "has_more": false
+    }
+  ],
+  "unread": 3,
+  "mentions": 2
+}
+```
+
+- Each entry is the conversation's `GET /v1/unread` entry plus `messages`
+  ([message objects](#message-object), **oldest first**) and `has_more`
+  (older feed messages were cut by `limit_per_conv`). Counts are never cut.
+- `messages` are the ones the counts are made of: top-level messages after
+  the marker from anyone but the caller, plus thread replies after the
+  marker that mention the caller. Deleted messages are never listed.
+- `unread`, `mentions` at the top level are sums over the listed entries.
+- Only conversations the caller can see right now: channels they are a
+  member of and their own DMs.
+
+### `POST /v1/read/all`
+
+Marks everything read for the caller (body ignored): the read marker of
+every conversation in `GET /v1/unread` moves to that conversation's newest
+message, and the marker of every followed thread in them moves to its
+newest reply (see [Threads index](#threads-index)). Other accounts are not
+affected; activity items keep their own `read` flags
+(`POST /v1/activity/read`).
+
+```json
+{"conversations": 4, "threads": 2}
+```
+
+`conversations` and `threads` are how many markers were written.
 
 ## Activity
 
@@ -1084,6 +1218,67 @@ clears one (`desktop_mode` back to `all`). Values are strings or `null`.
 `200` with the full object as above. `400` for an unknown field, a bad
 value, or only one of `quiet_start` / `quiet_end`.
 
+## Sidebar sections
+
+Each account's own custom sidebar sections: an ordered list of named
+sections, each holding an ordered list of conversations. Private to the
+caller like mutes: no route takes an account name, and nobody can read or
+change another account's sections.
+
+A stored `conv` is only a label. Storing `#secret` grants no access to it
+(every message route still checks membership), and membership is not
+checked here, so a channel you left keeps its place if you rejoin. Clients
+skip conversations the user is not in.
+
+### Section object
+
+```json
+{"id": "s-k3x9a1", "name": "Projects", "collapsed": false,
+ "convs": ["#lab", "@bob", "#gdm-1a2b3c4d5e6f"]}
+```
+
+| Field | Value |
+|---|---|
+| `id` | Chosen by the client: 1 to 64 of `A-Z a-z 0-9 _ -`, unique in the list. |
+| `name` | 1 to 60 characters after trimming, no control characters, unique in the list (case-insensitive). Returned trimmed. |
+| `collapsed` | `true` or `false`; absent or `null` is `false`. |
+| `convs` | Up to 200 [conversation addresses](#conversation-addresses-conv) (`#channel`, `@peer`; a group DM is its `#gdm-` channel). Absent or `null` is `[]`. Returned lowercased, from the caller's point of view. A conversation may be in at most one section. |
+
+### `GET /v1/sidebar/sections`
+
+```json
+{"sections": [
+  {"id": "s-k3x9a1", "name": "Projects", "collapsed": false, "convs": ["#lab", "@bob"]},
+  {"id": "s-p0q7zz", "name": "Later", "collapsed": true, "convs": []}
+]}
+```
+
+In stored order. `{"sections": []}` for an account that never saved any.
+
+### `PUT /v1/sidebar/sections`
+
+Replaces the caller's whole list with the body (same shape as `GET`, at
+most 30 sections) and answers `200` with the stored list, normalized:
+
+```json
+{"sections": [
+  {"id": "s-k3x9a1", "name": " Projects ", "collapsed": false, "convs": ["#Lab", "@Bob"]}
+]}
+```
+
+```json
+{"sections": [
+  {"id": "s-k3x9a1", "name": "Projects", "collapsed": false, "convs": ["#lab", "@bob"]}
+]}
+```
+
+`{"sections": []}` clears it. `400` (and nothing changes) for a body
+without a `sections` array, more than 30 sections, a bad or repeated `id`,
+a bad or repeated `name`, a `collapsed` that is not a boolean, more than 200
+conversations in a section, a bad `conv`, or a conversation in two sections
+(or twice in one). Clients send the full list after every change, one
+request at a time, so changes cannot land out of order.
+
 ## Web Push
 
 Optional: only with a `[push]` section in the config. Without it every
@@ -1190,7 +1385,7 @@ The caller's subscriptions, oldest first. Keys are never returned.
 | 200 | OK (also: an existing unnamed group DM reused) |
 | 201 | File or custom emoji uploaded, push subscription saved, group DM created, message scheduled, user group created |
 | 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete, custom emoji delete, push unsubscribe, finished scheduled message removed, user group deleted |
-| 400 | Bad body, bad `limit`/`offset`/`before`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name, bad emoji form or name, bad or reserved user group handle, bad group members |
+| 400 | Bad body, bad `limit`/`offset`/`before`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name, bad emoji form or name, bad or reserved user group handle, bad group members, bad sidebar sections |
 | 401 | Missing or invalid token, wrong login |
 | 403 | Channel tags for a non-member; deleting someone else's file or custom emoji; changing user groups without `group_admins` |
 | 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message; unknown user group |

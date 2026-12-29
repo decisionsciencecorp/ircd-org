@@ -30,7 +30,9 @@ This runs:
   the safety headers, `404` for a non-member, `413` over the cap, and the
   `+dsc/file` link; edits and deletes by the author and rejection of others;
   pins and saves; unread counts, `POST /v1/read`, and `POST /v1/unread`;
-  then a restart, after which all of it is still there.
+  then a restart, after which all of it is still there. A separate restart
+  test covers the threads index (`GET /v1/threads`), per-thread read
+  markers, the unread feed, and `POST /v1/read/all`.
 
 ## Coverage
 

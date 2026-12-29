@@ -110,7 +110,76 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
   sc.on('GET', '/v1/unread', () => ({ conversations: [] }));
   sc.on('GET', '/v1/activity', () => ({ items: [], unread: 0, has_more: false }));
   sc.on('POST', '/v1/activity/read', () => ({ status: 204 }));
-  sc.on('POST', '/v1/read', (req) => ({ conv: req.body.conv, unread: 0, mentions: 0, last_read: null }));
+  sc.on('POST', '/v1/read', (req) => {
+    // Reading a conversation drops it from the Unreads feed.
+    sc.feed = sc.feed.filter((e) => e.conv !== String(req.body.conv).toLowerCase());
+    return { conv: req.body.conv, unread: 0, mentions: 0, last_read: null };
+  });
+
+  // Home triage (sidecar docs/API.md "GET /v1/unreads/feed", "Threads
+  // index"). `triageOff` acts like a sidecar older than these routes (404).
+  sc.triageOff = false;
+  /** Feed entries: {conv, unread, mentions, last_read, muted, mute_mentions, messages: [...]}. */
+  sc.feed = [];
+  /** Followed threads, newest latest reply first, in the GET /v1/threads item shape. */
+  sc.threadList = [];
+  const triageOff = { status: 404, body: { error: 'not found' } };
+  sc.on('GET', '/v1/unreads/feed', (req) => {
+    if (sc.triageOff) return triageOff;
+    const raw = req.query.get('limit_per_conv');
+    if (raw !== null && !/^\d+$/.test(raw)) return { status: 400, body: { error: 'limit_per_conv must be an integer' } };
+    const limit = Math.min(200, Math.max(1, Number(raw || 50)));
+    const withMuted = ['1', 'true', 'yes'].includes(req.query.get('include_muted') || '');
+    const muted = (conv) => sc.mutes.some((m) => m.account === req.account && m.conv === conv);
+    const conversations = sc.feed
+      .filter((e) => withMuted || !(e.muted || muted(e.conv)))
+      .map((e) => ({
+        conv: e.conv,
+        unread: e.unread,
+        mentions: e.mentions || 0,
+        last_read: e.last_read || null,
+        muted: Boolean(e.muted || muted(e.conv)),
+        mute_mentions: Boolean(e.mute_mentions),
+        messages: e.messages.slice(-limit),
+        has_more: e.messages.length > limit,
+      }));
+    return {
+      conversations,
+      unread: conversations.reduce((n, e) => n + e.unread, 0),
+      mentions: conversations.reduce((n, e) => n + e.mentions, 0),
+    };
+  });
+  sc.on('POST', '/v1/read/all', () => {
+    if (sc.triageOff) return triageOff;
+    const conversations = sc.feed.length;
+    let threads = 0;
+    for (const t of sc.threadList) {
+      if (t.unread_count) threads += 1;
+      t.unread_count = 0;
+    }
+    sc.feed = [];
+    return { conversations, threads };
+  });
+  sc.on('GET', '/v1/threads', (req) => {
+    if (sc.triageOff) return triageOff;
+    const limit = Math.min(100, Math.max(1, Number(req.query.get('limit') || 20)));
+    const before = req.query.get('before');
+    let start = 0;
+    if (before) {
+      const at = sc.threadList.findIndex((t) => t.root.msgid === before);
+      if (at < 0) return { status: 404, body: { error: 'not found' } };
+      start = at + 1;
+    }
+    const page = sc.threadList.slice(start, start + limit);
+    return { threads: page.map((t) => JSON.parse(JSON.stringify(t))), has_more: start + limit < sc.threadList.length };
+  });
+  sc.on('POST', '/v1/threads/([^/]+)/read', (req) => {
+    if (sc.triageOff) return triageOff;
+    const t = sc.threadList.find((x) => x.root.msgid === req.params[0]);
+    if (!t) return { status: 404, body: { error: 'not found' } };
+    t.unread_count = 0;
+    return JSON.parse(JSON.stringify(t));
+  });
   sc.on('GET', '/v1/channels/([^/]+)/tags', () => ({ channel: '#general', messages: [] }));
   sc.on('GET', '/v1/dms/([^/]+)/messages', (req) => ({ peer: req.params[0], messages: [], has_more: false }));
   sc.on('GET', '/v1/files', (req) => ({ conv: req.query.get('conv'), files: [], has_more: false }));
@@ -491,6 +560,43 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
     sc.mutes = sc.mutes.filter((x) => !(x.account === req.account && x.conv === conv));
     return { status: 204 };
   });
+  // Custom sidebar sections (sidecar docs/API.md "Sidebar sections"): the
+  // caller's whole ordered list, replaced by each PUT.
+  /** Stored sections by account: [{id, name, collapsed, convs}]. */
+  sc.sections = new Map();
+  const sectionsOf = (account) => ({ sections: structuredClone(sc.sections.get(account) || []) });
+  sc.on('GET', '/v1/sidebar/sections', (req) => sectionsOf(req.account));
+  sc.on('PUT', '/v1/sidebar/sections', (req) => {
+    const list = req.body?.sections;
+    const bad = (error) => ({ status: 400, body: { error } });
+    if (!Array.isArray(list)) return bad('body must be {"sections": [...]}');
+    if (list.length > 30) return bad('too many sections (at most 30)');
+    const ids = new Set();
+    const names = new Set();
+    const convs = new Set();
+    const out = [];
+    for (const x of list) {
+      if (!x || typeof x !== 'object' || !/^[A-Za-z0-9_-]{1,64}$/.test(String(x.id))) return bad('section id must be 1-64 of A-Z, a-z, 0-9, _ and -');
+      if (ids.has(x.id)) return bad('section ids must be unique');
+      const name = typeof x.name === 'string' ? x.name.trim() : '';
+      if (!name || [...name].length > 60) return bad('section name must be 1-60 characters');
+      if (names.has(name.toLowerCase())) return bad('section names must be unique');
+      if (x.collapsed != null && typeof x.collapsed !== 'boolean') return bad('collapsed must be true or false');
+      const cs = x.convs ?? [];
+      if (!Array.isArray(cs)) return bad('convs must be an array');
+      if (cs.length > 200) return bad('too many conversations in a section (at most 200)');
+      for (const c of cs) {
+        if (!muteConv(c)) return bad('bad conv (use #channel or @peer)');
+        if (convs.has(lc(c))) return bad('a conversation can be in only one section');
+        convs.add(lc(c));
+      }
+      ids.add(x.id);
+      names.add(name.toLowerCase());
+      out.push({ id: x.id, name, collapsed: Boolean(x.collapsed), convs: cs.map(lc) });
+    }
+    sc.sections.set(req.account, out);
+    return sectionsOf(req.account);
+  });
   sc.on('GET', '/v1/preferences/notifications', (req) => prefsView(req.account));
   sc.on('PUT', '/v1/preferences/notifications', (req) => {
     const b = req.body;
@@ -532,6 +638,19 @@ export function apiMsg(msgid, account, text, extra = {}) {
     pinned: false,
     file: null,
     ...extra,
+  };
+}
+
+/** A GET /v1/threads item for `root` with `replies` (sidecar message objects). */
+export function threadItem(conv, root, replies = [], { unread = 0, participants = null } = {}) {
+  return {
+    conv,
+    root: { ...root, reply_count: replies.length },
+    reply_count: replies.length,
+    latest_replies: replies.slice(-3).map((r) => ({ ...r, reply_to: root.msgid })),
+    participants: participants || [...new Set([root.account, ...replies.map((r) => r.account)])],
+    unread_count: unread,
+    last_read: null,
   };
 }
 

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { ApiError, chunks, createApi, errorText, INGEST_RETRY_MS, SESSION_KEY, TAGS_CHUNK } from '../public/js/core/api.js';
 import { memoryStorage } from '../public/js/core/storage.js';
 import { createFakeClock } from './helpers/fakes.mjs';
-import { createFakeSidecar, flush, response } from './helpers/fake-sidecar.mjs';
+import { apiMsg, createFakeSidecar, flush, response, threadItem } from './helpers/fake-sidecar.mjs';
 
 function setup(opts = {}) {
   const clock = createFakeClock();
@@ -553,4 +553,32 @@ test('ircTicket: a revoked token ends the stored session', async () => {
   await assert.rejects(u.api.ircTicket(), (e) => e.status === 0);
   assert.equal(u.api.hasToken(), true);
   assert.equal(u.short.size, 1);
+});
+
+test('triage routes: unreads feed, read all, threads index, thread read', async () => {
+  const { api, sc } = setup();
+  api.setCredentials('alice', 'pw');
+  sc.feed = [{ conv: '#general', unread: 1, mentions: 0, last_read: null, messages: [apiMsg('dsc1', 'bob', 'hi')] }];
+  const feed = await api.unreadsFeed({ limitPerConv: 10 });
+  assert.equal(feed.conversations[0].conv, '#general');
+  assert.equal(feed.unread, 1);
+  let [get] = sc.callsTo('GET', '/v1/unreads/feed');
+  assert.equal(get.query.get('limit_per_conv'), '10');
+  assert.equal(get.query.get('include_muted'), null, 'muted ones are left out by default');
+  await api.unreadsFeed({ includeMuted: true });
+  get = sc.callsTo('GET', '/v1/unreads/feed')[1];
+  assert.equal(get.query.get('include_muted'), '1');
+  assert.deepEqual(await api.readAll(), { conversations: 1, threads: 0 });
+  sc.threadList = [threadItem('#general', apiMsg('dsc2', 'alice', 'root'), [apiMsg('dsc3', 'bob', 'reply')], { unread: 1 })];
+  const page = await api.threads({ limit: 5 });
+  assert.equal(page.threads[0].root.msgid, 'dsc2');
+  assert.equal(sc.callsTo('GET', '/v1/threads')[0].query.get('limit'), '5');
+  await assert.rejects(api.threads({ before: 'nope' }), (e) => e.status === 404);
+  const read = await api.threadRead('dsc2');
+  assert.equal(read.unread_count, 0);
+  assert.equal(sc.callsTo('POST', '/v1/threads/dsc2/read').length, 1);
+  await assert.rejects(api.threadRead('a/b'), (e) => e.status === 404);
+  assert.equal(sc.callsTo('POST', '/v1/threads/a%2Fb/read').length, 1, 'the msgid is one path segment');
+  sc.triageOff = true;
+  await assert.rejects(api.unreadsFeed(), (e) => e.status === 404);
 });

@@ -71,6 +71,8 @@ export function createSide() {
     highlight: null, // {key, msgid, where: 'main'|'thread', seq}
     uploads: [], // {id, key, name, size, status: 'uploading'|'error', error}
     blobRev: 0,
+    triageRev: 0, // core/triage.js store revision (Unreads and Threads views)
+    sectionsRev: 0, // core/sections.js store revision (custom sidebar sections)
     // Mutes (GET /v1/mutes and the `muted` flags of GET /v1/unread):
     // conversation key -> {muteMentions}. See core/notify-prefs.js.
     mutes: new Map(),

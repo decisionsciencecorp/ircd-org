@@ -46,6 +46,9 @@ const ICONS = {
   back: [['path', { d: 'M15 5 8 12l7 7' }]],
   bellOff: [['path', { d: 'M6 16v-5a6 6 0 0 1 9.5-4.9M18 11v5l2 2H8' }], ['path', { d: 'M10 21h4' }], ['path', { d: 'M3 3l18 18' }]],
   moon: [['path', { d: 'M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z' }]],
+  chevronDown: [['path', { d: 'm6 9 6 6 6-6' }]],
+  chevronRight: [['path', { d: 'm9 6 6 6-6 6' }]],
+  folder: [['path', { d: 'M3 6h6l2 2h10v11H3z' }]],
 };
 
 /** An <svg> icon. `size` in px; decorative (aria-hidden) unless `label` is given. */

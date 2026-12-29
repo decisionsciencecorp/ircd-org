@@ -391,6 +391,10 @@ export function createApi({
     people: () => get('/v1/people'),
     channels: () => get('/v1/channels'),
     thread: (msgid, { limit } = {}) => get(`/v1/threads/${seg(msgid)}`, { limit }),
+    /** {threads: [{conv, root, reply_count, latest_replies, participants, unread_count, last_read}], has_more} */
+    threads: ({ before, limit } = {}) => get('/v1/threads', { before, limit }),
+    /** Mark a thread's replies read; returns the thread in the list shape. */
+    threadRead: (msgid) => request('POST', `/v1/threads/${seg(msgid)}/read`),
     messages: (conv, { before, limit, topLevel } = {}) =>
       get('/v1/messages', { conv, before, limit, top_level: topLevel ? 1 : undefined }),
     context: (msgid, { limit } = {}) => get(`/v1/messages/${seg(msgid)}/context`, { limit }),
@@ -410,6 +414,11 @@ export function createApi({
     unread: () => get('/v1/unread'),
     read: (conv, msgid) => request('POST', '/v1/read', { json: msgid ? { conv, msgid } : { conv } }),
     markUnread: (conv, msgid) => request('POST', '/v1/unread', { json: { conv, msgid } }),
+    /** {conversations: [{...unread entry, messages, has_more}], unread, mentions}; muted ones left out unless `includeMuted`. */
+    unreadsFeed: ({ includeMuted = false, limitPerConv } = {}) =>
+      get('/v1/unreads/feed', { include_muted: includeMuted ? 1 : undefined, limit_per_conv: limitPerConv }),
+    /** Mark every conversation and followed thread read: {conversations, threads}. */
+    readAll: () => request('POST', '/v1/read/all'),
     activity: ({ before, limit } = {}) => get('/v1/activity', { before, limit }),
     activityRead: () => request('POST', '/v1/activity/read'),
 
@@ -424,6 +433,12 @@ export function createApi({
     notificationPrefs: () => get('/v1/preferences/notifications'),
     /** Partial update: absent fields keep, null clears. Returns the full object. */
     putNotificationPrefs: (fields) => request('PUT', '/v1/preferences/notifications', { json: { ...(fields || {}) } }),
+
+    // ---------------------------------------------------------------- sidebar sections
+    /** {sections: [{id, name, collapsed, convs}]}: the caller's own custom sections, in order. */
+    sidebarSections: () => get('/v1/sidebar/sections'),
+    /** Replace the caller's whole list; returns the stored list. */
+    putSidebarSections: (body) => request('PUT', '/v1/sidebar/sections', { json: { sections: [...(body?.sections || [])] } }),
 
     // ---------------------------------------------------------------- search
     search: (q, { limit, offset } = {}) => get('/v1/search', { q, limit, offset }),

@@ -9,7 +9,7 @@ import { createCustomEmoji, createRecents, searchEmoji } from '../core/emoji.js'
 import { createFeatures, NOTICES } from '../core/features.js';
 import { formatTime } from '../core/format.js';
 import { casefold } from '../core/irc.js';
-import { COMMON_REACTIONS, convLabel, dividerBefore, GROUP_DM_MAX_OTHERS, isGroupDmName, threadItems } from '../core/meta.js';
+import { COMMON_REACTIONS, convLabel, dividerBefore, GROUP_DM_MAX_OTHERS, isGroupDmName, parseConvLabel, threadItems } from '../core/meta.js';
 import {
   bottomNavItems,
   connectionBanner,
@@ -21,10 +21,21 @@ import {
   sheetStack,
 } from '../core/mobile.js';
 import { DND_PRESETS, dndStatusText, sidebarFlags, sideItemClass } from '../core/notify-prefs.js';
+import { displayOrder, layoutSidebar, MAX_SECTION_NAME } from '../core/sections.js';
 import { createPush } from '../core/push.js';
 import { createScheduled, describeSendAt } from '../core/scheduled.js';
 import { highlightTerms, SEARCH_HINTS } from '../core/search.js';
 import { runSlash } from '../core/slash.js';
+import {
+  createVisits,
+  isApple,
+  nextUnread,
+  rankCandidates,
+  shortcutAllowed,
+  shortcutFor,
+  shortcutList,
+  switcherCandidates,
+} from '../core/switcher.js';
 import { broadcastConfirmText, isValidNick, mentionOptions, needsBroadcastConfirm } from '../core/text.js';
 import { createTypingNotifier, typersFor, typingText } from '../core/typing.js';
 import {
@@ -42,6 +53,7 @@ import { createEmojiPicker } from './emoji-picker.js';
 import { hydrateIcons, icon } from './icons.js';
 import { renderMessages } from './messages-view.js';
 import { createScheduleDialog } from './schedule-dialog.js';
+import { createShortcutsDialog, createSwitcher } from './switcher.js';
 import {
   createHistorySync,
   openActionSheet,
@@ -50,7 +62,19 @@ import {
   trackViewport,
   wireActionSheet,
 } from './mobile-shell.js';
-import { draftPencil, mutedGlyph, renderActivity, renderDraftsSent, renderFiles, renderPins, renderSaves, renderSearch, unreadBadge } from './panels.js';
+import {
+  draftPencil,
+  mutedGlyph,
+  renderActivity,
+  renderDraftsSent,
+  renderFiles,
+  renderPins,
+  renderSaves,
+  renderSearch,
+  renderThreads,
+  renderUnreads,
+  unreadBadge,
+} from './panels.js';
 
 const NARROW = window.matchMedia('(max-width: 768px)');
 // Touch screens without hover get the action sheet instead of the toolbar.
@@ -164,7 +188,7 @@ async function main() {
   // ---------------------------------------------------------------- view state
   const ui = {
     sidebarMode: 'home', // 'home' | 'dms'
-    view: 'conversation', // 'conversation' | 'activity' | 'later' | 'drafts' | 'search'
+    view: 'conversation', // 'conversation' | 'activity' | 'later' | 'drafts' | 'unreads' | 'threads' | 'search'
     draftsTab: 'drafts', // Drafts & sent: 'drafts' | 'scheduled' | 'sent'
     draftKey: null, // conversation key whose draft the main composer holds
     threadDraftKey: null, // `${key}\u001f${root}` whose draft the thread composer holds
@@ -175,7 +199,7 @@ async function main() {
     membersOpen: !NARROW.matches,
     // Narrow screens: the conversation is a sheet over the Home / DMs list.
     convOpen: false,
-    convFrom: null, // 'list' | 'activity' | 'later' | 'drafts' | 'search'
+    convFrom: null, // 'list' | 'activity' | 'later' | 'drafts' | 'unreads' | 'threads' | 'search'
     searchFrom: null, // view search was opened from
     stack: [],
     renderedSig: null,
@@ -241,7 +265,8 @@ async function main() {
         app.classList.add('search-open');
         features.setVisible(conversationSeen());
       } else {
-        setView(back);
+        // Back to Unreads keeps the Catch Up pass where it was.
+        setView(back, { fresh: false });
       }
     } else if (top === 'search') {
       setView(ui.searchFrom || 'conversation');
@@ -269,12 +294,18 @@ async function main() {
     app.classList.toggle('mode-dms', mode === 'dms');
   }
 
-  function setView(view) {
+  function setView(view, { fresh = true } = {}) {
     if (ui.view === 'activity' && view !== 'activity') features.closeActivity();
+    if (ui.view === 'unreads' && view !== 'unreads') features.closeUnreads();
+    if (ui.view === 'threads' && view !== 'threads') features.closeThreads();
     const changed = ui.view !== view;
     if (changed && view === 'search') ui.searchFrom = ui.view;
     ui.view = view;
     if (changed && view === 'activity') features.openActivity();
+    // Unreads and Threads cover the conversation: its new messages stay
+    // unread (setVisible below), and they load their own lists.
+    if (changed && view === 'unreads') features.openUnreads({ restart: fresh });
+    if (changed && view === 'threads') features.openThreads();
     if (changed && view === 'later') features.loadSaves();
     if (changed && view === 'drafts' && ui.draftsTab === 'sent') features.loadSent();
     if (changed && view === 'drafts' && ui.draftsTab === 'scheduled') scheduled?.refresh().catch(() => {});
@@ -299,13 +330,17 @@ async function main() {
   });
   $('rail-activity').addEventListener('click', () => setView('activity'));
   $('rail-later').addEventListener('click', () => setView('later'));
-  $('drafts-sent').addEventListener('click', () => {
+  /** A Home item (Drafts & sent, Unreads, Threads): a view over the conversation. */
+  function openHomeView(view) {
     stopEdit();
     ui.convOpen = false;
     ui.convFrom = null;
-    setView('drafts');
+    setView(view);
     schedule();
-  });
+  }
+  $('drafts-sent').addEventListener('click', () => openHomeView('drafts'));
+  $('nav-unreads').addEventListener('click', () => openHomeView('unreads'));
+  $('nav-threads').addEventListener('click', () => openHomeView('threads'));
 
   /** Bottom nav (narrow screens): each tab is a top level; sheets close. */
   function selectTab(id) {
@@ -1078,9 +1113,113 @@ async function main() {
     if (isChan && conv.joined) items.push(menuItem('header-menu-invite', 'plus', group ? 'Add people' : 'Invite people', inviteDialog));
     if (group && conv.joined && features.enabled) items.push(menuItem('header-menu-rename', 'edit', 'Rename', renameDialog));
     items.push(...muteItems(conv));
+    if (sectionsOn()) items.push(menuItem('conv-menu-move', 'folder', 'Move to section…', () => openMoveMenu($('header-more'), conv)));
     items.push(menuItem('header-menu-leave', 'close', group ? 'Leave conversation' : isChan ? 'Leave channel' : 'Close conversation', leaveActive, isChan));
     openPopover(e.currentTarget, h('div', { class: 'menu-list', role: 'menu', dataset: { testid: 'header-menu' } }, items));
   });
+
+  // ---------------------------------------------------------------- custom sidebar sections
+  // core/sections.js keeps the list; these are its dialog and menus. Every
+  // change shows at once and is PUT to the sidecar (rolled back with a toast
+  // when that fails).
+  let sectionDialogFor = null; // {mode: 'create' | 'rename', id, label}
+
+  function sectionError(text) {
+    setText($('section-error'), text || '');
+    $('section-error').hidden = !text;
+  }
+
+  /** Create a section (moving `conv` into it, when given) or rename `section`. */
+  function openSectionDialog(mode, { section = null, conv = null } = {}) {
+    if (!sectionsOn()) {
+      client.toast(NOTICES.needsApi);
+      return;
+    }
+    sectionDialogFor = { mode, id: section ? section.id : null, label: conv ? convLabel(conv) : null };
+    setText($('section-dialog-title'), mode === 'rename' ? 'Rename section' : 'Create a section');
+    setText($('section-save'), mode === 'rename' ? 'Save' : 'Create');
+    $('section-name-input').value = section ? section.name : '';
+    $('section-name-input').maxLength = MAX_SECTION_NAME;
+    sectionError('');
+    $('section-dialog').showModal();
+    $('section-name-input').focus();
+  }
+  $('section-create').addEventListener('click', () => openSectionDialog('create'));
+  $('section-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const f = sectionDialogFor;
+    if (!f) return;
+    const name = $('section-name-input').value;
+    const r = f.mode === 'rename' ? features.sections.rename(f.id, name) : features.sections.create(name, { label: f.label });
+    if (!r.ok) {
+      sectionError(r.error);
+      return;
+    }
+    sectionDialogFor = null;
+    $('section-dialog').close();
+    schedule();
+  });
+
+  async function deleteSection(section) {
+    const ok = await confirmDialog(`Delete the section "${section.name}"? Its conversations go back to Channels and Direct messages.`, 'Delete section');
+    if (!ok) return;
+    const r = features.sections.remove(section.id);
+    if (!r.ok) client.toast(r.error);
+  }
+
+  function openSectionMenu(anchor, section) {
+    openPopover(
+      anchor,
+      h(
+        'div',
+        { class: 'menu-list', role: 'menu', dataset: { testid: 'section-menu' } },
+        menuItem('section-rename', 'edit', 'Rename section', () => openSectionDialog('rename', { section })),
+        menuItem('section-delete', 'trash', 'Delete section', () => deleteSection(section), true),
+      ),
+    );
+  }
+
+  /** "Move to section" for a channel, DM, or group DM: other sections, out, or a new one. */
+  function openMoveMenu(anchor, conv) {
+    if (!conv || !sectionsOn()) return;
+    const label = convLabel(conv);
+    const current = features.sections.sectionOf(label);
+    const move = (id) => {
+      const r = features.sections.move(label, id);
+      if (!r.ok) client.toast(r.error);
+    };
+    const targets = features.sections.list
+      .filter((sec) => !current || sec.id !== current.id)
+      .map((sec) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            role: 'menuitem',
+            class: 'menu-item',
+            dataset: { testid: 'move-target', section: sec.name },
+            onclick: () => {
+              closePopover();
+              move(sec.id);
+            },
+          },
+          icon('folder', { size: 16 }),
+          h('span', {}, sec.name),
+        ),
+      );
+    const home = conv.type === 'channel' && !isGroupDmName(conv.name) ? 'Channels' : 'Direct messages';
+    openPopover(
+      anchor,
+      h(
+        'div',
+        { class: 'menu-list', role: 'menu', 'aria-label': 'Move to section', dataset: { testid: 'move-menu' } },
+        h('div', { class: 'menu-heading' }, 'Move to section'),
+        targets,
+        current ? menuItem('move-out', 'back', `Move back to ${home}`, () => move(null)) : null,
+        menuItem('move-new', 'plus', 'New section…', () => openSectionDialog('create', { conv })),
+      ),
+    );
+  }
 
   // ---------------------------------------------------------------- editing
   function stopEdit() {
@@ -1256,6 +1395,110 @@ async function main() {
   $('drawer-search').addEventListener('click', openSearch);
   $('search-close').addEventListener('click', closeSearch);
 
+  // ---------------------------------------------------------------- quick switcher and shortcuts
+  // Cmd/Ctrl+K or "Jump to": channels, DMs, group DMs, and people
+  // (core/switcher.js ranks them). Alt+Shift+Up/Down: previous / next
+  // unread conversation. Cmd/Ctrl+/: the shortcuts dialog.
+  const visits = createVisits();
+  const apple = isApple(navigator.userAgentData?.platform || navigator.platform || '');
+  setText($('switcher-kbd'), apple ? '⌘K' : 'Ctrl K');
+
+  function switcherRows(query) {
+    const rows = switcherCandidates({
+      conversations: state.conversations.values(),
+      people: side().people,
+      selfNick: state.self.nick,
+      isGroupDm: isGroupDmName,
+      groupInfo: (c) => features.groupDmInfo(c),
+      flags: (c) => sideFlags(c),
+      muted: (c) => features.muteOf(c).muted,
+    });
+    return rankCandidates(rows, query, { recent: visits.ranks(), activeKey: state.activeKey });
+  }
+
+  /** Where Back goes from a conversation opened now (narrow screens). */
+  function openedFrom() {
+    if (ui.view !== 'conversation') return ui.view;
+    return (ui.convOpen && ui.convFrom) || 'list';
+  }
+
+  /** Open a conversation (or a new DM) picked from the switcher or a shortcut, from any view. */
+  function openPicked(target) {
+    const from = openedFrom();
+    stopEdit();
+    closePopover();
+    if (target.kind === 'person') {
+      if (!client.openDm(target.nick)) return;
+    } else {
+      const conv = state.conversations.get(target.key);
+      if (!conv) return;
+      client.setActive(conv.name);
+    }
+    ui.tab = 'messages';
+    if (ui.view === 'search') app.classList.remove('search-open');
+    showConversation(from);
+    if (!NARROW.matches && !TOUCH.matches) ui.focusComposer = true;
+    schedule();
+  }
+
+  const switcher = createSwitcher({
+    dialog: $('switcher'),
+    input: $('switcher-input'),
+    list: $('switcher-list'),
+    empty: $('switcher-empty'),
+    getRows: switcherRows,
+    presence: (nick) => presenceClass(nick),
+    onPick: openPicked,
+  });
+  const shortcutsDialog = createShortcutsDialog({
+    dialog: $('shortcuts-dialog'),
+    body: $('shortcuts-body'),
+    closeButton: $('shortcuts-close'),
+    sections: shortcutList(apple),
+  });
+  $('switcher-open').addEventListener('click', () => {
+    if (!state.registeredOnce) return;
+    switcher.open();
+  });
+
+  /** Alt+Shift+Up (-1) / Down (+1): the nearest unread, unmuted conversation in sidebar order. */
+  function jumpUnread(dir) {
+    // The home sidebar's order: custom sections first (collapsed ones show only unread rows).
+    const order = displayOrder(sidebarLayout('home')).map((c) => ({
+      key: c.key,
+      unread: sideFlags(c).unread,
+      muted: features.muteOf(c).muted,
+    }));
+    const key = nextUnread(order, state.activeKey, dir, { activeSeen: ui.view === 'conversation' && convVisible() });
+    if (key) openPicked({ kind: 'conversation', key });
+    else client.toast('No unread conversations.', 'info');
+  }
+
+  // Capture phase: runs before the composer's own keys (its suggestion list
+  // uses the arrow keys) and the browser's Ctrl+K search-bar shortcut.
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      const action = shortcutFor(e);
+      if (!action) return;
+      const openDialogs = [...document.querySelectorAll('dialog[open]')].map((d) => d.dataset.testid || d.id);
+      const signedIn = state.registeredOnce && !app.hidden;
+      if (!shortcutAllowed(action, { signedIn, openDialogs })) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (action === 'switcher') {
+        closePopover();
+        switcher.toggle();
+      } else if (action === 'shortcuts') {
+        closePopover();
+        shortcutsDialog.toggle();
+      } else {
+        jumpUnread(action === 'unread-prev' ? -1 : 1);
+      }
+    },
+    true,
+  );
+
   /** Open a message from a list (search, Activity, Later, Pins). */
   function jump(label, msgid) {
     ui.tab = 'messages';
@@ -1276,6 +1519,106 @@ async function main() {
     if (d.replyTo) ui.focusThread = true;
     else ui.focusComposer = true;
     schedule();
+  }
+
+  // ---------------------------------------------------------------- Unreads and Threads
+  /** Open an Unreads group's conversation at its first unread message. */
+  function openUnreadsGroup(g) {
+    const first = g.messages.find((m) => m.msgid);
+    if (first) {
+      jump(g.conv, first.msgid);
+      return;
+    }
+    const from = ui.view;
+    if (!features.openConversation(g.conv)) {
+      client.toast(`You are not in ${features.title(g.conv)}.`);
+      return;
+    }
+    ui.tab = 'messages';
+    showConversation(from);
+  }
+
+  /** Open a thread from the Threads view: its conversation with the pane. */
+  function openThreadItem(it) {
+    const from = ui.view;
+    if (!features.openThreadOf(it.conv, it.rootId)) return;
+    ui.tab = 'messages';
+    showConversation(from);
+  }
+
+  /** Feed and thread messages, drawn like the timeline (formatting, mentions, files). */
+  function triageMessages(el, items, label) {
+    const p = parseConvLabel(label);
+    renderMessages(el, items, {
+      selfNick: state.self.nick,
+      selfAccount: state.self.account,
+      isChannel: p?.type === 'channel',
+      groups: features.groupIndex(),
+      now: Date.now(),
+      toolsOn: false,
+      threadsOn: false,
+      inThread: true,
+      actions: {
+        download: (file) => downloadFile(file),
+        blobUrl: (file) => features.blobUrl(file),
+        blobFailed: (file) => features.blobFailed(file),
+      },
+      customEmoji: emojiView(),
+    });
+  }
+
+  // Inline thread replies: one form per thread, kept across re-renders so
+  // typed text and focus survive live updates. The text is the thread's
+  // draft (the same one the thread pane's composer shows).
+  const replyBoxes = new Map();
+  function threadReplyBox(it) {
+    const key = `${it.conv}\u001f${it.rootId}`;
+    const have = replyBoxes.get(key);
+    if (have) {
+      // The draft may have changed in the thread pane since this box was made.
+      const box = have.querySelector('textarea');
+      const draft = features.draft(it.conv, it.rootId);
+      if (box !== document.activeElement && box.value !== draft) box.value = draft;
+      return have;
+    }
+    const input = h('textarea', {
+      class: 'threads-reply-input',
+      rows: '1',
+      placeholder: 'Reply…',
+      'aria-label': `Reply in thread in ${features.title(it.conv)}`,
+      dataset: { testid: 'threads-reply-input', root: it.rootId },
+      oninput: () => features.setDraft(it.conv, input.value, it.rootId),
+      onkeydown: (e) => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+          e.preventDefault();
+          form.requestSubmit();
+        }
+      },
+    });
+    input.value = features.draft(it.conv, it.rootId);
+    const form = h(
+      'form',
+      {
+        class: 'threads-reply',
+        dataset: { testid: 'threads-reply', root: it.rootId },
+        onsubmit: (e) => {
+          e.preventDefault();
+          const text = input.value;
+          if (!text.trim()) return;
+          const p = parseConvLabel(it.conv);
+          if (!confirmBroadcast(p && state.conversations.get(p.key), text)) return;
+          if (features.triage.reply(it.rootId, text)) {
+            input.value = '';
+            features.setDraft(it.conv, '', it.rootId);
+            input.focus();
+          }
+        },
+      },
+      input,
+      h('button', { type: 'submit', class: 'btn btn-small btn-primary', dataset: { testid: 'threads-reply-send' } }, 'Reply'),
+    );
+    replyBoxes.set(key, form);
+    return form;
   }
 
   // Message list: load older history near the top.
@@ -1442,7 +1785,10 @@ async function main() {
   }
   document.addEventListener('visibilitychange', () => {
     features.setVisible(conversationSeen());
-    if (!document.hidden) features.clearTabAlert();
+    if (!document.hidden) {
+      features.clearTabAlert();
+      features.triage.seen(); // Threads on screen again: mark them read
+    }
   });
 
   // ---------------------------------------------------------------- rendering
@@ -1501,40 +1847,10 @@ async function main() {
     return sidebarFlags(c, features.muteOf(c));
   }
 
-  function renderSidebar() {
-    const active = ui.view === 'conversation' ? state.activeKey : null;
+  /** The sidebar's channels and direct-message rows, in default order (no custom sections). */
+  function sidebarRows() {
     // Group DMs are channels on IRC but direct messages here.
     const chans = channelList(state).filter((c) => !isGroupDmName(c.name));
-    const chanList = $('channel-list');
-    clear(chanList);
-    for (const c of chans) {
-      const isPrivate = c.modes.has('i');
-      const flags = sideFlags(c);
-      const unread = flags.unread;
-      chanList.appendChild(
-        h(
-          'li',
-          {},
-          h(
-            'button',
-            {
-              class: sideItemClass({ active: c.key === active, joined: c.joined, flags }),
-              dataset: { testid: 'channel-item', channel: c.name, private: String(isPrivate), unread: String(unread), muted: String(flags.dim) },
-              'aria-current': c.key === active ? 'page' : null,
-              onclick: () => selectConversation(c.name),
-            },
-            h('span', { class: 'hash', 'aria-hidden': 'true' }, '#'),
-            h('span', { class: 'name' }, c.name.replace(/^#/, '')),
-            isPrivate ? h('span', { class: 'lock', dataset: { testid: 'channel-lock' }, title: 'Private' }, icon('lock', { size: 12 })) : null,
-            draftPencil(c.key !== active && features.hasDraft(c)),
-            mutedGlyph(flags),
-            unreadBadge(c, flags),
-          ),
-        ),
-      );
-    }
-    const dms = $('dm-list');
-    clear(dms);
     const rows = [
       ...dmList(state).map((d) => ({ conv: d, sort: casefold(d.name) })),
       ...features.groupDmList().map((g) => {
@@ -1542,55 +1858,176 @@ async function main() {
         return { conv: g, info, sort: casefold(info.label) };
       }),
     ].sort((a, b) => a.sort.localeCompare(b.sort));
-    for (const { conv: d, info } of rows) {
-      const flags = sideFlags(d);
-      const unread = flags.unread;
-      if (info) {
-        dms.appendChild(
+    return { chans, rows };
+  }
+
+  /** Custom sections are usable: the sidecar answered GET /v1/sidebar/sections. */
+  const sectionsOn = () => Boolean(features.enabled && features.sections.available);
+
+  /**
+   * The sidebar split into custom sections and the default lists
+   * (core/sections.js). `mode` 'dms' (the DMs-only sidebar) lists every DM.
+   */
+  function sidebarLayout(mode = ui.sidebarMode) {
+    const { chans, rows } = sidebarRows();
+    return layoutSidebar({
+      sections: sectionsOn() ? features.sections.list : [],
+      chans,
+      rows,
+      labelOf: convLabel,
+      isUnread: (c) => sideFlags(c).unread,
+      activeKey: ui.view === 'conversation' ? state.activeKey : null,
+      mode,
+    });
+  }
+
+  /** Right-click on a sidebar row: the Move to section menu. */
+  function rowMenu(conv) {
+    return (e) => {
+      if (!sectionsOn()) return;
+      e.preventDefault();
+      openMoveMenu(e.currentTarget, conv);
+    };
+  }
+
+  function channelRow(c, active) {
+    const isPrivate = c.modes.has('i');
+    const flags = sideFlags(c);
+    const unread = flags.unread;
+    return h(
+      'li',
+      {},
+      h(
+        'button',
+        {
+          class: sideItemClass({ active: c.key === active, joined: c.joined, flags }),
+          dataset: { testid: 'channel-item', channel: c.name, private: String(isPrivate), unread: String(unread), muted: String(flags.dim) },
+          'aria-current': c.key === active ? 'page' : null,
+          onclick: () => selectConversation(c.name),
+          oncontextmenu: rowMenu(c),
+        },
+        h('span', { class: 'hash', 'aria-hidden': 'true' }, '#'),
+        h('span', { class: 'name' }, c.name.replace(/^#/, '')),
+        isPrivate ? h('span', { class: 'lock', dataset: { testid: 'channel-lock' }, title: 'Private' }, icon('lock', { size: 12 })) : null,
+        draftPencil(c.key !== active && features.hasDraft(c)),
+        mutedGlyph(flags),
+        unreadBadge(c, flags),
+      ),
+    );
+  }
+
+  function groupDmRow(d, info, active) {
+    const flags = sideFlags(d);
+    const unread = flags.unread;
+    return h(
+      'li',
+      {},
+      h(
+        'button',
+        {
+          class: sideItemClass({ base: 'side-item group-dm', active: d.key === active, joined: d.joined, flags }),
+          dataset: { testid: 'group-dm-item', conv: d.key, unread: String(unread), muted: String(flags.dim) },
+          'aria-current': d.key === active ? 'page' : null,
+          title: info.named ? `${info.label}: ${info.people.join(', ')}` : info.label,
+          onclick: () => selectConversation(d.name),
+          oncontextmenu: rowMenu(d),
+        },
+        h('span', { class: 'group-count', dataset: { testid: 'group-dm-count' }, 'aria-label': `${info.count} people` }, String(info.count)),
+        h('span', { class: 'name', dataset: { testid: 'group-dm-label' } }, info.label),
+        draftPencil(d.key !== active && features.hasDraft(d)),
+        mutedGlyph(flags),
+        unreadBadge(d, flags),
+      ),
+    );
+  }
+
+  function dmRow(d, active) {
+    const flags = sideFlags(d);
+    const unread = flags.unread;
+    const away = userAway(state, d.name);
+    return h(
+      'li',
+      {},
+      h(
+        'button',
+        {
+          class: sideItemClass({ active: d.key === active, flags }),
+          dataset: { testid: 'dm-item', nick: d.name, away: String(away), unread: String(unread), muted: String(flags.dim) },
+          'aria-current': d.key === active ? 'page' : null,
+          onclick: () => selectConversation(d.name),
+          oncontextmenu: rowMenu(d),
+        },
+        h('span', { class: presenceClass(d.name), dataset: { testid: 'dm-presence' }, 'aria-label': userOffline(state, d.name) ? 'offline' : away ? 'away' : 'active' }),
+        h('span', { class: 'name' }, d.name),
+        draftPencil(d.key !== active && features.hasDraft(d)),
+        mutedGlyph(flags),
+        unreadBadge(d, flags),
+      ),
+    );
+  }
+
+  /** One sidebar row for a layout item ({conv, info?}). */
+  function sideRow(item, active) {
+    if (item.info) return groupDmRow(item.conv, item.info, active);
+    return item.conv.type === 'channel' ? channelRow(item.conv, active) : dmRow(item.conv, active);
+  }
+
+  function renderCustomSections(custom, active) {
+    const box = $('custom-sections');
+    clear(box);
+    for (const { section, items, hidden } of custom) {
+      const open = !section.collapsed;
+      box.appendChild(
+        h(
+          'section',
+          { class: 'side-section custom-section', dataset: { testid: 'custom-section', section: section.name, sectionId: section.id, collapsed: String(section.collapsed) } },
           h(
-            'li',
-            {},
+            'div',
+            { class: 'section-head' },
             h(
               'button',
               {
-                class: sideItemClass({ base: 'side-item group-dm', active: d.key === active, joined: d.joined, flags }),
-                dataset: { testid: 'group-dm-item', conv: d.key, unread: String(unread), muted: String(flags.dim) },
-                'aria-current': d.key === active ? 'page' : null,
-                title: info.named ? `${info.label}: ${info.people.join(', ')}` : info.label,
-                onclick: () => selectConversation(d.name),
+                type: 'button',
+                class: 'section-toggle',
+                dataset: { testid: 'section-toggle' },
+                'aria-expanded': String(open),
+                title: open ? `Collapse ${section.name}` : `Expand ${section.name}`,
+                onclick: () => features.sections.toggle(section.id),
               },
-              h('span', { class: 'group-count', dataset: { testid: 'group-dm-count' }, 'aria-label': `${info.count} people` }, String(info.count)),
-              h('span', { class: 'name', dataset: { testid: 'group-dm-label' } }, info.label),
-              draftPencil(d.key !== active && features.hasDraft(d)),
-              mutedGlyph(flags),
-              unreadBadge(d, flags),
+              icon(open ? 'chevronDown' : 'chevronRight', { size: 14 }),
+              h('h2', {}, section.name),
+              hidden ? h('span', { class: 'section-hidden', dataset: { testid: 'section-hidden-count' }, title: `${hidden} more` }, String(hidden)) : null,
             ),
+            h('button', {
+              type: 'button',
+              class: 'icon-btn',
+              dataset: { testid: 'section-menu-button' },
+              title: `${section.name} options`,
+              'aria-label': `${section.name} options`,
+              'aria-haspopup': 'menu',
+              onclick: (e) => openSectionMenu(e.currentTarget, section),
+            }, icon('more', { size: 16 })),
           ),
-        );
-        continue;
-      }
-      const away = userAway(state, d.name);
-      dms.appendChild(
-        h(
-          'li',
-          {},
-          h(
-            'button',
-            {
-              class: sideItemClass({ active: d.key === active, flags }),
-              dataset: { testid: 'dm-item', nick: d.name, away: String(away), unread: String(unread), muted: String(flags.dim) },
-              'aria-current': d.key === active ? 'page' : null,
-              onclick: () => selectConversation(d.name),
-            },
-            h('span', { class: presenceClass(d.name), dataset: { testid: 'dm-presence' }, 'aria-label': userOffline(state, d.name) ? 'offline' : away ? 'away' : 'active' }),
-            h('span', { class: 'name' }, d.name),
-            draftPencil(d.key !== active && features.hasDraft(d)),
-            mutedGlyph(flags),
-            unreadBadge(d, flags),
-          ),
+          h('ul', { class: 'side-list', dataset: { testid: 'custom-section-list' } }, items.map((it) => sideRow(it, active))),
+          open && !items.length
+            ? h('p', { class: 'section-empty', dataset: { testid: 'section-empty' } }, 'Use "Move to section" on a conversation to add it here.')
+            : null,
         ),
       );
     }
+  }
+
+  function renderSidebar() {
+    const active = ui.view === 'conversation' ? state.activeKey : null;
+    const layout = sidebarLayout();
+    renderCustomSections(layout.custom, active);
+    $('section-create').hidden = !sectionsOn();
+    const chanList = $('channel-list');
+    clear(chanList);
+    for (const c of layout.chans) chanList.appendChild(channelRow(c, active));
+    const dms = $('dm-list');
+    clear(dms);
+    for (const item of layout.rows) dms.appendChild(sideRow(item, active));
     setText($('self-user'), state.self.nick || '');
     $('self-presence').className = state.self.away ? 'presence away' : 'presence';
     $('self-presence').dataset.away = String(state.self.away);
@@ -1609,11 +2046,23 @@ async function main() {
     $('drafts-sent').setAttribute('aria-current', ui.view === 'drafts' ? 'page' : 'false');
     $('drafts-count').hidden = !nDrafts;
     setText($('drafts-count'), nDrafts ? String(nDrafts) : '');
+    for (const [id, view] of [['nav-unreads', 'unreads'], ['nav-threads', 'threads']]) {
+      $(id).classList.toggle('active', ui.view === view);
+      $(id).setAttribute('aria-current', ui.view === view ? 'page' : 'false');
+    }
+    // Unread conversations, as the sidebar shows them (mutes applied).
+    let nUnread = 0;
+    for (const c of state.conversations.values()) if (sideFlags(c).unread) nUnread += 1;
+    $('nav-unreads').classList.toggle('unread', nUnread > 0);
+    $('unreads-count').hidden = !nUnread;
+    setText($('unreads-count'), nUnread ? String(nUnread) : '');
+    $('threads-dot').hidden = !features.triage.store.threads.items.some((it) => features.triage.isUnread(it));
     $('topbar').hidden = !on;
     $('header-search').hidden = !on;
     $('view-search').hidden = !on;
     $('drawer-search').hidden = !on;
-    $('rail-home').classList.toggle('active', (ui.view === 'conversation' || ui.view === 'drafts') && ui.sidebarMode === 'home');
+    const homeView = ['conversation', 'drafts', 'unreads', 'threads'].includes(ui.view);
+    $('rail-home').classList.toggle('active', homeView && ui.sidebarMode === 'home');
     $('rail-dms').classList.toggle('active', ui.view === 'conversation' && ui.sidebarMode === 'dms');
     $('rail-activity').classList.toggle('active', ui.view === 'activity');
     $('rail-later').classList.toggle('active', ui.view === 'later');
@@ -1984,7 +2433,14 @@ async function main() {
       ui.viewSig = null;
       return;
     }
-    const titles = { activity: 'Activity', later: 'Later', drafts: 'Drafts & sent', search: 'Search' };
+    const titles = {
+      activity: 'Activity',
+      later: 'Later',
+      drafts: 'Drafts & sent',
+      unreads: NARROW.matches ? 'Catch up' : 'Unreads',
+      threads: 'Threads',
+      search: 'Search',
+    };
     // Group DM labels arrive (or get renamed) after the list: redraw then too.
     const convTitle = (label) => features.title(label);
     const labels = [...side().groupDms.values()].map((g) => `${g.conv}=${g.display_name || ''}`).join(',');
@@ -2044,6 +2500,8 @@ async function main() {
         onScheduledCancel: cancelScheduled,
         onScheduledRemove: removeScheduled,
       });
+    } else if (ui.view === 'unreads' || ui.view === 'threads') {
+      renderTriage(body, labels);
     } else {
       const s = side().search;
       const sig = `s|${labels}|${s.query}|${s.results.length}|${s.loading}|${s.error}|${s.hasMore}`;
@@ -2056,6 +2514,61 @@ async function main() {
         onJump: (r) => jump(r.conv, r.message.msgid),
         onMore: () => features.search(null, { more: true }),
       });
+    }
+  }
+
+  /** Unreads (Catch Up on narrow screens) and Threads. Focus and scroll survive redraws. */
+  function renderTriage(body, labels) {
+    const triage = features.triage;
+    const mutes = [...side().mutes.keys()].join(',');
+    const narrow = NARROW.matches;
+    const sig = [
+      ui.view, labels, triage.rev, narrow, mutes, groupsSig(), customEmoji?.rev, side().blobRev, state.self.nick,
+    ].join('|');
+    if (sig === ui.viewSig) return;
+    ui.viewSig = sig;
+    const active = document.activeElement;
+    const keep = active && body.contains(active) && active.tagName === 'TEXTAREA'
+      ? { el: active, start: active.selectionStart, end: active.selectionEnd }
+      : null;
+    const top = body.scrollTop;
+    const title = (label) => features.title(label);
+    if (ui.view === 'unreads') {
+      const groups = triage.groups();
+      renderUnreads(body, {
+        u: triage.store.unreads,
+        groups,
+        totals: triage.totals(),
+        catchup: narrow ? triage.catchup() : null,
+        isCollapsed: (key) => triage.isCollapsed(key),
+      }, {
+        title,
+        renderMsgs: triageMessages,
+        onMarkRead: (g) => (narrow ? triage.catchupMarkRead() : triage.markRead(g.key)),
+        onToggle: (g) => triage.toggleCollapsed(g.key),
+        onJump: openUnreadsGroup,
+        onMarkAll: () => triage.markAllRead(),
+        onNext: () => triage.catchupNext(),
+        onRestart: () => triage.catchupRestart(),
+      });
+    } else {
+      renderThreads(body, triage.store.threads, {
+        title,
+        isUnread: (it) => triage.isUnread(it),
+        renderMsgs: triageMessages,
+        replyBox: threadReplyBox,
+        onOpen: openThreadItem,
+        onMore: () => triage.loadMoreThreads(),
+      });
+    }
+    body.scrollTop = top;
+    if (keep && keep.el.isConnected && document.activeElement !== keep.el) {
+      keep.el.focus();
+      try {
+        keep.el.setSelectionRange(keep.start, keep.end);
+      } catch {
+        // not a text control any more
+      }
     }
   }
 
@@ -2224,6 +2737,11 @@ async function main() {
       // Never show one account's scheduled messages to the next sign-in.
       if (scheduled && (scheduled.loaded || scheduled.loading)) scheduled.reset();
       if (scheduleDialog.isOpen()) $('schedule-dialog').close();
+      // The next sign-in starts with no switcher history.
+      switcher.close();
+      shortcutsDialog.close();
+      visits.clear();
+      lastActiveKey = null;
       ui.renderedKey = null;
       ui.renderedSig = null;
       ui.threadSig = null;
@@ -2233,6 +2751,7 @@ async function main() {
       ui.threadDraftKey = null;
       composer.setValue('');
       threadComposer.setValue('');
+      replyBoxes.clear();
       renderLogin();
       if (state.connection.status === 'failed' || state.connection.status === 'idle') {
         if (!accountInput.value && state.self.account) accountInput.value = state.self.account;
@@ -2247,6 +2766,7 @@ async function main() {
     if (state.activeKey !== lastActiveKey) {
       // Switching conversations ends an edit and any open toolbar.
       lastActiveKey = state.activeKey;
+      visits.visit(state.activeKey);
       ui.toolsFor = null;
       mainTyping.stop();
       if (ui.editing && ui.editing.key !== state.activeKey) {
@@ -2282,6 +2802,7 @@ async function main() {
     renderToasts();
     renderDirectory();
     if ($('invite-dialog').open) renderInvitePeople();
+    switcher.refresh();
     if (!$('dm-dialog').open) return;
     renderPeople();
   }

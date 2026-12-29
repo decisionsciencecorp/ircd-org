@@ -506,3 +506,211 @@ export function renderPins(container, list, { now, onJump, onUnpin }) {
   }
   container.replaceChildren(status(list, { empty: 'Nothing is pinned here yet.', testid: 'pins' }) || '', ul);
 }
+
+// ---------------------------------------------------------------- Unreads and Threads (core/triage.js)
+
+function plural(n, one, many = `${one}s`) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+/** "#lab", "bob" (a DM), or a group DM's label; never `#gdm-…`. */
+function convHeading(label, title) {
+  const kind = label.startsWith('@') ? 'dm' : label.toLowerCase().startsWith('#gdm-') ? 'group' : 'channel';
+  const hint = kind === 'dm' ? 'Direct message' : kind === 'group' ? 'Group message' : null;
+  return h(
+    'span',
+    { class: 'triage-conv', dataset: { kind } },
+    h('strong', { class: 'triage-conv-name', dataset: { testid: 'triage-conv-name' } }, title(label)),
+    hint ? h('span', { class: 'muted triage-conv-kind' }, ` · ${hint}`) : null,
+  );
+}
+
+function countsText(g) {
+  const parts = [];
+  if (g.unread) parts.push(plural(g.unread, 'new message'));
+  if (g.mentions) parts.push(plural(g.mentions, 'mention'));
+  return parts.join(' · ');
+}
+
+/** One Unreads group: heading, actions, and its messages (drawn by `renderMsgs`). */
+function unreadsGroup(g, { title, collapsed = false, collapsible = true, renderMsgs, onMarkRead, onToggle, onJump, extra = null }) {
+  const body = h('div', { class: 'triage-messages', dataset: { testid: 'unreads-messages' }, hidden: collapsed });
+  if (!collapsed) {
+    if (g.messages.length) renderMsgs(body, g.messages, g.conv);
+    else body.appendChild(h('p', { class: 'list-status muted' }, 'Open the conversation to read these messages.'));
+    if (g.hasMore) body.appendChild(h('p', { class: 'list-status muted triage-older' }, 'Older unread messages are in the conversation.'));
+  }
+  return h(
+    'li',
+    { class: collapsed ? 'triage-group collapsed' : 'triage-group', dataset: { testid: 'unreads-group', conv: g.conv, collapsed: String(collapsed) } },
+    h(
+      'div',
+      { class: 'triage-head' },
+      collapsible
+        ? h(
+            'button',
+            {
+              type: 'button',
+              class: 'icon-btn triage-collapse',
+              'aria-expanded': String(!collapsed),
+              'aria-label': collapsed ? `Expand ${title(g.conv)}` : `Collapse ${title(g.conv)}`,
+              title: collapsed ? 'Expand' : 'Collapse',
+              dataset: { testid: 'unreads-collapse' },
+              onclick: () => onToggle(g),
+            },
+            icon(collapsed ? 'chevronRight' : 'chevronDown', { size: 14 }),
+          )
+        : null,
+      h('span', { class: 'triage-title' }, convHeading(g.conv, title), h('span', { class: 'muted triage-counts', dataset: { testid: 'unreads-counts' } }, countsText(g))),
+      h(
+        'span',
+        { class: 'triage-actions' },
+        h('button', { type: 'button', class: 'btn btn-small', dataset: { testid: 'unreads-jump' }, onclick: () => onJump(g) }, 'Open'),
+        h('button', { type: 'button', class: 'btn btn-small btn-primary', dataset: { testid: 'unreads-mark-read' }, onclick: () => onMarkRead(g) }, 'Mark as read'),
+        extra,
+      ),
+    ),
+    body,
+  );
+}
+
+/**
+ * The Unreads view. `u` is the triage store's `unreads`, `groups` what to
+ * show (mutes applied). With `catchup` (narrow screens, core/triage.js
+ * catchupView()) one conversation shows at a time.
+ */
+export function renderUnreads(
+  container,
+  { u, groups, totals, catchup = null, isCollapsed = () => false },
+  { title = convDisplay, renderMsgs, onMarkRead, onToggle, onJump, onMarkAll, onNext, onRestart },
+) {
+  const view = h('div', { class: 'triage-view unreads-view', dataset: { testid: 'unreads-view', mode: catchup ? 'catchup' : 'list' } });
+  const head = h(
+    'div',
+    { class: 'triage-bar' },
+    h(
+      'span',
+      { class: 'muted triage-summary', dataset: { testid: 'unreads-summary' } },
+      groups.length ? `${plural(totals.unread, 'new message')} in ${plural(groups.length, 'conversation')}` : '',
+    ),
+    groups.length
+      ? h('button', { type: 'button', class: 'btn btn-small', dataset: { testid: 'unreads-mark-all' }, onclick: onMarkAll }, 'Mark all read')
+      : null,
+  );
+  view.appendChild(head);
+  if (u.fallback && groups.length) {
+    view.appendChild(h('p', { class: 'list-status muted', dataset: { testid: 'unreads-fallback' } }, 'Message previews need a newer history service.'));
+  }
+  const status = u.error
+    ? h('p', { class: 'list-status error', role: 'alert', dataset: { testid: 'unreads-error' } }, u.error)
+    : u.loading && !groups.length && !u.loaded
+      ? h('p', { class: 'list-status muted', dataset: { testid: 'unreads-loading' } }, 'Loading…')
+      : null;
+  if (status) view.appendChild(status);
+  const caughtUp = () =>
+    h('div', { class: 'triage-empty', dataset: { testid: 'unreads-empty' } }, icon('check', { size: 28 }), h('p', {}, "You're all caught up"));
+  if (u.loaded && !groups.length && !u.error) {
+    view.appendChild(caughtUp());
+  } else if (catchup && groups.length) {
+    if (catchup.finished) {
+      view.appendChild(
+        h(
+          'div',
+          { class: 'triage-empty', dataset: { testid: 'catchup-done' } },
+          h('p', {}, `That's everything. You kept ${plural(catchup.kept, 'conversation')} unread.`),
+          h('button', { type: 'button', class: 'btn btn-small', dataset: { testid: 'catchup-restart' }, onclick: onRestart }, 'Start over'),
+        ),
+      );
+    } else {
+      view.appendChild(h('p', { class: 'catchup-progress', dataset: { testid: 'catchup-progress', n: String(catchup.n), m: String(catchup.m) } }, `${catchup.n} of ${catchup.m}`));
+      const ul = h('ul', { class: 'view-list triage-list', dataset: { testid: 'unreads-list' } });
+      ul.appendChild(
+        unreadsGroup(catchup.current, {
+          title,
+          collapsible: false,
+          renderMsgs,
+          onMarkRead,
+          onToggle,
+          onJump,
+          extra: h('button', { type: 'button', class: 'btn btn-small', dataset: { testid: 'catchup-next' }, onclick: () => onNext(catchup.current) }, 'Keep unread'),
+        }),
+      );
+      view.appendChild(ul);
+    }
+  } else if (groups.length) {
+    const ul = h('ul', { class: 'view-list triage-list', dataset: { testid: 'unreads-list' } });
+    for (const g of groups) {
+      ul.appendChild(unreadsGroup(g, { title, collapsed: isCollapsed(g.key), renderMsgs, onMarkRead, onToggle, onJump }));
+    }
+    view.appendChild(ul);
+  }
+  container.replaceChildren(view);
+}
+
+/**
+ * The Threads view. `t` is the triage store's `threads`. `replyBox(item)`
+ * returns the (cached) inline reply form, so typed text and focus survive
+ * re-renders.
+ */
+export function renderThreads(container, t, { title = convDisplay, isUnread, renderMsgs, replyBox, onOpen, onMore }) {
+  const view = h('div', { class: 'triage-view threads-view', dataset: { testid: 'threads-view' } });
+  if (t.unavailable) {
+    view.appendChild(h('p', { class: 'list-status muted', dataset: { testid: 'threads-unavailable' } }, 'Threads need a newer version of the history service.'));
+  } else if (t.error) {
+    view.appendChild(h('p', { class: 'list-status error', role: 'alert', dataset: { testid: 'threads-error' } }, t.error));
+  } else if (t.loading && !t.items.length) {
+    view.appendChild(h('p', { class: 'list-status muted', dataset: { testid: 'threads-loading' } }, 'Loading…'));
+  } else if (t.loaded && !t.items.length) {
+    view.appendChild(
+      h('div', { class: 'triage-empty', dataset: { testid: 'threads-empty' } }, icon('thread', { size: 28 }), h('p', {}, 'No threads yet. Threads you start or reply to show up here.')),
+    );
+  }
+  const ul = h('ul', { class: 'view-list triage-list', dataset: { testid: 'threads-list' } });
+  for (const it of t.items) {
+    const unread = isUnread(it);
+    const msgs = h('div', { class: 'triage-messages' });
+    const earlier = it.replyCount - it.replies.length;
+    renderMsgs(msgs, [it.root, ...it.replies], it.conv);
+    if (earlier > 0) {
+      const rootEl = msgs.querySelector('[data-testid="message"]');
+      const more = h(
+        'button',
+        { type: 'button', class: 'thread-link threads-earlier', dataset: { testid: 'threads-earlier', count: String(earlier) }, onclick: () => onOpen(it) },
+        `${plural(earlier, 'earlier reply', 'earlier replies')}`,
+      );
+      if (rootEl) rootEl.after(more);
+      else msgs.appendChild(more);
+    }
+    ul.appendChild(
+      h(
+        'li',
+        { class: unread ? 'triage-group thread-item unread' : 'triage-group thread-item', dataset: { testid: 'threads-item', root: it.rootId, conv: it.conv, unread: String(unread) } },
+        h(
+          'div',
+          { class: 'triage-head' },
+          h(
+            'span',
+            { class: 'triage-title' },
+            unread ? h('span', { class: 'thread-dot', role: 'img', 'aria-label': 'New replies', title: 'New replies', dataset: { testid: 'threads-unread' } }) : null,
+            convHeading(it.conv, title),
+            h('span', { class: 'muted triage-counts', dataset: { testid: 'threads-count', count: String(it.replyCount) } }, plural(it.replyCount, 'reply', 'replies')),
+          ),
+          h('span', { class: 'triage-actions' }, h('button', { type: 'button', class: 'btn btn-small', dataset: { testid: 'threads-open' }, onclick: () => onOpen(it) }, 'Open thread')),
+        ),
+        msgs,
+        replyBox(it),
+      ),
+    );
+  }
+  view.appendChild(ul);
+  if (t.hasMore && !t.unavailable) {
+    view.appendChild(
+      h(
+        'div',
+        { class: 'list-more' },
+        h('button', { type: 'button', class: 'btn btn-small', disabled: t.loading, dataset: { testid: 'threads-more' }, onclick: onMore }, t.loading ? 'Loading…' : 'Load more'),
+      ),
+    );
+  }
+  container.replaceChildren(view);
+}

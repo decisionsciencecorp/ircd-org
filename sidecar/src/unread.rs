@@ -5,10 +5,14 @@
 //! forward when the account sends a message or calls `POST /v1/read`, and
 //! back with `POST /v1/unread`. A first `JOIN` of a channel starts the
 //! marker at the newest message, so old history is not unread.
+//!
+//! `GET /v1/unreads/feed` lists the messages behind the counts, grouped by
+//! conversation; `POST /v1/read/all` moves every visible marker (and every
+//! followed thread's marker, see `threads`) to the newest message.
 
 use anyhow::Result;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -17,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::api::{
-    caller, check_msgid, json_body, parse_conv, with_db, ApiError, ApiResult, Shared,
+    caller, check_msgid, json_body, parse_conv, parse_limit, with_db, ApiError, ApiResult, Shared,
 };
 use crate::store::{self, Conv};
 
@@ -155,10 +159,10 @@ pub fn summary(conn: &Connection, me: &str, conv: &Conv) -> Result<ConvUnread> {
     })
 }
 
-/// Every channel `me` belongs to (by name), then every DM (newest first).
-pub fn list(conn: &Connection, me: &str) -> Result<Vec<ConvUnread>> {
-    let me_key = me.to_ascii_lowercase();
-    let mut convs: Vec<Conv> = store::channels_of(conn, &me_key)?
+/// Every conversation `me` can see: channels it belongs to (by name), then
+/// every DM (newest first).
+fn visible_convs(conn: &Connection, me_key: &str) -> Result<Vec<Conv>> {
+    let mut convs: Vec<Conv> = store::channels_of(conn, me_key)?
         .into_iter()
         .map(Conv::Channel)
         .collect();
@@ -170,7 +174,97 @@ pub fn list(conn: &Connection, me: &str) -> Result<Vec<ConvUnread>> {
         .query_map(params![me_key], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     convs.extend(dms.iter().filter_map(|k| Conv::from_key(k)));
+    Ok(convs)
+}
+
+/// Every channel `me` belongs to (by name), then every DM (newest first).
+pub fn list(conn: &Connection, me: &str) -> Result<Vec<ConvUnread>> {
+    let me_key = me.to_ascii_lowercase();
+    let convs = visible_convs(conn, &me_key)?;
     convs.iter().map(|c| summary(conn, &me_key, c)).collect()
+}
+
+/// Default and largest `limit_per_conv` of `GET /v1/unreads/feed`.
+pub const DEFAULT_FEED_PER_CONV: u32 = 50;
+pub const MAX_FEED_PER_CONV: u32 = 200;
+
+/// One conversation of the unread feed: its `GET /v1/unread` entry plus
+/// the messages behind the counts.
+#[derive(Debug, Clone, Serialize)]
+pub struct FeedConv {
+    #[serde(flatten)]
+    pub summary: ConvUnread,
+    /// The newest `limit_per_conv` feed messages, oldest first.
+    pub messages: Vec<store::Message>,
+    /// More feed messages precede `messages`.
+    pub has_more: bool,
+    #[serde(skip)]
+    newest: i64,
+}
+
+/// `GET /v1/unreads/feed`: every visible conversation with `unread` or
+/// `mentions` above zero, newest feed message first. Muted conversations
+/// are left out unless `include_muted`. A conversation's messages are the
+/// ones its counts are made of: top-level messages from others after the
+/// marker, plus replies after the marker that mention `me`; never deleted.
+pub fn feed(
+    conn: &Connection,
+    me: &str,
+    include_muted: bool,
+    per_conv: u32,
+) -> Result<Vec<FeedConv>> {
+    let me_key = me.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for conv in visible_convs(conn, &me_key)? {
+        let s = summary(conn, &me_key, &conv)?;
+        if (s.muted && !include_muted) || (s.unread == 0 && s.mentions == 0) {
+            continue;
+        }
+        let key = conv.key();
+        let mark = marker(conn, &me_key, &key)?;
+        let mut messages = store::select_messages(
+            conn,
+            "WHERE conv = ?1 AND seq > ?2 AND deleted = 0
+               AND ((reply_to IS NULL AND (account IS NULL OR lower(account) <> ?3))
+                    OR msgid IN (SELECT msgid FROM activity
+                                  WHERE account = ?3 AND kind = 'mention' AND conv = ?1))
+             ORDER BY seq DESC LIMIT ?4",
+            params![key, mark, me_key, i64::from(per_conv) + 1],
+        )?;
+        let has_more = messages.len() > per_conv as usize;
+        messages.truncate(per_conv as usize);
+        messages.reverse();
+        for m in &mut messages {
+            store::decorate(conn, m, &me_key)?;
+        }
+        let newest = messages.last().map_or(0, |m| m.seq);
+        out.push(FeedConv {
+            summary: s,
+            messages,
+            has_more,
+            newest,
+        });
+    }
+    out.sort_by(|a, b| b.newest.cmp(&a.newest));
+    Ok(out)
+}
+
+/// `POST /v1/read/all`: move `me`'s marker to the newest message in every
+/// conversation it can see, and mark every thread it follows there read
+/// (`threads`). Returns `(conversations, threads)` marked.
+pub fn read_all(conn: &Connection, me: &str) -> Result<(usize, usize)> {
+    let me_key = me.to_ascii_lowercase();
+    let tx = conn.unchecked_transaction()?;
+    let convs = visible_convs(&tx, &me_key)?;
+    let mut threads = 0;
+    for conv in &convs {
+        let key = conv.key();
+        let seq = newest_seq(&tx, &key)?;
+        advance(&tx, &me_key, &key, seq)?;
+        threads += crate::threads::mark_conv_read(&tx, &me_key, &key)?;
+    }
+    tx.commit()?;
+    Ok((convs.len(), threads))
 }
 
 /// `POST /v1/read`: move the marker forward to `msgid`, or to the newest
@@ -213,6 +307,42 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/v1/unread", get(get_unread).post(post_unread))
         .route("/v1/read", post(post_read))
+        .route("/v1/read/all", post(post_read_all))
+        .route("/v1/unreads/feed", get(get_feed))
+}
+
+#[derive(Deserialize)]
+struct FeedQuery {
+    include_muted: Option<String>,
+    limit_per_conv: Option<String>,
+}
+
+async fn get_feed(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<FeedQuery>,
+) -> ApiResult<Json<Value>> {
+    let me = caller(&st, &headers)?;
+    let per_conv = parse_limit(
+        q.limit_per_conv.as_deref(),
+        DEFAULT_FEED_PER_CONV,
+        MAX_FEED_PER_CONV,
+    )?;
+    let include_muted = crate::messages::truthy(q.include_muted.as_deref());
+    let convs = with_db(&st, move |c| feed(c, &me, include_muted, per_conv)).await?;
+    let unread: i64 = convs.iter().map(|c| c.summary.unread).sum();
+    let mentions: i64 = convs.iter().map(|c| c.summary.mentions).sum();
+    Ok(Json(json!({
+        "conversations": convs,
+        "unread": unread,
+        "mentions": mentions,
+    })))
+}
+
+async fn post_read_all(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let me = caller(&st, &headers)?;
+    let (convs, threads) = with_db(&st, move |c| read_all(c, &me)).await?;
+    Ok(Json(json!({ "conversations": convs, "threads": threads })))
 }
 
 #[derive(Deserialize)]
@@ -510,5 +640,178 @@ mod tests {
         assert!(!summary(&conn, "bob", &lab).unwrap().muted, "bob is unaffected");
         crate::prefs::unmute(&conn, "alice", &lab).unwrap();
         assert!(!summary(&conn, "alice", &lab).unwrap().muted);
+    }
+
+    fn ids(v: &Value) -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["msgid"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn convs(b: &Value) -> Vec<String> {
+        b["conversations"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no conversations in {b}"))
+            .iter()
+            .map(|c| c["conv"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// alice: #lab (2 unread, 2 mentions, one in a reply), #ops (3), #quiet
+    /// (1, muted), @bob (1). carol: #lab only.
+    fn seed_feed(fx: &Fx) {
+        for who in ["alice", "bob", "carol"] {
+            fx.feed(rec(&format!("jl-{who}"), "JOIN", who, "#lab", "", json!({})));
+        }
+        for who in ["alice", "bob"] {
+            fx.feed(rec(&format!("jo-{who}"), "JOIN", who, "#ops", "", json!({})));
+            fx.feed(rec(&format!("jq-{who}"), "JOIN", who, "#quiet", "", json!({})));
+        }
+        fx.feed(rec("c1", "PRIVMSG", "bob", "#lab", "one", json!({})));
+        fx.feed(rec("c2", "PRIVMSG", "bob", "#lab", "two @alice", json!({})));
+        fx.feed(rec("c3", "PRIVMSG", "bob", "#lab", "re", json!({"+draft/reply": "c1"})));
+        fx.feed(rec(
+            "c4",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "hey @alice",
+            json!({"+draft/reply": "c1"}),
+        ));
+        for i in 1..=3 {
+            fx.feed(rec(&format!("o{i}"), "PRIVMSG", "bob", "#ops", "ops", json!({})));
+        }
+        fx.feed(rec("m1", "PRIVMSG", "bob", "#quiet", "shh", json!({})));
+        fx.feed(rec("d1", "PRIVMSG", "bob", "alice", "psst", json!({})));
+        fx.feed(rec("x1", "PRIVMSG", "carol", "bob", "not for alice", json!({})));
+        let conn = fx.state.db.lock().unwrap();
+        crate::prefs::set_mute(&conn, "alice", &Conv::channel("#quiet"), false).unwrap();
+    }
+
+    #[tokio::test]
+    async fn feed_groups_unread_messages_by_conversation() {
+        let fx = Fx::new();
+        seed_feed(&fx);
+        let alice = fx.login("alice").await;
+        let carol = fx.login("carol").await;
+
+        let (s, b) = fx.get("/v1/unreads/feed", Some(&alice)).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(convs(&b), ["@bob", "#ops", "#lab"], "newest first, muted left out");
+        assert_eq!((b["unread"].as_i64(), b["mentions"].as_i64()), (Some(6), Some(2)));
+        let lab = find(&b, "#lab");
+        assert_eq!(ids(&lab["messages"]), ["c1", "c2", "c4"], "c3 is a plain reply");
+        assert_eq!(lab["messages"][0]["reply_count"], 2, "message shape is decorated");
+        assert_eq!(lab["has_more"], false);
+        assert_eq!(ids(&find(&b, "#ops")["messages"]), ["o1", "o2", "o3"]);
+        assert_eq!(ids(&find(&b, "@bob")["messages"]), ["d1"]);
+
+        // Counts agree with GET /v1/unread.
+        let (_, u) = fx.get("/v1/unread", Some(&alice)).await;
+        for c in b["conversations"].as_array().unwrap() {
+            let mut row = c.clone();
+            let row = row.as_object_mut().unwrap();
+            row.remove("messages");
+            row.remove("has_more");
+            let name = c["conv"].as_str().unwrap();
+            assert_eq!(&Value::Object(row.clone()), find(&u, name), "{name}");
+        }
+
+        // Muted conversations on request.
+        let (_, b) = fx.get("/v1/unreads/feed?include_muted=1", Some(&alice)).await;
+        assert_eq!(convs(&b), ["@bob", "#quiet", "#ops", "#lab"]);
+        assert_eq!(find(&b, "#quiet")["muted"], true);
+        assert_eq!(ids(&find(&b, "#quiet")["messages"]), ["m1"]);
+        let (_, b) = fx.get("/v1/unreads/feed?include_muted=0", Some(&alice)).await;
+        assert_eq!(convs(&b), ["@bob", "#ops", "#lab"]);
+
+        // Per-conversation limit keeps the newest, still oldest first.
+        let (_, b) = fx.get("/v1/unreads/feed?limit_per_conv=2", Some(&alice)).await;
+        assert_eq!(ids(&find(&b, "#ops")["messages"]), ["o2", "o3"]);
+        assert_eq!(find(&b, "#ops")["has_more"], true);
+        assert_eq!(find(&b, "#ops")["unread"], 3, "counts are not limited");
+        assert_eq!(ids(&find(&b, "#lab")["messages"]), ["c2", "c4"]);
+        assert_eq!(find(&b, "@bob")["has_more"], false);
+        let (_, b) = fx.get("/v1/unreads/feed?limit_per_conv=0", Some(&alice)).await;
+        assert_eq!(ids(&find(&b, "#ops")["messages"]), ["o3"], "clamped to 1");
+        let (s, b) = fx
+            .get("/v1/unreads/feed?limit_per_conv=100000", Some(&alice))
+            .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(ids(&find(&b, "#ops")["messages"]).len(), 3);
+        let (s, _) = fx.get("/v1/unreads/feed?limit_per_conv=x", Some(&alice)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        // carol never sees #ops or the alice/bob DM; her own DM is read.
+        let (_, b) = fx.get("/v1/unreads/feed?include_muted=1", Some(&carol)).await;
+        assert_eq!(convs(&b), ["#lab"]);
+        assert_eq!(ids(&find(&b, "#lab")["messages"]), ["c1", "c2"]);
+        assert_eq!(find(&b, "#lab")["mentions"], 0);
+        let text = b.to_string();
+        assert!(!text.contains("psst") && !text.contains("#ops"), "{text}");
+
+        // Deleted messages drop out of both the list and the count.
+        fx.feed(rec("del", "TAGMSG", "bob", "#lab", "", json!({"+dsc/delete": "c1"})));
+        let (_, b) = fx.get("/v1/unreads/feed", Some(&carol)).await;
+        assert_eq!(ids(&find(&b, "#lab")["messages"]), ["c2"]);
+        assert_eq!(find(&b, "#lab")["unread"], 1);
+
+        assert_eq!(fx.get("/v1/unreads/feed", None).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn read_all_clears_everything_for_the_caller_only() {
+        let fx = Fx::new();
+        seed_feed(&fx);
+        let alice = fx.login("alice").await;
+        let bob = fx.login("bob").await;
+        let carol = fx.login("carol").await;
+
+        let (s, b) = fx.send("POST", "/v1/read/all", Some(&alice), None).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b, json!({"conversations": 4, "threads": 0}));
+        let (_, b) = fx.get("/v1/unreads/feed?include_muted=1", Some(&alice)).await;
+        assert_eq!(b, json!({"conversations": [], "unread": 0, "mentions": 0}));
+        let (_, u) = fx.get("/v1/unread", Some(&alice)).await;
+        for c in u["conversations"].as_array().unwrap() {
+            assert_eq!((c["unread"].as_i64(), c["mentions"].as_i64()), (Some(0), Some(0)), "{c}");
+        }
+        assert_eq!(find(&u, "#lab")["last_read"], "c4");
+
+        // Others keep their markers.
+        let (_, b) = fx.get("/v1/unreads/feed", Some(&carol)).await;
+        assert_eq!(find(&b, "#lab")["unread"], 2);
+        let (_, u) = fx.get("/v1/unread", Some(&bob)).await;
+        assert_eq!(find(&u, "@carol")["unread"], 1);
+
+        // New messages are unread again.
+        fx.feed(rec("c5", "PRIVMSG", "bob", "#lab", "after", json!({})));
+        let (_, b) = fx.get("/v1/unreads/feed", Some(&alice)).await;
+        assert_eq!(convs(&b), ["#lab"]);
+        assert_eq!(ids(&find(&b, "#lab")["messages"]), ["c5"]);
+
+        // Someone with nothing visible marks nothing.
+        let (s, b) = fx.send("POST", "/v1/read/all", Some(&carol), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(b["conversations"], 2, "#lab and @bob");
+        assert_eq!(
+            fx.send("POST", "/v1/read/all", None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn feed_skips_caught_up_conversations() {
+        let fx = Fx::new();
+        seed_feed(&fx);
+        let conn = fx.state.db.lock().unwrap();
+        let f = feed(&conn, "BOB", true, 10).unwrap();
+        assert_eq!(f.len(), 1, "only carol's DM: {f:?}");
+        assert_eq!(f[0].summary.conv, "@carol");
+        assert_eq!(f[0].messages[0].msgid, "x1");
+        assert_eq!(read_all(&conn, "bob").unwrap().0, 5, "three channels, two DMs");
+        assert!(feed(&conn, "bob", true, 10).unwrap().is_empty());
     }
 }

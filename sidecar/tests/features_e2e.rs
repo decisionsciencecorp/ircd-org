@@ -2,8 +2,9 @@
 //! search, files, edits and deletes, pins, saves, and persistence across a
 //! restart. Plus group-DM metadata, Web Push against a fake push service
 //! on loopback, scheduled send against a fake IRC server on loopback, and
-//! broadcast mentions (`@channel`, `@here`) with user groups, and mutes and
-//! do-not-disturb preferences.
+//! broadcast mentions (`@channel`, `@here`) with user groups, mutes and
+//! do-not-disturb preferences, and the threads index, unread feed, and
+//! read-all markers, and custom sidebar sections.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -1831,5 +1832,197 @@ async fn mutes_and_dnd_over_http_survive_restart() {
     )
     .await;
     assert_eq!(p["dnd_active"], false);
+    running.stop().await.unwrap();
+}
+
+// ---------------------------------------------------------------- Threads index and unread feed
+
+fn thread_row<'a>(threads: &'a Value, root: &str) -> &'a Value {
+    threads["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["root"]["msgid"] == root)
+        .unwrap_or_else(|| panic!("{root} not in {threads}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_markers_and_read_all_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let accounts = dir.path().join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+    ))
+    .unwrap();
+    let reply = |id: &str, text: &str| {
+        record(id, "PRIVMSG", "bob", "#lab", text, json!({"+draft/reply": "r1"}))
+    };
+    append(
+        &log,
+        &[
+            record("j1", "JOIN", "alice", "#lab", "", json!({})),
+            record("j2", "JOIN", "bob", "#lab", "", json!({})),
+            record("r1", "PRIVMSG", "alice", "#lab", "plan?", json!({})),
+            reply("a1", "first"),
+            reply("a2", "second"),
+            record("c1", "PRIVMSG", "bob", "#lab", "hello", json!({})),
+            record("d1", "PRIVMSG", "bob", "alice", "psst", json!({})),
+        ],
+    );
+
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let feed = eventually(addr, "/v1/unreads/feed", &alice, |b| {
+        b["conversations"].as_array().is_some_and(|c| c.len() == 2)
+    })
+    .await;
+    assert_eq!(conv(&feed, "@bob")["messages"][0]["msgid"], "d1");
+    assert_eq!(conv(&feed, "#lab")["messages"][0]["msgid"], "c1");
+    assert_eq!(conv(&feed, "#lab")["unread"], 1, "replies are not conversation unreads");
+    let (s, t) = get(addr, "/v1/threads", &alice).await;
+    assert_eq!(s, 200, "{t}");
+    let r1 = thread_row(&t, "r1");
+    assert_eq!(r1["unread_count"], 2);
+    assert_eq!(r1["participants"], json!(["alice", "bob"]));
+
+    // read/all: conversations and followed threads.
+    let (s, b) = send(addr, "POST", "/v1/read/all", &alice, None).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b, json!({"conversations": 2, "threads": 1}));
+    let (_, feed) = get(addr, "/v1/unreads/feed", &alice).await;
+    assert_eq!(feed["conversations"], json!([]));
+
+    // A new reply, then the per-thread read route.
+    append(&log, &[reply("a3", "third")]);
+    eventually(addr, "/v1/threads", &alice, |b| thread_row(b, "r1")["unread_count"] == 1).await;
+    let (s, b) = send(addr, "POST", "/v1/threads/r1/read", &alice, None).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["unread_count"], 0);
+    assert_eq!(b["last_read"], "a3");
+    // carol cannot mark a thread in a channel she is not in; nobody can mark
+    // an unknown root.
+    let carol = login(addr, "carol").await;
+    assert_eq!(send(addr, "POST", "/v1/threads/r1/read", &carol, None).await.0, 404);
+    assert_eq!(send(addr, "POST", "/v1/threads/nope/read", &alice, None).await.0, 404);
+
+    running.stop().await.unwrap();
+
+    // Both markers survive a restart.
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let (_, t) = get(addr, "/v1/threads", &alice).await;
+    let r1 = thread_row(&t, "r1");
+    assert_eq!(r1["unread_count"], 0, "thread marker kept: {t}");
+    assert_eq!(r1["last_read"], "a3");
+    let (_, feed) = get(addr, "/v1/unreads/feed", &alice).await;
+    assert_eq!(feed, json!({"conversations": [], "unread": 0, "mentions": 0}));
+    let (_, u) = get(addr, "/v1/unread", &alice).await;
+    assert_eq!(conv(&u, "#lab")["unread"], 0);
+    assert_eq!(conv(&u, "@bob")["unread"], 0);
+
+    // New traffic after the restart counts from the kept markers.
+    append(
+        &log,
+        &[
+            reply("a4", "fourth"),
+            record("c2", "PRIVMSG", "bob", "#lab", "again", json!({})),
+        ],
+    );
+    let feed = eventually(addr, "/v1/unreads/feed", &alice, |b| {
+        b["conversations"].as_array().is_some_and(|c| c.len() == 1)
+    })
+    .await;
+    assert_eq!(conv(&feed, "#lab")["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(conv(&feed, "#lab")["messages"][0]["msgid"], "c2");
+    let t = eventually(addr, "/v1/threads", &alice, |b| thread_row(b, "r1")["unread_count"] == 1).await;
+    assert_eq!(thread_row(&t, "r1")["last_read"], "a3");
+    assert_eq!(thread_row(&t, "r1")["reply_count"], 4);
+    running.stop().await.unwrap();
+}
+
+// ---------------------------------------------------------------- Custom sidebar sections
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sidebar_sections_survive_restart_and_stay_per_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    append(&log, &[record("j1", "JOIN", "bob", "#secret", "", json!({}))]);
+    let accounts = dir.path().join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+    ))
+    .unwrap();
+    let uri = "/v1/sidebar/sections";
+
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    assert_eq!(get(addr, uri, &alice).await, (200, json!({"sections": []})));
+
+    let (s, b) = send(
+        addr,
+        "PUT",
+        uri,
+        &alice,
+        Some(json!({"sections": [
+            {"id": "s-work", "name": "Work", "collapsed": false, "convs": ["#Lab", "@Bob", "#secret"]},
+            {"id": "s-fun", "name": "Fun", "collapsed": true, "convs": []}
+        ]})),
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    let want = json!({"sections": [
+        {"id": "s-work", "name": "Work", "collapsed": false, "convs": ["#lab", "@bob", "#secret"]},
+        {"id": "s-fun", "name": "Fun", "collapsed": true, "convs": []}
+    ]});
+    assert_eq!(b, want);
+    // bob has his own (empty) list; alice's label grants her nothing.
+    assert_eq!(get(addr, uri, &bob).await, (200, json!({"sections": []})));
+    assert_eq!(get(addr, &format!("/v1/messages?conv={}", enc("#secret")), &alice).await.0, 404);
+    // A conversation in two sections is refused and changes nothing.
+    let (s, _) = send(
+        addr,
+        "PUT",
+        uri,
+        &alice,
+        Some(json!({"sections": [
+            {"id": "a", "name": "A", "convs": ["#lab"]},
+            {"id": "b", "name": "B", "convs": ["#LAB"]}
+        ]})),
+    )
+    .await;
+    assert_eq!(s, 400);
+    let (s, _) = send(addr, "PUT", uri, &bob, Some(json!({"sections": [{"id": "x", "name": "Bob's", "convs": ["@alice"]}]}))).await;
+    assert_eq!(s, 200);
+    running.stop().await.unwrap();
+
+    // Both lists survive a restart, each still private to its owner.
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    assert_eq!(get(addr, uri, &alice).await, (200, want));
+    let (_, b) = get(addr, uri, &bob).await;
+    assert_eq!(b, json!({"sections": [{"id": "x", "name": "Bob's", "collapsed": false, "convs": ["@alice"]}]}));
+    // Clearing is a PUT of the empty list.
+    assert_eq!(send(addr, "PUT", uri, &alice, Some(json!({"sections": []}))).await, (200, json!({"sections": []})));
     running.stop().await.unwrap();
 }

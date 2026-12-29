@@ -324,6 +324,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     crate::pins::migrate(conn)?;
     crate::saves::migrate(conn)?;
     crate::unread::migrate(conn)?;
+    crate::threads::migrate(conn)?;
     // Before activity: its one-time backfill expands group mentions.
     crate::groups::migrate(conn)?;
     crate::activity::migrate(conn)?;
@@ -334,6 +335,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     crate::drafts::migrate(conn)?;
     crate::scheduled::migrate(conn)?;
     crate::prefs::migrate(conn)?;
+    crate::sections::migrate(conn)?;
     sessions_migrate(conn)?;
     Ok(())
 }

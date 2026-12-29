@@ -16,14 +16,18 @@ export function bottomNavItems({ featuresOn = false } = {}) {
   return NAV.filter((t) => featuresOn || !t.sidecar);
 }
 
-/** The highlighted bottom-nav tab for a view ('conversation' | 'activity' | 'later' | 'search'). */
+/**
+ * The highlighted bottom-nav tab for a view ('conversation' | 'activity' |
+ * 'later' | 'search'). Home's own views (Drafts & sent, Unreads, Threads)
+ * light Home.
+ */
 export function navTab({ view, mode = 'home' }) {
   if (view === 'activity' || view === 'later' || view === 'search') return view;
   return mode === 'dms' ? 'dms' : 'home';
 }
 
 /** Views a conversation sheet can be opened from; back returns to them. */
-const SHEET_ORIGINS = new Set(['activity', 'later', 'drafts', 'search']);
+const SHEET_ORIGINS = new Set(['activity', 'later', 'drafts', 'unreads', 'threads', 'search']);
 
 /**
  * Full-screen sheets open on a narrow screen, bottom first. Empty on wide

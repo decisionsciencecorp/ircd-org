@@ -77,8 +77,30 @@
             <button id="drawer-search" class="icon-btn drawer-search" data-testid="drawer-search" title="Search"
                     aria-label="Search" data-icon="search" hidden></button>
           </header>
+          <div class="jump-row">
+            <button id="switcher-open" type="button" class="jump-btn" data-testid="switcher-open" aria-haspopup="dialog"
+                    aria-keyshortcuts="Control+K Meta+K" title="Jump to a conversation">
+              <span class="jump-glyph" data-icon="search" data-icon-size="14"></span>
+              <span class="jump-text">Jump to…</span>
+              <kbd id="switcher-kbd" class="jump-kbd wide-only">Ctrl K</kbd>
+            </button>
+          </div>
           <div class="sidebar-scroll">
             <ul id="home-items" class="side-list home-items" data-testid="home-items" hidden>
+              <li>
+                <button id="nav-unreads" type="button" class="side-item" data-testid="nav-unreads">
+                  <span class="side-icon" data-icon="unread" data-icon-size="16"></span>
+                  <span class="name">Unreads</span>
+                  <span id="unreads-count" class="draft-count muted" data-testid="nav-unreads-count" hidden></span>
+                </button>
+              </li>
+              <li>
+                <button id="nav-threads" type="button" class="side-item" data-testid="nav-threads">
+                  <span class="side-icon" data-icon="thread" data-icon-size="16"></span>
+                  <span class="name">Threads</span>
+                  <span id="threads-dot" class="thread-dot" data-testid="nav-threads-dot" title="New replies" hidden></span>
+                </button>
+              </li>
               <li>
                 <button id="drafts-sent" type="button" class="side-item" data-testid="drafts-sent-item">
                   <span class="side-icon" data-icon="edit" data-icon-size="16"></span>
@@ -87,6 +109,7 @@
                 </button>
               </li>
             </ul>
+            <div id="custom-sections" class="custom-sections" data-testid="custom-sections"></div>
             <section id="section-channels" class="side-section">
               <div class="section-head">
                 <h2>Channels</h2>
@@ -102,6 +125,10 @@
               </div>
               <ul id="dm-list" class="side-list" data-testid="dm-list"></ul>
             </section>
+            <button id="section-create" type="button" class="side-item section-create" data-testid="section-create" hidden>
+              <span class="side-icon" data-icon="plus" data-icon-size="16"></span>
+              <span class="name">Create section</span>
+            </button>
           </div>
           <footer class="me">
             <button id="user-menu-button" class="me-btn" data-testid="user-menu-button" aria-haspopup="true" aria-expanded="false">
@@ -149,7 +176,7 @@
               <span class="narrow-only member-glyph" data-icon="members" data-icon-size="16"></span>
               <span id="member-count-n" data-testid="member-count-n">0</span><span id="member-count-label" class="wide-only"> members</span>
             </button>
-            <button id="header-more" class="icon-btn narrow-only" data-testid="header-more" title="More" aria-label="More conversation actions" aria-haspopup="menu" data-icon="more" hidden></button>
+            <button id="header-more" class="icon-btn" data-testid="header-more" title="More" aria-label="More conversation actions" aria-haspopup="menu" data-icon="more" hidden></button>
           </div>
         </header>
         <nav id="conv-tabs" class="conv-tabs" data-testid="conv-tabs" aria-label="Conversation views" hidden>
@@ -303,6 +330,16 @@
     </form>
   </dialog>
 
+  <dialog id="section-dialog" class="dialog" data-testid="section-dialog">
+    <form id="section-form" class="dialog-body">
+      <header class="dialog-head"><h2 id="section-dialog-title">Create a section</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
+      <label for="section-name-input">Name</label>
+      <input id="section-name-input" data-testid="section-name-input" maxlength="60" placeholder="e.g. Projects" autocomplete="off">
+      <p id="section-error" class="login-error" data-testid="section-error" role="alert" hidden></p>
+      <footer class="dialog-foot"><button id="section-save" type="submit" class="btn btn-primary" data-testid="section-save">Create</button></footer>
+    </form>
+  </dialog>
+
   <dialog id="topic-dialog" class="dialog" data-testid="topic-dialog">
     <form id="topic-form" class="dialog-body">
       <header class="dialog-head"><h2>Edit topic</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
@@ -334,6 +371,24 @@
         <button type="submit" value="ok" class="btn btn-danger" data-testid="confirm-ok">Delete</button>
       </footer>
     </form>
+  </dialog>
+
+  <dialog id="switcher" class="dialog switcher-dialog" data-testid="switcher" aria-label="Jump to">
+    <div class="switcher-body">
+      <input id="switcher-input" data-testid="switcher-input" type="text" role="combobox" aria-expanded="true"
+             aria-controls="switcher-list" aria-autocomplete="list" aria-label="Jump to a conversation or person"
+             placeholder="Jump to… (# channels, @ people)" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="100">
+      <ul id="switcher-list" class="switcher-list" data-testid="switcher-list" role="listbox" aria-label="Conversations and people"></ul>
+      <p id="switcher-empty" class="switcher-empty muted" data-testid="switcher-empty" hidden></p>
+      <p class="switcher-hint muted wide-only">↑ ↓ to move · Enter to open · Esc to close</p>
+    </div>
+  </dialog>
+
+  <dialog id="shortcuts-dialog" class="dialog shortcuts-dialog" data-testid="shortcuts-dialog" aria-labelledby="shortcuts-title">
+    <div class="dialog-body">
+      <header class="dialog-head"><h2 id="shortcuts-title">Keyboard shortcuts</h2><button id="shortcuts-close" type="button" class="icon-btn" data-testid="shortcuts-close" aria-label="Close" data-icon="close"></button></header>
+      <div id="shortcuts-body" class="shortcuts-body" data-testid="shortcuts-body"></div>
+    </div>
   </dialog>
 
   <dialog id="action-sheet" class="dialog action-sheet" data-testid="action-sheet" aria-label="Message actions"></dialog>

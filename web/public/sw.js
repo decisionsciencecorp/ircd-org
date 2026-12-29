@@ -50,10 +50,13 @@ const SHELL = [
   '/js/core/sasl.js',
   '/js/core/scheduled.js',
   '/js/core/search.js',
+  '/js/core/sections.js',
   '/js/core/slash.js',
   '/js/core/state.js',
   '/js/core/storage.js',
+  '/js/core/switcher.js',
   '/js/core/text.js',
+  '/js/core/triage.js',
   '/js/core/typing.js',
   '/js/ui/app.js',
   '/js/ui/composer.js',
@@ -64,6 +67,7 @@ const SHELL = [
   '/js/ui/mobile-shell.js',
   '/js/ui/panels.js',
   '/js/ui/schedule-dialog.js',
+  '/js/ui/switcher.js',
 ];
 const SHELL_SET = new Set(SHELL);
 
