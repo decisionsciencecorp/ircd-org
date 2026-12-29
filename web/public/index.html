@@ -30,6 +30,10 @@
       <label for="login-password">Password</label>
       <input id="login-password" name="password" type="password" data-testid="login-password"
              autocomplete="current-password" maxlength="512" required>
+      <label class="login-remember" for="login-remember">
+        <input id="login-remember" name="remember" type="checkbox" data-testid="login-remember">
+        Stay signed in
+      </label>
       <p id="login-error" class="login-error" data-testid="login-error" role="alert" hidden></p>
       <p id="login-status" class="login-status" data-testid="login-status" aria-live="polite" hidden></p>
       <button id="login-submit" type="submit" class="btn btn-primary" data-testid="login-submit">Sign in</button>
@@ -74,6 +78,15 @@
                     aria-label="Search" data-icon="search" hidden></button>
           </header>
           <div class="sidebar-scroll">
+            <ul id="home-items" class="side-list home-items" data-testid="home-items" hidden>
+              <li>
+                <button id="drafts-sent" type="button" class="side-item" data-testid="drafts-sent-item">
+                  <span class="side-icon" data-icon="edit" data-icon-size="16"></span>
+                  <span class="name">Drafts &amp; sent</span>
+                  <span id="drafts-count" class="draft-count muted" data-testid="drafts-count" hidden></span>
+                </button>
+              </li>
+            </ul>
             <section id="section-channels" class="side-section">
               <div class="section-head">
                 <h2>Channels</h2>
@@ -166,6 +179,8 @@
           <input id="file-input" type="file" multiple data-testid="file-input" hidden>
           <textarea id="composer-input" data-testid="composer-input" rows="1" placeholder="Message"
                     aria-label="Message" spellcheck="true"></textarea>
+          <button id="composer-schedule" type="button" class="icon-btn composer-schedule" data-testid="composer-schedule"
+                  title="Schedule for later" aria-label="Schedule for later" data-icon="clock" hidden></button>
           <button id="composer-send" type="submit" class="btn btn-primary" data-testid="composer-send">Send</button>
         </form>
       </main>
@@ -200,6 +215,8 @@
           </div>
           <ul id="thread-mentions" class="mention-suggestions" data-testid="thread-mentions" role="listbox" hidden></ul>
           <textarea id="thread-input" data-testid="thread-input" rows="1" placeholder="Reply…" aria-label="Reply in thread"></textarea>
+          <button id="thread-schedule" type="button" class="icon-btn composer-schedule" data-testid="thread-schedule"
+                  title="Schedule reply for later" aria-label="Schedule reply for later" data-icon="clock" hidden></button>
           <button id="thread-send" type="submit" class="btn btn-primary" data-testid="thread-send">Send</button>
         </form>
       </aside>
@@ -282,6 +299,20 @@
       <header class="dialog-head"><h2>Edit topic</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
       <input id="topic-input" data-testid="topic-input" maxlength="390">
       <footer class="dialog-foot"><button type="submit" class="btn btn-primary" data-testid="topic-submit">Save</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="schedule-dialog" class="dialog schedule-dialog" data-testid="schedule-dialog">
+    <form id="schedule-form" class="dialog-body">
+      <header class="dialog-head"><h2 id="schedule-title" data-testid="schedule-title">Schedule message</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
+      <p id="schedule-to" class="muted" data-testid="schedule-to"></p>
+      <label id="schedule-text-label" for="schedule-text" hidden>Message</label>
+      <textarea id="schedule-text" data-testid="schedule-text" rows="4" maxlength="8192" hidden></textarea>
+      <div id="schedule-presets" class="schedule-presets" data-testid="schedule-presets"></div>
+      <label for="schedule-when">Date and time</label>
+      <input id="schedule-when" type="datetime-local" data-testid="schedule-when" required>
+      <p id="schedule-error" class="login-error" data-testid="schedule-error" role="alert" hidden></p>
+      <footer class="dialog-foot"><button id="schedule-submit" type="submit" class="btn btn-primary" data-testid="schedule-submit">Schedule</button></footer>
     </form>
   </dialog>
 

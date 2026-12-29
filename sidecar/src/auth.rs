@@ -1,14 +1,21 @@
-//! Accounts, password checks, bearer sessions, and login rate limiting.
+//! Accounts, password checks, bearer sessions, login rate limiting, and IRC
+//! session tickets.
 //!
-//! Tokens live only in memory with a TTL, so a restart signs everyone out.
-//! Passwords and tokens are never logged.
+//! Sessions are keyed by the SHA-256 of the bearer token, so the raw token
+//! exists only in the login response and in the client. With persistence on
+//! (`persist_sessions`), each session is also written to the `sessions`
+//! table (hash, account, expiry) and reloaded at startup, so a restart does
+//! not sign anyone out. Without it, sessions live only in memory.
+//!
+//! Passwords, tokens, tickets, and the ticket secret are never logged.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use rusqlite::Connection;
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
@@ -22,6 +29,19 @@ pub const FAIL_WINDOW: Duration = Duration::from_secs(60);
 pub const MAX_SESSIONS: usize = 10_000;
 /// Upper bound on per-name failure counters before pruning.
 const MAX_FAILURE_KEYS: usize = 10_000;
+
+/// Session ticket format version (ircd `docs/protocol.md`, "Session tickets").
+pub const TICKET_PREFIX: &str = "dsc-t1";
+/// Shortest secret the daemon accepts, in bytes.
+pub const MIN_SECRET_LEN: usize = 32;
+
+/// Seconds since the Unix epoch, from the system clock.
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// No `Debug`: holds a password.
 #[derive(Clone, Deserialize)]
@@ -122,6 +142,12 @@ pub fn new_token() -> Result<String> {
     Ok(hex(&buf))
 }
 
+/// The stored form of a bearer token: hex SHA-256 of its text. Tokens are
+/// 256 random bits, so a plain hash is enough; the raw token is never kept.
+pub fn token_hash(token: &str) -> String {
+    hex(ring::digest::digest(&ring::digest::SHA256, token.as_bytes()).as_ref())
+}
+
 pub(crate) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -131,6 +157,119 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     }
     out
 }
+
+// ------------------------------------------------------------------ tickets
+
+/// The HMAC key shared with dsc-ircd (`[org] session_secret_file`) and the
+/// optional revocation nonce next to it. Mints `dsc-t1` tickets; checking
+/// them is the daemon's job. No `Debug`: holds the secret.
+pub struct TicketKey {
+    key: ring::hmac::Key,
+    nonce: Option<String>,
+}
+
+/// `<secret>.nonce`, the daemon's revocation nonce file.
+pub fn nonce_path(secret: &Path) -> PathBuf {
+    let mut p = secret.as_os_str().to_owned();
+    p.push(".nonce");
+    PathBuf::from(p)
+}
+
+/// Refuse anything but a regular file with no group or other bits, like the
+/// daemon does. Never chmods.
+fn check_private_file(path: &Path, what: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("{what} {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{what} {} is not a regular file", path.display());
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        bail!(
+            "{what} {} is group/world accessible; chmod 600 it",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+impl TicketKey {
+    /// A key from the secret's exact bytes and an optional nonce (already
+    /// trimmed). The secret must hold at least [`MIN_SECRET_LEN`] bytes.
+    pub fn new(secret: &[u8], nonce: Option<&str>) -> Result<Self> {
+        if secret.len() < MIN_SECRET_LEN {
+            bail!("session secret must hold at least {MIN_SECRET_LEN} bytes");
+        }
+        if nonce.is_some_and(str::is_empty) {
+            bail!("session secret nonce is empty");
+        }
+        Ok(Self {
+            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret),
+            nonce: nonce.map(String::from),
+        })
+    }
+
+    /// Read the secret file (exact bytes, no trimming) and, when it exists,
+    /// `<secret>.nonce` (trimmed). Both must be `0600` regular files, read
+    /// the same way the daemon reads them at its startup.
+    pub fn load(path: &Path) -> Result<Self> {
+        check_private_file(path, "session secret")?;
+        let secret = std::fs::read(path)
+            .with_context(|| format!("read session secret {}", path.display()))?;
+        let npath = nonce_path(path);
+        let nonce = match std::fs::symlink_metadata(&npath) {
+            Ok(_) => {
+                check_private_file(&npath, "session secret nonce")?;
+                let text = std::fs::read_to_string(&npath)
+                    .with_context(|| format!("read nonce {}", npath.display()))?;
+                let trimmed = text.trim().to_string();
+                if trimmed.is_empty() {
+                    bail!("session secret nonce {} is empty", npath.display());
+                }
+                Some(trimmed)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(e).with_context(|| format!("stat nonce {}", npath.display()))
+            }
+        };
+        Self::new(&secret, nonce.as_deref())
+    }
+
+    /// Hex HMAC-SHA256 over `account 0x00 exp` (plus `0x00 nonce` when a
+    /// nonce is set).
+    pub fn sign(&self, account: &str, exp_unix: u64) -> String {
+        let exp = exp_unix.to_string();
+        let mut msg = Vec::with_capacity(account.len() + exp.len() + 2);
+        msg.extend_from_slice(account.as_bytes());
+        msg.push(0);
+        msg.extend_from_slice(exp.as_bytes());
+        if let Some(n) = &self.nonce {
+            msg.push(0);
+            msg.extend_from_slice(n.as_bytes());
+        }
+        hex(ring::hmac::sign(&self.key, &msg).as_ref())
+    }
+
+    /// `dsc-t1.<account>.<exp_unix>.<sig>`, or `None` when the account
+    /// cannot appear in a ticket (empty, or holds `.`, whitespace, or
+    /// control characters).
+    pub fn mint(&self, account: &str, exp_unix: u64) -> Option<String> {
+        if account.is_empty()
+            || account
+                .chars()
+                .any(|c| c == '.' || c.is_whitespace() || c.is_control())
+        {
+            return None;
+        }
+        Some(format!(
+            "{TICKET_PREFIX}.{account}.{exp_unix}.{}",
+            self.sign(account, exp_unix)
+        ))
+    }
+}
+
+// ------------------------------------------------------------------ sessions
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginError {
@@ -149,24 +288,34 @@ pub struct Issued {
     pub token: String,
     pub account: String,
     pub expires_in: u64,
+    /// Expiry, Unix seconds.
+    pub expires_at: u64,
+}
+
+/// A live session found by [`Sessions::lookup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Live {
+    pub account: String,
+    /// Expiry, Unix seconds (after any renewal by this lookup).
+    pub expires_at: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Failures {
-    since: Instant,
+    since: u64,
     count: u32,
 }
 
 impl Failures {
-    fn new(now: Instant) -> Self {
+    fn new(now: u64) -> Self {
         Self {
             since: now,
             count: 0,
         }
     }
 
-    fn current(&mut self, now: Instant) -> u32 {
-        if now.duration_since(self.since) >= FAIL_WINDOW {
+    fn current(&mut self, now: u64) -> u32 {
+        if now.saturating_sub(self.since) >= FAIL_WINDOW.as_secs() {
             self.since = now;
             self.count = 0;
         }
@@ -174,47 +323,105 @@ impl Failures {
     }
 }
 
+#[derive(Debug, Clone)]
 struct Session {
     account: String,
-    expires: Instant,
+    /// Unix seconds.
+    expires: u64,
+    /// Lifetime granted at login; also the renewal step.
+    ttl: u64,
 }
 
 struct Inner {
+    /// Keyed by [`token_hash`].
     tokens: HashMap<String, Session>,
     failures: HashMap<String, Failures>,
     global: Failures,
 }
 
-/// In-memory bearer sessions with TTL plus failed-login rate limiting.
-/// No `Debug`: holds tokens.
+/// Bearer sessions with TTL plus failed-login rate limiting. Active sessions
+/// slide: once less than half the lifetime is left, a successful lookup
+/// extends it by a full lifetime. No `Debug`.
 pub struct Sessions {
     ttl: Duration,
+    remember_ttl: Duration,
     inner: Mutex<Inner>,
+    /// Persistence (`persist_sessions`): the `sessions` table.
+    db: Option<Mutex<Connection>>,
 }
 
 impl Sessions {
     pub fn new(ttl: Duration) -> Self {
         Self {
             ttl,
+            remember_ttl: ttl,
             inner: Mutex::new(Inner {
                 tokens: HashMap::new(),
                 failures: HashMap::new(),
-                global: Failures::new(Instant::now()),
+                global: Failures::new(0),
             }),
+            db: None,
         }
+    }
+
+    /// Lifetime for "Stay signed in" logins (`remember: true`). Never
+    /// shorter than the normal lifetime.
+    pub fn with_remember_ttl(mut self, ttl: Duration) -> Self {
+        self.remember_ttl = ttl.max(self.ttl);
+        self
+    }
+
+    /// Keep sessions in the `sessions` table of `conn` (token hashes only),
+    /// loading the live ones and dropping expired rows.
+    pub fn with_store(mut self, conn: Connection, now: u64) -> Result<Self> {
+        crate::store::sessions_prune(&conn, now)?;
+        let rows = crate::store::sessions_load(&conn, now, MAX_SESSIONS)?;
+        {
+            let mut inner = self.lock();
+            for row in rows {
+                inner.tokens.insert(
+                    row.token_hash,
+                    Session {
+                        account: row.account,
+                        expires: row.expires_at,
+                        ttl: row.ttl_secs.max(1),
+                    },
+                );
+            }
+        }
+        self.db = Some(Mutex::new(conn));
+        Ok(self)
+    }
+
+    /// Whether sessions are written to the database.
+    pub fn persistent(&self) -> bool {
+        self.db.is_some()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Check credentials and issue a token.
+    /// Run `f` on the session database, if any. Failures are logged and
+    /// otherwise ignored: the in-memory table stays authoritative until the
+    /// next restart.
+    fn persist(&self, what: &'static str, f: impl FnOnce(&Connection) -> Result<()>) {
+        let Some(db) = &self.db else { return };
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = f(&conn) {
+            tracing::error!(error = %e, what, "session store write failed");
+        }
+    }
+
+    /// Check credentials and issue a token. `remember` asks for the longer
+    /// "Stay signed in" lifetime. `now` is Unix seconds.
     pub fn login(
         &self,
         accounts: &Accounts,
         name: &str,
         password: &str,
-        now: Instant,
+        remember: bool,
+        now: u64,
     ) -> Result<Issued, LoginError> {
         let key = name.to_ascii_lowercase();
         {
@@ -233,9 +440,10 @@ impl Sessions {
             inner.global.current(now);
             inner.global.count += 1;
             if inner.failures.len() >= MAX_FAILURE_KEYS {
+                let window = FAIL_WINDOW.as_secs();
                 inner
                     .failures
-                    .retain(|_, f| now.duration_since(f.since) < FAIL_WINDOW);
+                    .retain(|_, f| now.saturating_sub(f.since) < window);
             }
             if inner.failures.len() < MAX_FAILURE_KEYS || inner.failures.contains_key(&key) {
                 let f = inner
@@ -248,42 +456,88 @@ impl Sessions {
             return Err(LoginError::Invalid);
         };
         let token = new_token().map_err(|_| LoginError::Random)?;
-        let mut inner = self.lock();
-        inner.failures.remove(&key);
-        if inner.tokens.len() >= MAX_SESSIONS {
-            inner.tokens.retain(|_, s| s.expires > now);
+        let hash = token_hash(&token);
+        let lifetime = if remember {
+            self.remember_ttl
+        } else {
+            self.ttl
+        };
+        let ttl = lifetime.as_secs().max(1);
+        let expires = now.saturating_add(ttl);
+        {
+            let mut inner = self.lock();
+            inner.failures.remove(&key);
             if inner.tokens.len() >= MAX_SESSIONS {
-                return Err(LoginError::Full);
+                inner.tokens.retain(|_, s| s.expires > now);
+                if inner.tokens.len() >= MAX_SESSIONS {
+                    return Err(LoginError::Full);
+                }
             }
+            inner.tokens.insert(
+                hash.clone(),
+                Session {
+                    account: account.clone(),
+                    expires,
+                    ttl,
+                },
+            );
         }
-        inner.tokens.insert(
-            token.clone(),
-            Session {
-                account: account.clone(),
-                expires: now + self.ttl,
-            },
-        );
+        self.persist("insert", |c| {
+            crate::store::sessions_prune(c, now)?;
+            crate::store::session_insert(c, &hash, &account, expires, ttl, now)
+        });
         Ok(Issued {
             token,
             account,
-            expires_in: self.ttl.as_secs(),
+            expires_in: ttl,
+            expires_at: expires,
         })
     }
 
-    /// Account for a live token. Expired tokens are removed.
-    pub fn check(&self, token: &str, now: Instant) -> Option<String> {
-        let mut inner = self.lock();
-        let session = inner.tokens.get(token)?;
-        if session.expires > now {
-            return Some(session.account.clone());
+    /// The live session for a raw token, renewing it when past half its
+    /// lifetime. Expired sessions are removed.
+    pub fn lookup(&self, token: &str, now: u64) -> Option<Live> {
+        let hash = token_hash(token);
+        let mut renewed = None;
+        let live = {
+            let mut inner = self.lock();
+            let session = inner.tokens.get_mut(&hash)?;
+            if session.expires > now {
+                if session.expires - now < session.ttl / 2 {
+                    session.expires = now.saturating_add(session.ttl);
+                    renewed = Some(session.expires);
+                }
+                Some(Live {
+                    account: session.account.clone(),
+                    expires_at: session.expires,
+                })
+            } else {
+                inner.tokens.remove(&hash);
+                None
+            }
+        };
+        match (&live, renewed) {
+            (Some(_), Some(exp)) => {
+                self.persist("renew", |c| crate::store::session_touch(c, &hash, exp))
+            }
+            (None, _) => self.persist("expire", |c| crate::store::session_delete(c, &hash)),
+            _ => {}
         }
-        inner.tokens.remove(token);
-        None
+        live
     }
 
-    /// Revoke a token. Returns whether it existed.
+    /// Account for a live token.
+    pub fn check(&self, token: &str, now: u64) -> Option<String> {
+        self.lookup(token, now).map(|l| l.account)
+    }
+
+    /// Revoke a token at once, in memory and in the store. Returns whether
+    /// it existed.
     pub fn revoke(&self, token: &str) -> bool {
-        self.lock().tokens.remove(token).is_some()
+        let hash = token_hash(token);
+        let existed = self.lock().tokens.remove(&hash).is_some();
+        self.persist("revoke", |c| crate::store::session_delete(c, &hash));
+        existed
     }
 
     /// Number of stored sessions, live or not yet pruned.
@@ -320,9 +574,14 @@ name = ""
 password = "x"
 "#;
 
+    /// A made-up secret for tests only (41 bytes). Not used anywhere else.
+    const TEST_SECRET: &[u8] = b"test-only-session-secret-0123456789abcdef";
+
     fn accounts() -> Accounts {
         Accounts::from_toml(FILE).unwrap()
     }
+
+    const T0: u64 = 1_800_000_000;
 
     #[test]
     fn parses_ircd_shaped_file_and_ignores_other_keys() {
@@ -371,56 +630,97 @@ password = "x"
     }
 
     #[test]
+    fn token_hash_is_sha256_hex() {
+        assert_eq!(
+            token_hash("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let t = new_token().unwrap();
+        assert_eq!(token_hash(&t).len(), 64);
+        assert_ne!(token_hash(&t), t);
+    }
+
+    #[test]
     fn login_check_revoke_and_expiry() {
         let s = Sessions::new(Duration::from_secs(10));
-        let now = Instant::now();
-        let issued = s.login(&accounts(), "alice", "alice-pass", now).unwrap();
+        let now = T0;
+        let issued = s.login(&accounts(), "alice", "alice-pass", false, now).unwrap();
         assert_eq!(issued.account, "Alice");
         assert_eq!(issued.expires_in, 10);
+        assert_eq!(issued.expires_at, now + 10);
         assert_eq!(s.check(&issued.token, now).as_deref(), Some("Alice"));
         assert_eq!(s.check("nope", now), None);
         assert_eq!(s.len(), 1);
-        assert_eq!(s.check(&issued.token, now + Duration::from_secs(11)), None);
+        assert_eq!(s.check(&issued.token, now + 11), None);
         assert!(s.is_empty(), "expired token pruned on check");
 
-        let again = s.login(&accounts(), "bob", "bob-pass", now).unwrap();
+        let again = s.login(&accounts(), "bob", "bob-pass", false, now).unwrap();
         assert!(s.revoke(&again.token));
         assert!(!s.revoke(&again.token));
         assert_eq!(s.check(&again.token, now), None);
     }
 
     #[test]
+    fn memory_is_keyed_by_hash_not_token() {
+        let s = Sessions::new(Duration::from_secs(10));
+        let issued = s.login(&accounts(), "bob", "bob-pass", false, T0).unwrap();
+        let inner = s.lock();
+        assert!(!inner.tokens.contains_key(&issued.token));
+        assert!(inner.tokens.contains_key(&token_hash(&issued.token)));
+    }
+
+    #[test]
+    fn active_sessions_slide_and_remember_lasts_longer() {
+        let s = Sessions::new(Duration::from_secs(100)).with_remember_ttl(Duration::from_secs(1000));
+        let a = accounts();
+        let short = s.login(&a, "bob", "bob-pass", false, T0).unwrap();
+        let long = s.login(&a, "bob", "bob-pass", true, T0).unwrap();
+        assert_eq!(short.expires_in, 100);
+        assert_eq!(long.expires_in, 1000);
+        // Before half the lifetime: no renewal.
+        assert_eq!(s.lookup(&short.token, T0 + 40).unwrap().expires_at, T0 + 100);
+        // Past half: renewed by a full lifetime from now.
+        assert_eq!(s.lookup(&short.token, T0 + 60).unwrap().expires_at, T0 + 160);
+        assert!(s.check(&short.token, T0 + 150).is_some(), "kept alive");
+        assert!(s.check(&short.token, T0 + 400).is_none(), "idle too long");
+        assert!(s.check(&long.token, T0 + 400).is_some());
+        // A remember lifetime is never shorter than the normal one.
+        let s = Sessions::new(Duration::from_secs(100)).with_remember_ttl(Duration::from_secs(5));
+        assert_eq!(s.login(&a, "bob", "bob-pass", true, T0).unwrap().expires_in, 100);
+    }
+
+    #[test]
     fn failed_logins_are_rate_limited_per_name() {
         let s = Sessions::new(Duration::from_secs(10));
         let a = accounts();
-        let now = Instant::now();
+        let now = T0;
         for _ in 0..MAX_FAILURES_PER_NAME {
             assert_eq!(
-                s.login(&a, "alice", "wrong", now).unwrap_err(),
+                s.login(&a, "alice", "wrong", false, now).unwrap_err(),
                 LoginError::Invalid
             );
         }
         assert_eq!(
-            s.login(&a, "ALICE", "alice-pass", now).unwrap_err(),
+            s.login(&a, "ALICE", "alice-pass", false, now).unwrap_err(),
             LoginError::RateLimited
         );
         // Other names are unaffected.
-        assert!(s.login(&a, "bob", "bob-pass", now).is_ok());
+        assert!(s.login(&a, "bob", "bob-pass", false, now).is_ok());
         // The window passes.
-        let later = now + FAIL_WINDOW + Duration::from_secs(1);
-        assert!(s.login(&a, "alice", "alice-pass", later).is_ok());
+        let later = now + FAIL_WINDOW.as_secs() + 1;
+        assert!(s.login(&a, "alice", "alice-pass", false, later).is_ok());
     }
 
     #[test]
     fn failed_logins_are_rate_limited_globally() {
         let s = Sessions::new(Duration::from_secs(10));
         let a = accounts();
-        let now = Instant::now();
+        let now = T0;
         for i in 0..MAX_FAILURES_GLOBAL {
-            let _ = s.login(&a, &format!("user{i}"), "x", now);
+            let _ = s.login(&a, &format!("user{i}"), "x", false, now);
         }
         assert_eq!(
-            s.login(&a, "bob", "bob-pass", now).unwrap_err(),
+            s.login(&a, "bob", "bob-pass", false, now).unwrap_err(),
             LoginError::RateLimited
         );
     }
@@ -429,21 +729,21 @@ password = "x"
     fn success_clears_name_failures() {
         let s = Sessions::new(Duration::from_secs(10));
         let a = accounts();
-        let now = Instant::now();
+        let now = T0;
         for _ in 0..MAX_FAILURES_PER_NAME - 1 {
-            let _ = s.login(&a, "bob", "nope", now);
+            let _ = s.login(&a, "bob", "nope", false, now);
         }
-        assert!(s.login(&a, "bob", "bob-pass", now).is_ok());
+        assert!(s.login(&a, "bob", "bob-pass", false, now).is_ok());
         for _ in 0..MAX_FAILURES_PER_NAME - 1 {
-            let _ = s.login(&a, "bob", "nope", now);
+            let _ = s.login(&a, "bob", "nope", false, now);
         }
-        assert!(s.login(&a, "bob", "bob-pass", now).is_ok());
+        assert!(s.login(&a, "bob", "bob-pass", false, now).is_ok());
     }
 
     #[test]
     fn session_table_is_bounded() {
         let s = Sessions::new(Duration::from_secs(10));
-        let now = Instant::now();
+        let now = T0;
         {
             let mut inner = s.lock();
             for i in 0..MAX_SESSIONS {
@@ -451,19 +751,173 @@ password = "x"
                     format!("t{i}"),
                     Session {
                         account: "x".into(),
-                        expires: now + Duration::from_secs(5),
+                        expires: now + 5,
+                        ttl: 10,
                     },
                 );
             }
         }
         assert_eq!(
-            s.login(&accounts(), "bob", "bob-pass", now).unwrap_err(),
+            s.login(&accounts(), "bob", "bob-pass", false, now).unwrap_err(),
             LoginError::Full
         );
         // Once they expire, room is made.
-        let later = now + Duration::from_secs(6);
-        assert!(s.login(&accounts(), "bob", "bob-pass", later).is_ok());
+        assert!(s.login(&accounts(), "bob", "bob-pass", false, now + 6).is_ok());
         assert_eq!(s.len(), 1);
+    }
+
+    fn store_conn(dir: &Path) -> Connection {
+        crate::store::open(&dir.join("db").join("h.sqlite3")).unwrap()
+    }
+
+    #[test]
+    fn persistent_sessions_store_hashes_and_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = accounts();
+        let s = Sessions::new(Duration::from_secs(100))
+            .with_store(store_conn(dir.path()), T0)
+            .unwrap();
+        assert!(s.persistent());
+        let kept = s.login(&a, "alice", "alice-pass", false, T0).unwrap();
+        let gone = s.login(&a, "bob", "bob-pass", false, T0).unwrap();
+        assert!(s.revoke(&gone.token));
+
+        // Only the hash is stored; the raw token is nowhere in the table.
+        let conn = store_conn(dir.path());
+        let rows: Vec<(String, String, i64)> = conn
+            .prepare("SELECT token_hash, account, expires_at FROM sessions")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows.len(), 1, "revoked session deleted at once");
+        assert_eq!(rows[0].0, token_hash(&kept.token));
+        assert_eq!(rows[0].1, "Alice");
+        assert_eq!(rows[0].2, (T0 + 100) as i64);
+        let dump: String = conn
+            .query_row(
+                "SELECT group_concat(token_hash || account || expires_at) FROM sessions",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!dump.contains(&kept.token));
+        drop(s);
+
+        // "Restart": a new table loads the live session; the revoked one stays dead.
+        let s = Sessions::new(Duration::from_secs(100)).with_store(conn, T0 + 1).unwrap();
+        assert_eq!(s.check(&kept.token, T0 + 1).as_deref(), Some("Alice"));
+        assert_eq!(s.check(&gone.token, T0 + 1), None);
+
+        // A renewal is written through.
+        let renewed = s.lookup(&kept.token, T0 + 70).unwrap().expires_at;
+        assert_eq!(renewed, T0 + 170);
+        drop(s);
+        let s = Sessions::new(Duration::from_secs(100))
+            .with_store(store_conn(dir.path()), T0 + 150)
+            .unwrap();
+        assert!(s.check(&kept.token, T0 + 150).is_some());
+        drop(s);
+
+        // Expired rows are dropped on load.
+        let conn = store_conn(dir.path());
+        let s = Sessions::new(Duration::from_secs(100)).with_store(conn, T0 + 1000).unwrap();
+        assert!(s.is_empty());
+        let n: i64 = store_conn(dir.path())
+            .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn ticket_signature_matches_daemon_reference() {
+        // Reference values from Python: hmac.new(secret, b"alice\0" + exp, sha256).
+        let k = TicketKey::new(TEST_SECRET, None).unwrap();
+        assert_eq!(
+            k.sign("alice", 1_800_000_000),
+            "c74df920122d88d4af0f4927b9553ca531c6e7ef8f9e503b625a04d0702d3ba1"
+        );
+        assert_eq!(
+            k.mint("alice", 1_800_000_000).unwrap(),
+            "dsc-t1.alice.1800000000.c74df920122d88d4af0f4927b9553ca531c6e7ef8f9e503b625a04d0702d3ba1"
+        );
+        // With a revocation nonce: msg += b"\0" + nonce.
+        let k = TicketKey::new(TEST_SECRET, Some("n1")).unwrap();
+        assert_eq!(
+            k.sign("alice", 1_800_000_000),
+            "7868bcc4e03a6ec5a1f0272daee3e4031c688c09dfb8148c4ac0377881259b59"
+        );
+    }
+
+    #[test]
+    fn ticket_rules() {
+        assert!(TicketKey::new(&TEST_SECRET[..31], None).is_err(), "short secret");
+        assert!(TicketKey::new(TEST_SECRET, Some("")).is_err(), "empty nonce");
+        let k = TicketKey::new(TEST_SECRET, None).unwrap();
+        for bad in ["", "a.b", "a b", "a\0b", "a\nb"] {
+            assert!(k.mint(bad, T0).is_none(), "{bad:?}");
+        }
+        let t = k.mint("bob", 7).unwrap();
+        let parts: Vec<&str> = t.split('.').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "dsc-t1");
+        assert_eq!(parts[1], "bob");
+        assert_eq!(parts[2], "7", "plain decimal, no leading zeros");
+        assert_eq!(parts[3].len(), 64);
+        assert!(parts[3].bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+    }
+
+    #[test]
+    fn ticket_key_load_checks_files_like_the_daemon() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.key");
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        assert!(TicketKey::load(&path).is_err(), "missing");
+
+        // Exact bytes, including a trailing newline.
+        let mut secret = TEST_SECRET.to_vec();
+        secret.push(b'\n');
+        std::fs::write(&path, &secret).unwrap();
+        mode(&path, 0o644);
+        assert!(TicketKey::load(&path).is_err(), "group/world readable");
+        mode(&path, 0o600);
+        let loaded = TicketKey::load(&path).unwrap();
+        let direct = TicketKey::new(&secret, None).unwrap();
+        assert_eq!(loaded.sign("alice", T0), direct.sign("alice", T0));
+        assert_ne!(
+            loaded.sign("alice", T0),
+            TicketKey::new(TEST_SECRET, None).unwrap().sign("alice", T0),
+            "no trimming of the secret"
+        );
+        mode(&path, 0o400);
+        assert!(TicketKey::load(&path).is_ok(), "0400 is fine");
+
+        // Nonce file: trimmed, private, not empty.
+        let npath = nonce_path(&path);
+        assert_eq!(npath, dir.path().join("session.key.nonce"));
+        std::fs::write(&npath, "  n1\n").unwrap();
+        mode(&npath, 0o600);
+        let with_nonce = TicketKey::load(&path).unwrap();
+        assert_eq!(
+            with_nonce.sign("alice", T0),
+            TicketKey::new(&secret, Some("n1")).unwrap().sign("alice", T0)
+        );
+        mode(&npath, 0o640);
+        assert!(TicketKey::load(&path).is_err(), "loose nonce");
+        std::fs::write(&npath, " \n").unwrap();
+        mode(&npath, 0o600);
+        assert!(TicketKey::load(&path).is_err(), "empty nonce");
+
+        // Short secret and a directory are refused.
+        std::fs::remove_file(&npath).unwrap();
+        mode(&path, 0o600);
+        std::fs::write(&path, b"short").unwrap();
+        assert!(TicketKey::load(&path).is_err());
+        assert!(TicketKey::load(dir.path()).is_err());
     }
 
     #[test]

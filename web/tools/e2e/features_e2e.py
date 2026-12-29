@@ -92,6 +92,11 @@ class FeatureStack(Stack):
         self.accounts = {name: secrets.token_urlsafe(18) for name in ("alice", "bob", "carol")}
         # Slice 10 turns this on so the local stack can talk to a mock push service.
         self.enable_push = False
+        # Slice 13: HMAC session tickets (same secret file on ircd + sidecar).
+        self.session_tickets = False
+        # Slice 13: scheduled-send worker talks WSS to this ircd.
+        self.scheduled_send = False
+        self.session_secret = None
 
     def start(self):
         os.umask(0o077)
@@ -113,6 +118,14 @@ class FeatureStack(Stack):
         self.api_port = self.free_port()
         self.gw_port = self.free_port()
         self.url = f"https://127.0.0.1:{self.gw_port}"
+
+        if self.session_tickets or self.scheduled_send:
+            self.session_tickets = True
+            secret_path = os.path.join(self.tmp, "session.key")
+            with open(secret_path, "wb") as f:
+                f.write(secrets.token_bytes(48))
+            os.chmod(secret_path, 0o600)
+            self.session_secret = secret_path
 
         q = json.dumps
         accounts = "\n".join(
@@ -147,7 +160,10 @@ path = {q(events)}
 [org]
 enabled = true
 path = {q(os.path.join(data, "org.sqlite3"))}
-
+"""
+        if self.session_secret:
+            config += f"session_secret_file = {q(self.session_secret)}\n"
+        config += f"""
 {accounts}
 [limits]
 max_clients = 128
@@ -179,6 +195,14 @@ poll_ms = 50
 session_ttl_secs = 3600
 max_upload_bytes = {MAX_UPLOAD}
 """
+        if self.session_secret:
+            sidecar_cfg += f"session_secret_file = {q(self.session_secret)}\n"
+        if self.scheduled_send:
+            sidecar_cfg += (
+                f'irc_upstream = "wss://127.0.0.1:{self.wss_port}/"\n'
+                f"irc_ca_file = {q(self.cert)}\n"
+                'irc_tls_name = "localhost"\n'
+            )
         if self.enable_push:
             vapid = os.path.join(side, "vapid.pem")
             sidecar_cfg += (

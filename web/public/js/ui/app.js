@@ -20,6 +20,7 @@ import {
   sheetStack,
 } from '../core/mobile.js';
 import { createPush } from '../core/push.js';
+import { createScheduled, describeSendAt } from '../core/scheduled.js';
 import { highlightTerms, SEARCH_HINTS } from '../core/search.js';
 import { runSlash } from '../core/slash.js';
 import { isValidNick } from '../core/text.js';
@@ -38,6 +39,7 @@ import { $, clear, h, setText } from './dom.js';
 import { createEmojiPicker } from './emoji-picker.js';
 import { hydrateIcons, icon } from './icons.js';
 import { renderMessages } from './messages-view.js';
+import { createScheduleDialog } from './schedule-dialog.js';
 import {
   createHistorySync,
   openActionSheet,
@@ -46,7 +48,7 @@ import {
   trackViewport,
   wireActionSheet,
 } from './mobile-shell.js';
-import { renderActivity, renderFiles, renderPins, renderSaves, renderSearch } from './panels.js';
+import { draftPencil, renderActivity, renderDraftsSent, renderFiles, renderPins, renderSaves, renderSearch } from './panels.js';
 
 const NARROW = window.matchMedia('(max-width: 768px)');
 // Touch screens without hover get the action sheet instead of the toolbar.
@@ -58,6 +60,18 @@ function safeStorage() {
     window.localStorage.setItem(k, '1');
     window.localStorage.removeItem(k);
     return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/** sessionStorage, or null where it is blocked. */
+function safeSessionStorage() {
+  try {
+    const k = '__ircd_chat_probe__';
+    window.sessionStorage.setItem(k, '1');
+    window.sessionStorage.removeItem(k);
+    return window.sessionStorage;
   } catch {
     return null;
   }
@@ -83,7 +97,11 @@ async function main() {
     createSocket: (url, protocols) => new WebSocket(url, protocols),
     storage: safeStorage(),
   });
-  const api = config.apiEnabled ? createApi({ baseUrl: config.apiUrl }) : null;
+  // Only the revocable bearer token is ever stored (ticket mode), never the
+  // password: sessionStorage, or localStorage with "Stay signed in".
+  const api = config.apiEnabled
+    ? createApi({ baseUrl: config.apiUrl, sessionStorage: safeSessionStorage(), localStorage: safeStorage() })
+    : null;
   // Web Push needs the sidecar and a secure context; createPush checks the rest.
   const push = api && window.isSecureContext ? createPush({ api }) : null;
   const features = createFeatures({
@@ -92,9 +110,13 @@ async function main() {
     push,
     location: window.location,
     isVisible: () => !document.hidden, // the conversation view is the first view
+    // Composer drafts (text only, per account; never credentials).
+    storage: safeStorage(),
   });
   const { state } = client;
   const side = () => state.side;
+  // Scheduled send (sidecar /v1/scheduled; the sidecar posts due rows itself).
+  const scheduled = api ? createScheduled({ api, onChange: () => schedule() }) : null;
 
   // ---------------------------------------------------------------- emoji
   // Recently used emoji (values only) in localStorage; custom emoji images
@@ -115,6 +137,8 @@ async function main() {
       })
     : null;
   const emojiOn = () => Boolean(customEmoji && features.enabled && side().status === 'ok');
+  /** Schedule for later is offered: the sidecar is up and has scheduled send. */
+  const scheduleOn = () => Boolean(scheduled && features.enabled && side().status === 'ok' && scheduled.available === true);
   /** The registry for rendering, once its list is known. */
   const emojiView = () => (customEmoji && customEmoji.loaded ? customEmoji : null);
   const composerEmoji = {
@@ -126,13 +150,18 @@ async function main() {
   // ---------------------------------------------------------------- view state
   const ui = {
     sidebarMode: 'home', // 'home' | 'dms'
-    view: 'conversation', // 'conversation' | 'activity' | 'later' | 'search'
+    view: 'conversation', // 'conversation' | 'activity' | 'later' | 'drafts' | 'search'
+    draftsTab: 'drafts', // Drafts & sent: 'drafts' | 'scheduled' | 'sent'
+    draftKey: null, // conversation key whose draft the main composer holds
+    threadDraftKey: null, // `${key}\u001f${root}` whose draft the thread composer holds
+    draftsRev: -1, // side.draftsRev last reconciled with the composers
+    focusComposer: false,
     tab: 'messages', // 'messages' | 'files' | 'pins'
     tabKey: null,
     membersOpen: !NARROW.matches,
     // Narrow screens: the conversation is a sheet over the Home / DMs list.
     convOpen: false,
-    convFrom: null, // 'list' | 'activity' | 'later' | 'search'
+    convFrom: null, // 'list' | 'activity' | 'later' | 'drafts' | 'search'
     searchFrom: null, // view search was opened from
     stack: [],
     renderedSig: null,
@@ -150,6 +179,7 @@ async function main() {
     focusEditor: false,
     focusThread: false,
     toolsFor: null,
+    resuming: false, // signing back in with a stored session after a reload
   };
 
   document.title = config.workspace;
@@ -160,12 +190,14 @@ async function main() {
   const loginForm = $('login-form');
   const accountInput = $('login-account');
   const passwordInput = $('login-password');
+  const rememberInput = $('login-remember');
   loginForm.addEventListener('submit', (e) => {
     e.preventDefault();
     const password = passwordInput.value;
     // Do not leave the password sitting in the DOM.
     passwordInput.value = '';
-    features.signIn(accountInput.value, password);
+    ui.resuming = false;
+    features.signIn(accountInput.value, password, { remember: Boolean(rememberInput?.checked) });
   });
 
   // ---------------------------------------------------------------- shell controls
@@ -231,6 +263,8 @@ async function main() {
     ui.view = view;
     if (changed && view === 'activity') features.openActivity();
     if (changed && view === 'later') features.loadSaves();
+    if (changed && view === 'drafts' && ui.draftsTab === 'sent') features.loadSent();
+    if (changed && view === 'drafts' && ui.draftsTab === 'scheduled') scheduled?.refresh().catch(() => {});
     if (view !== 'search') {
       app.classList.remove('search-open');
       if (changed) $('search-input').value = '';
@@ -252,6 +286,13 @@ async function main() {
   });
   $('rail-activity').addEventListener('click', () => setView('activity'));
   $('rail-later').addEventListener('click', () => setView('later'));
+  $('drafts-sent').addEventListener('click', () => {
+    stopEdit();
+    ui.convOpen = false;
+    ui.convFrom = null;
+    setView('drafts');
+    schedule();
+  });
 
   /** Bottom nav (narrow screens): each tab is a top level; sheets close. */
   function selectTab(id) {
@@ -374,7 +415,8 @@ async function main() {
     features.signOut();
     customEmoji?.reset();
   });
-  // Revoke the sidecar token when the page goes away (reload, close).
+  // Revoke the sidecar token when the page goes away (reload, close), unless
+  // it is stored for a reload (ticket mode); Sign out always revokes it.
   window.addEventListener('pagehide', () => features.pageHide());
   window.addEventListener('beforeunload', (e) => {
     if (client.hasUnsent()) e.preventDefault();
@@ -393,7 +435,61 @@ async function main() {
   function wireDialog(dialog) {
     for (const b of dialog.querySelectorAll('[data-close]')) b.addEventListener('click', () => dialog.close());
   }
-  for (const id of ['create-dialog', 'invite-dialog', 'dm-dialog', 'topic-dialog', 'rename-dialog']) wireDialog($(id));
+  for (const id of ['create-dialog', 'invite-dialog', 'dm-dialog', 'topic-dialog', 'rename-dialog', 'schedule-dialog']) wireDialog($(id));
+
+  // ---------------------------------------------------------------- scheduled send
+  const scheduleDialog = createScheduleDialog({
+    dialog: $('schedule-dialog'),
+    form: $('schedule-form'),
+    title: $('schedule-title'),
+    to: $('schedule-to'),
+    textInput: $('schedule-text'),
+    textLabel: $('schedule-text-label'),
+    presets: $('schedule-presets'),
+    when: $('schedule-when'),
+    errorEl: $('schedule-error'),
+    submit: $('schedule-submit'),
+  });
+
+  /** Schedule for later from a composer. Resolves true once queued (the composer then clears). */
+  function scheduleFrom(conv, text, replyTo = null) {
+    if (!conv || !scheduleOn()) return false;
+    const label = convLabel(conv);
+    return scheduleDialog.open({
+      toLabel: `${features.title(conv)}${replyTo ? ' (thread reply)' : ''}`,
+      onSubmit: async ({ sendAt }) => {
+        const r = await scheduled.schedule({ conv: label, text, sendAt, replyTo });
+        if (r.ok) client.toast(`Scheduled for ${describeSendAt(sendAt, Date.now())}.`, 'info');
+        return r;
+      },
+    });
+  }
+
+  function editScheduled(it) {
+    scheduleDialog.open({
+      mode: 'edit',
+      toLabel: `${features.title(it.conv)}${it.replyTo ? ' (thread reply)' : ''}`,
+      text: it.text,
+      sendAt: it.status === 'pending' ? it.sendAt : null,
+      onSubmit: ({ sendAt, text }) => scheduled.edit(it.id, { text, sendAt }),
+    });
+  }
+
+  async function sendScheduledNow(it) {
+    const r = await scheduled.sendNow(it.id);
+    if (!r.ok) client.toast(r.error);
+  }
+
+  async function cancelScheduled(it) {
+    if (!(await confirmDialog('Cancel this scheduled message? It will not be sent.', 'Cancel message'))) return;
+    const r = await scheduled.cancel(it.id);
+    if (!r.ok) client.toast(r.error);
+  }
+
+  async function removeScheduled(it) {
+    const r = await scheduled.remove(it.id);
+    if (!r.ok) client.toast(r.error);
+  }
 
   function confirmDialog(text, okLabel = 'Delete') {
     return new Promise((resolve) => {
@@ -1090,6 +1186,20 @@ async function main() {
     features.jumpTo(label, msgid);
   }
 
+  /** Open a draft from Drafts & sent: its conversation (or thread), composer focused. */
+  function openDraftItem(d) {
+    const from = ui.view;
+    if (!features.openDraft(d)) {
+      client.toast(`You are not in ${features.title(d.conv)}.`);
+      return;
+    }
+    ui.tab = 'messages';
+    showConversation(from);
+    if (d.replyTo) ui.focusThread = true;
+    else ui.focusComposer = true;
+    schedule();
+  }
+
   // Message list: load older history near the top.
   const list = $('message-list');
   list.addEventListener('scroll', () => {
@@ -1157,7 +1267,14 @@ async function main() {
       if (!conv) return false;
       return client.sendMessage(conv.name, text) > 0;
     },
-    onInput: (text) => mainTyping.update(activeConversation(state)?.name || null, null, text),
+    scheduleButton: $('composer-schedule'),
+    onSchedule: (text) => scheduleFrom(activeConversation(state), text),
+    onInput: (text) => {
+      const conv = activeConversation(state);
+      mainTyping.update(conv?.name || null, null, text);
+      // Only once the composer holds this conversation's draft (see restoreDrafts).
+      if (conv && ui.draftKey === conv.key) features.setDraft(conv, text);
+    },
     toolbar: $('composer-toolbar'),
     emoji: composerEmoji,
     onCommand: (parsed) =>
@@ -1175,10 +1292,17 @@ async function main() {
     list: $('thread-mentions'),
     getCandidates: candidates,
     onSend: (text) => features.replyInThread(text) > 0,
+    scheduleButton: $('thread-schedule'),
+    onSchedule: (text) => {
+      const t = side().thread;
+      const conv = t ? state.conversations.get(t.key) || null : null;
+      return scheduleFrom(conv, text, t ? t.root : null);
+    },
     onInput: (text) => {
       const t = side().thread;
       const conv = t && state.conversations.get(t.key);
       threadTyping.update(conv ? conv.name : null, t ? t.root : null, text);
+      if (conv && ui.threadDraftKey === `${t.key}\u001f${t.root}`) features.setDraft(conv, text, t.root);
     },
     toolbar: $('thread-toolbar'),
     emoji: composerEmoji,
@@ -1257,7 +1381,7 @@ async function main() {
 
   function renderLogin() {
     const status = state.connection.status;
-    const busy = ['connecting', 'authenticating', 'registering'].includes(status);
+    const busy = ui.resuming || ['connecting', 'authenticating', 'registering'].includes(status);
     const err = status === 'failed' ? state.connection.error : null;
     $('login-error').hidden = !err;
     setText($('login-error'), err || '');
@@ -1300,6 +1424,7 @@ async function main() {
             h('span', { class: 'hash', 'aria-hidden': 'true' }, '#'),
             h('span', { class: 'name' }, c.name.replace(/^#/, '')),
             isPrivate ? h('span', { class: 'lock', dataset: { testid: 'channel-lock' }, title: 'Private' }, icon('lock', { size: 12 })) : null,
+            draftPencil(c.key !== active && features.hasDraft(c)),
             unreadBadge(c),
           ),
         ),
@@ -1332,6 +1457,7 @@ async function main() {
               },
               h('span', { class: 'group-count', dataset: { testid: 'group-dm-count' }, 'aria-label': `${info.count} people` }, String(info.count)),
               h('span', { class: 'name', dataset: { testid: 'group-dm-label' } }, info.label),
+              draftPencil(d.key !== active && features.hasDraft(d)),
               unreadBadge(d),
             ),
           ),
@@ -1353,6 +1479,7 @@ async function main() {
             },
             h('span', { class: presenceClass(d.name), dataset: { testid: 'dm-presence' }, 'aria-label': userOffline(state, d.name) ? 'offline' : away ? 'away' : 'active' }),
             h('span', { class: 'name' }, d.name),
+            draftPencil(d.key !== active && features.hasDraft(d)),
             unreadBadge(d),
           ),
         ),
@@ -1370,11 +1497,17 @@ async function main() {
     const on = features.enabled;
     $('rail-activity').hidden = !on;
     $('rail-later').hidden = !on;
+    $('home-items').hidden = !on;
+    const nDrafts = side().drafts.length;
+    $('drafts-sent').classList.toggle('active', ui.view === 'drafts');
+    $('drafts-sent').setAttribute('aria-current', ui.view === 'drafts' ? 'page' : 'false');
+    $('drafts-count').hidden = !nDrafts;
+    setText($('drafts-count'), nDrafts ? String(nDrafts) : '');
     $('topbar').hidden = !on;
     $('header-search').hidden = !on;
     $('view-search').hidden = !on;
     $('drawer-search').hidden = !on;
-    $('rail-home').classList.toggle('active', ui.view === 'conversation' && ui.sidebarMode === 'home');
+    $('rail-home').classList.toggle('active', (ui.view === 'conversation' || ui.view === 'drafts') && ui.sidebarMode === 'home');
     $('rail-dms').classList.toggle('active', ui.view === 'conversation' && ui.sidebarMode === 'dms');
     $('rail-activity').classList.toggle('active', ui.view === 'activity');
     $('rail-later').classList.toggle('active', ui.view === 'later');
@@ -1561,6 +1694,7 @@ async function main() {
     $('uploads').hidden = !showList;
     $('composer-attach').hidden = !features.enabled;
     composer.setEnabled(Boolean(conv) && client.isReady());
+    composer.setScheduleAvailable(Boolean(conv) && scheduleOn());
     composer.setPlaceholder(conv ? `Message ${features.title(conv)}` : 'Message');
     $('context-bar').hidden = !(showList && conv.contextView);
     renderUploads(conv);
@@ -1673,6 +1807,7 @@ async function main() {
       client.isReady(), side().status, customEmoji?.rev,
     ].join('|');
     threadComposer.setEnabled(client.isReady() && Boolean(root) && !root.deleted);
+    threadComposer.setScheduleAvailable(Boolean(root) && !root.deleted && scheduleOn());
     if (sig === ui.threadSig) return true;
     const wasThread = ui.threadSig && ui.threadSig.startsWith(`${t.root}|`);
     ui.threadSig = sig;
@@ -1735,7 +1870,7 @@ async function main() {
       ui.viewSig = null;
       return;
     }
-    const titles = { activity: 'Activity', later: 'Later', search: 'Search' };
+    const titles = { activity: 'Activity', later: 'Later', drafts: 'Drafts & sent', search: 'Search' };
     // Group DM labels arrive (or get renamed) after the list: redraw then too.
     const convTitle = (label) => features.title(label);
     const labels = [...side().groupDms.values()].map((g) => `${g.conv}=${g.display_name || ''}`).join(',');
@@ -1766,6 +1901,34 @@ async function main() {
         onDone: (it, done) => features.setSaveDone(it, done),
         onRemove: (it) => features.removeSave(it),
         onMore: () => features.loadSaves({ more: true }),
+      });
+    } else if (ui.view === 'drafts') {
+      const drafts = features.draftList();
+      const s = side().sent;
+      const sig = [
+        'd', labels, ui.draftsTab, side().draftsRev, drafts.map((d) => `${d.key}:${d.ts}`).join(','),
+        s.items.map((i) => i.id).join(','), s.loading, s.error, s.hasMore, s.loaded,
+        scheduled ? scheduled.rev : 0,
+      ].join('|');
+      if (sig === ui.viewSig) return;
+      ui.viewSig = sig;
+      renderDraftsSent(body, { tab: ui.draftsTab, drafts, sent: s, scheduled }, {
+        now,
+        title: convTitle,
+        onTab: (tab) => {
+          ui.draftsTab = tab;
+          if (tab === 'sent') features.loadSent();
+          if (tab === 'scheduled') scheduled?.refresh().catch(() => {});
+          schedule();
+        },
+        onOpen: openDraftItem,
+        onDelete: (d) => features.deleteDraft(d),
+        onJump: (it) => jump(it.conv, it.message.msgid),
+        onMore: () => features.loadSent({ more: true }),
+        onScheduledEdit: editScheduled,
+        onScheduledSendNow: sendScheduledNow,
+        onScheduledCancel: cancelScheduled,
+        onScheduledRemove: removeScheduled,
       });
     } else {
       const s = side().search;
@@ -1909,6 +2072,33 @@ async function main() {
     }
   }
 
+  /**
+   * Put each conversation's draft into the composers: on switching
+   * conversation or thread, and when drafts change from outside the
+   * composer (the sidecar copy merged in, or deleted from Drafts & sent).
+   */
+  function restoreDrafts(conv) {
+    const rev = side().draftsRev;
+    const changed = rev !== ui.draftsRev;
+    ui.draftsRev = rev;
+    const key = conv ? conv.key : null;
+    if (key !== ui.draftKey) {
+      ui.draftKey = key;
+      composer.setValue(conv ? features.draft(conv) : '');
+    } else if (conv && changed && composer.value() !== features.draft(conv)) {
+      composer.setValue(features.draft(conv));
+    }
+    const t = side().thread;
+    const tconv = t ? state.conversations.get(t.key) : null;
+    const tkey = t && tconv ? `${t.key}\u001f${t.root}` : null;
+    if (tkey !== ui.threadDraftKey) {
+      ui.threadDraftKey = tkey;
+      threadComposer.setValue(tkey ? features.draft(tconv, t.root) : '');
+    } else if (tkey && changed && threadComposer.value() !== features.draft(tconv, t.root)) {
+      threadComposer.setValue(features.draft(tconv, t.root));
+    }
+  }
+
   let lastActiveKey = null;
   function render() {
     const signedIn = state.registeredOnce;
@@ -1917,10 +2107,18 @@ async function main() {
     if (!signedIn) {
       // Signed out by any path: drop custom emoji and revoke their blob URLs.
       if (customEmoji && (customEmoji.loaded || customEmoji.size)) customEmoji.reset();
+      // Never show one account's scheduled messages to the next sign-in.
+      if (scheduled && (scheduled.loaded || scheduled.loading)) scheduled.reset();
+      if (scheduleDialog.isOpen()) $('schedule-dialog').close();
       ui.renderedKey = null;
       ui.renderedSig = null;
       ui.threadSig = null;
       ui.viewSig = null;
+      // Never leave one account's draft in the composer for the next sign-in.
+      ui.draftKey = null;
+      ui.threadDraftKey = null;
+      composer.setValue('');
+      threadComposer.setValue('');
       renderLogin();
       if (state.connection.status === 'failed' || state.connection.status === 'idle') {
         if (!accountInput.value && state.self.account) accountInput.value = state.self.account;
@@ -1929,6 +2127,8 @@ async function main() {
       return;
     }
     if (emojiOn()) customEmoji.ensureLoaded();
+    // Learn whether the sidecar has scheduled send (it decides the clock button).
+    if (scheduled && features.enabled && side().status === 'ok') scheduled.ensureLoaded();
     const conv = activeConversation(state);
     if (state.activeKey !== lastActiveKey) {
       // Switching conversations ends an edit and any open toolbar.
@@ -1941,6 +2141,7 @@ async function main() {
         ui.editorInput = null;
       }
     }
+    restoreDrafts(conv);
     renderShell(conv);
     renderRail();
     renderSidebar();
@@ -1952,8 +2153,13 @@ async function main() {
     renderInvites();
     renderStatus();
     setText($('typing-status'), conv ? typingText(typersFor(state.typing, conv.key, null, Date.now())) : '');
-    if (ui.view === 'conversation' && convVisible()) renderConversation(conv);
-    else if (!convVisible()) {
+    if (ui.view === 'conversation' && convVisible()) {
+      renderConversation(conv);
+      if (ui.focusComposer) {
+        ui.focusComposer = false;
+        composer.focus();
+      }
+    } else if (!convVisible()) {
       // Hidden behind the list: draw (and scroll) afresh when the sheet opens.
       ui.renderedKey = null;
       ui.renderedSig = null;
@@ -1979,8 +2185,23 @@ async function main() {
   trackViewport(app, { panes: [list, $('thread-list')] });
 
   setMode('home');
+  // A stored session (ticket mode) signs back in without the password.
+  ui.resuming = features.enabled;
   render();
-  accountInput.focus();
+  if (ui.resuming) {
+    features
+      .resume()
+      .catch(() => false)
+      .then(() => {
+        ui.resuming = false;
+        render();
+        if (!state.registeredOnce && !['connecting', 'authenticating', 'registering'].includes(state.connection.status)) {
+          accountInput.focus();
+        }
+      });
+  } else {
+    accountInput.focus();
+  }
   registerServiceWorker();
   window.__chat = { ready: true }; // e2e probe: app booted (no state or secrets exposed)
 }

@@ -74,6 +74,7 @@ test('sheets: search is a sheet; a result opens the conversation over it', () =>
 test('back from a conversation returns to where it was opened', () => {
   assert.equal(conversationBackView('activity'), 'activity');
   assert.equal(conversationBackView('later'), 'later');
+  assert.equal(conversationBackView('drafts'), 'drafts');
   assert.equal(conversationBackView('search'), 'search');
   assert.equal(conversationBackView('list'), 'conversation');
   assert.equal(conversationBackView('conversation'), 'conversation');

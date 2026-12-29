@@ -1,6 +1,12 @@
 // Sidecar-backed features layered on the IRC controller: DM history,
 // threads, reactions, unread state, Activity, search, files, edits and
-// deletes, pins, saves, Web Push, and group DMs.
+// deletes, pins, saves, Web Push, group DMs, and composer drafts with the
+// Drafts & sent view.
+//
+// Drafts (core/drafts.js) are written to Web Storage at once, per account,
+// and sent to the sidecar (PUT/DELETE /v1/drafts) after DRAFT_SYNC_MS of
+// quiet. On each sidecar session start, GET /v1/drafts is merged in and any
+// change the sidecar has not stored yet is sent again.
 //
 // Group DMs are private (+i) channels named `#gdm-<id>` with sidecar
 // metadata (GET /v1/group-dms). GET /v1/channels hides them, so their
@@ -12,8 +18,8 @@
 // with the sidecar down, every feature degrades to the plain shell.
 //
 // Injected: client, api, timers {setTimeout, clearTimeout}, now(), location,
-// isVisible(), createObjectURL/revokeObjectURL, and push (core/push.js, or
-// null for no Web Push). No DOM.
+// isVisible(), createObjectURL/revokeObjectURL, push (core/push.js, or
+// null for no Web Push), and storage (Web Storage for drafts, or null). No DOM.
 
 import { errorText, INGEST_RETRY_MS } from './api.js';
 import { casefold, isChannelName } from './irc.js';
@@ -30,6 +36,7 @@ import {
 } from './meta.js';
 import { oldestMsgid } from './messages.js';
 import { activeConversation, getConversation } from './state.js';
+import { byteLength, createDraftStore, DRAFT_SYNC_MS, draftKey, MAX_DRAFT_BYTES } from './drafts.js';
 import { createBlobCache, fileMessageUrl, uploadName } from './files.js';
 import { isSearchable } from './search.js';
 
@@ -41,6 +48,7 @@ export const DM_PAGE = 50;
 export const SEARCH_PAGE = 20;
 export const ACTIVITY_PAGE = 30;
 export const SAVES_PAGE = 30;
+export const SENT_PAGE = 30;
 export const RECONCILE_TAGS = 200;
 export const THREAD_LIMIT = 200;
 export const CONTEXT_LIMIT = 25;
@@ -61,6 +69,7 @@ export function createFeatures({
   revokeObjectURL = (u) => URL.revokeObjectURL(u),
   logger = null,
   push = null,
+  storage = null,
 }) {
   const state = client.state;
   const config = client.config;
@@ -69,8 +78,10 @@ export function createFeatures({
   let session = 0; // bumps on stop(): late async results of an old session are dropped
   let running = false;
   let savesGen = 0; // a newer load or a local change drops an older list response
+  let sentGen = 0;
   const listGen = { files: 0, pins: 0 };
   let hasCreds = false;
+  let resumeSeq = 0; // bumps on signIn/signOut: a late resume() result is dropped
   let visible = isVisible();
   let lastActive = null;
   let pollTimer = null;
@@ -86,6 +97,9 @@ export function createFeatures({
   const readTimers = new Map();
   const memberWaits = new Map();
   const fileIndex = new Map();
+  const drafts = createDraftStore({ storage, now });
+  const draftTimers = new Map(); // draft key -> debounce timer
+  const draftChains = new Map(); // draft key -> last sync promise (one request at a time per key)
 
   const blobs = createBlobCache({
     fetchBlob: (id) => api.fileBlob(id),
@@ -150,6 +164,10 @@ export function createFeatures({
     retryTimer = clearTimer(retryTimer);
     for (const t of readTimers.values()) timers.clearTimeout(t);
     readTimers.clear();
+    // Unsent drafts stay dirty in storage and go out on the next session start.
+    for (const t of draftTimers.values()) timers.clearTimeout(t);
+    draftTimers.clear();
+    draftChains.clear();
     memberWaits.clear();
     channelsFetch = null;
     groupDmsFetch = null;
@@ -182,6 +200,9 @@ export function createFeatures({
     try {
       if (!api.hasToken()) await api.login();
       if (gen !== session) return;
+      // Ticket mode: the password is gone from the API client; drop it from
+      // the IRC client too and reconnect with fresh tickets instead.
+      if (api.ticketMode) client.useTickets(() => api.ircTicket());
       await loadInitial(gen);
       if (gen !== session) return;
       mutate((s) => {
@@ -190,6 +211,8 @@ export function createFeatures({
       });
       schedulePoll();
       scheduleReconcile();
+      // Drafts changed while the sidecar was away (or before a reload) go out now.
+      for (const key of drafts.dirtyKeys()) syncDraft(key);
       // Channels whose history arrived before the API session was up.
       for (const c of state.conversations.values()) {
         if (c.type === 'channel' && c.joined && c.log.items.length) onSelfJoin({ channel: c.name });
@@ -209,13 +232,16 @@ export function createFeatures({
   }
 
   async function loadInitial(gen) {
-    const [people, dms, channels, gdms] = await Promise.all([
+    const [people, dms, channels, gdms, serverDrafts] = await Promise.all([
       api.people(),
       api.dms(),
       api.channels(),
       listGroupDms(),
+      fetchDrafts(),
     ]);
     if (gen !== session) return;
+    if (serverDrafts) drafts.merge(serverDrafts);
+    publishDrafts();
     mutate((s) => {
       s.side.people = (people?.people || []).slice();
       s.side.members = new Set((channels?.channels || []).map(casefold));
@@ -445,6 +471,85 @@ export function createFeatures({
     return p;
   }
 
+  // ---------------------------------------------------------------- drafts
+
+  /** The caller's drafts from the sidecar, or null (an older sidecar answers 404). */
+  async function fetchDrafts() {
+    try {
+      const data = await api.drafts();
+      return Array.isArray(data?.drafts) ? data.drafts : null;
+    } catch (e) {
+      log('drafts fetch failed', e && e.status);
+      if (e && (e.status === 0 || e.status >= 500)) throw e;
+      return null;
+    }
+  }
+
+  function publishDrafts() {
+    mutate((s) => {
+      s.side.drafts = drafts.list();
+      s.side.draftsRev += 1;
+    });
+  }
+
+  /** Sidecar label (`#chan` / `@peer`) for a conversation object or name. */
+  function labelOf(convOrName) {
+    if (!convOrName) return null;
+    if (typeof convOrName === 'object') return convLabel(convOrName);
+    const name = String(convOrName);
+    if (name.startsWith('#')) return casefold(name);
+    if (name.startsWith('@')) return `@${casefold(name.slice(1))}`;
+    const conv = getConversation(state, name);
+    return conv ? convLabel(conv) : `@${casefold(name)}`;
+  }
+
+  function scheduleDraftSync(key, delay = DRAFT_SYNC_MS) {
+    const old = draftTimers.get(key);
+    if (old !== undefined) timers.clearTimeout(old);
+    draftTimers.set(
+      key,
+      timers.setTimeout(() => {
+        draftTimers.delete(key);
+        syncDraft(key);
+      }, delay),
+    );
+  }
+
+  /** Send one draft key's current state to the sidecar, after any request still in flight for it. */
+  function syncDraft(key) {
+    const prev = draftChains.get(key) || Promise.resolve();
+    const p = prev.then(() => sendDraft(key));
+    draftChains.set(key, p);
+    p.finally(() => {
+      if (draftChains.get(key) === p) draftChains.delete(key);
+    });
+    return p;
+  }
+
+  async function sendDraft(key) {
+    if (!ok()) return false; // stays dirty; sent on the next session start
+    const e = drafts.entry(key);
+    if (!e || !e.dirty) return true;
+    const text = e.text;
+    // Too long for the sidecar: kept in this browser only.
+    if (text && byteLength(text) > MAX_DRAFT_BYTES) return false;
+    const gen = session;
+    const acct = drafts.account;
+    try {
+      if (text) await api.putDraft(e.conv, text, e.replyTo);
+      else await api.deleteDraft(e.conv, e.replyTo);
+      if (gen !== session || drafts.account !== acct) return false;
+      drafts.synced(key, text);
+      return true;
+    } catch (err) {
+      if (gen !== session) return false;
+      log('draft sync failed', err && err.status);
+      // 4xx: this sidecar will not take it (too many, or no drafts route). Keep it local.
+      if (!err || err.status === 0 || err.status >= 500 || err.status === 401) handleError(err, 'draft');
+      return false;
+    }
+  }
+
   // ---------------------------------------------------------------- client events
 
   client.subscribe((_s, ev) => {
@@ -455,6 +560,10 @@ export function createFeatures({
           break;
         case 'ready':
           if (enabled && hasCreds) start();
+          break;
+        case 'ticketRejected':
+          // The stored session cannot sign in to IRC any more: revoke and forget it.
+          if (enabled) api.logout();
           break;
         case 'incoming':
           onIncoming(ev);
@@ -891,21 +1000,59 @@ export function createFeatures({
     client,
     state,
 
-    /** Sign in to IRC, keeping the password for the sidecar session in memory. */
-    signIn(account, password) {
+    /**
+     * Sign in to IRC with the password, holding it in memory for the sidecar
+     * login. If the sidecar mints IRC tickets, the password is dropped once
+     * that login answers and only the bearer token is stored: sessionStorage,
+     * or localStorage with `remember` ("Stay signed in").
+     */
+    signIn(account, password, { remember = false } = {}) {
+      resumeSeq += 1; // a resume still in flight must not override this
       const started = client.signIn(account, password);
+      if (started) {
+        drafts.load(String(account).trim());
+        publishDrafts();
+      }
       if (started && enabled) {
-        api.setCredentials(account, password);
+        api.setCredentials(account, password, { remember });
         hasCreds = true;
       }
       return started;
     },
 
+    /**
+     * After a reload: sign back in with the stored token and a fresh IRC
+     * ticket. Resolves true when IRC sign-in started, false when there is no
+     * usable stored session (show the login form).
+     */
+    async resume() {
+      if (!enabled) return false;
+      const mine = ++resumeSeq;
+      let r = null;
+      try {
+        r = await api.resume();
+      } catch (e) {
+        log('resume failed', e && e.status);
+        return false;
+      }
+      if (mine !== resumeSeq || !r) return false;
+      const started = client.signIn(r.account, r.ticket, { refresh: () => api.ircTicket() });
+      if (started) {
+        hasCreds = true;
+        drafts.load(r.account);
+        publishDrafts();
+      }
+      return started;
+    },
+
     signOut() {
-      const had = running || hasCreds;
+      resumeSeq += 1;
+      const had = running || hasCreds || (enabled && api.hasToken());
       const pushed = Boolean(push && state.side.push === 'on');
       stop();
       hasCreds = false;
+      // Drafts the sidecar holds leave this browser; unsent ones wait for the next sign-in.
+      drafts.forgetSynced();
       mutate((s) => {
         s.side.push = null;
       });
@@ -913,6 +1060,8 @@ export function createFeatures({
         // Drop this browser's push subscription with the old token before it
         // is revoked, so a shared device stops getting this account's pushes.
         api.logout(pushed ? { before: (via) => push.disable({ via }) } : undefined);
+      } else if (enabled) {
+        api.logout(); // clears any stored session; revokes it if there is one
       }
       client.signOut();
     },
@@ -950,9 +1099,13 @@ export function createFeatures({
       return Boolean(client.openDm(p.name));
     },
 
-    /** The page is going away: revoke the token without waiting. */
+    /**
+     * The page is going away. Password mode: revoke the token without
+     * waiting. Ticket mode keeps it (it is stored so a reload can resume);
+     * Sign out revokes it.
+     */
     pageHide() {
-      if (enabled && api.hasToken()) api.logout({ keepalive: true });
+      if (enabled && api.hasToken() && !api.persistent) api.logout({ keepalive: true });
     },
 
     setVisible(v) {
@@ -1266,6 +1419,95 @@ export function createFeatures({
     },
 
     // ---- unread
+    // ---- drafts and sent
+    /** Draft text for a conversation (object or name) and optional thread root, or ''. */
+    draft(convOrName, replyTo = null) {
+      const label = labelOf(convOrName);
+      return label ? drafts.text(label, replyTo) : '';
+    },
+
+    /** Whether the main composer of a conversation has a draft (the sidebar pencil). */
+    hasDraft(convOrName) {
+      return Boolean(features.draft(convOrName));
+    },
+
+    /**
+     * The composer text changed: store it now, send it to the sidecar after
+     * DRAFT_SYNC_MS of quiet. '' (after a send, or erased) deletes the draft.
+     */
+    setDraft(convOrName, text, replyTo = null) {
+      const label = labelOf(convOrName);
+      if (!label || !drafts.account) return false;
+      const r = drafts.set(label, replyTo, text);
+      if (!r.changed) return false;
+      // Re-render only when a draft appears or goes away (the pencil), not per keystroke.
+      if (r.had !== r.has) publishDrafts();
+      if (enabled) scheduleDraftSync(r.key);
+      return true;
+    },
+
+    /** Non-empty drafts, most recently changed first: {key, conv, replyTo, text, ts}. */
+    draftList: () => drafts.list(),
+
+    /** Delete a draft from the Drafts list (DELETE /v1/drafts at once). */
+    async deleteDraft(item) {
+      if (!item || !drafts.account) return false;
+      const r = drafts.set(item.conv, item.replyTo || null, '');
+      if (!r.changed) return false;
+      publishDrafts();
+      const t = draftTimers.get(r.key);
+      if (t !== undefined) timers.clearTimeout(t);
+      draftTimers.delete(r.key);
+      if (enabled) await syncDraft(r.key);
+      return true;
+    },
+
+    /** Open a draft's conversation (and thread). False when it cannot be opened yet. */
+    openDraft(item) {
+      if (!item || !features.openConversation(item.conv)) return false;
+      if (item.replyTo) {
+        const p = parseConvLabel(item.conv);
+        const conv = p && state.conversations.get(p.key);
+        if (conv) features.openThread(conv.name, item.replyTo);
+      }
+      return true;
+    },
+
+    /** Send every unsynced draft now (tests, and before the page goes away). */
+    flushDrafts() {
+      for (const t of draftTimers.values()) timers.clearTimeout(t);
+      draftTimers.clear();
+      return Promise.all(drafts.dirtyKeys().map((k) => syncDraft(k)));
+    },
+
+    /** GET /v1/sent: the caller's own recent messages, newest first. */
+    async loadSent({ more = false } = {}) {
+      if (!ok()) return;
+      const cur = state.side.sent;
+      const before = more && cur.items.length ? cur.items[cur.items.length - 1].id : undefined;
+      const gen = session;
+      const mine = ++sentGen;
+      mutate((s) => {
+        s.side.sent.loading = true;
+        s.side.sent.error = null;
+      });
+      try {
+        const data = await api.sent({ before, limit: SENT_PAGE });
+        if (gen !== session || mine !== sentGen) return;
+        mutate((s) => {
+          const items = data?.sent || [];
+          s.side.sent = { key: null, items: more ? [...s.side.sent.items, ...items] : items, hasMore: Boolean(data?.has_more), loading: false, error: null, loaded: true };
+        });
+      } catch (e) {
+        if (gen !== session || mine !== sentGen) return;
+        mutate((s) => {
+          s.side.sent.loading = false;
+          s.side.sent.error = errorText(e);
+        });
+        handleError(e, 'sent');
+      }
+    },
+
     async markUnread(convName, msg) {
       const conv = getConversation(state, convName);
       if (!conv || !msg?.msgid || !needApi()) return false;
@@ -1506,7 +1748,7 @@ export function createFeatures({
 
   // Actions taken while the sidecar session is still opening wait for it.
   for (const name of ['openThread', 'setPinned', 'saveForLater', 'loadSaves', 'setSaveDone', 'removeSave',
-    'markUnread', 'loadActivity', 'search', 'jumpTo', 'uploadFiles', 'deleteFile', 'setTab']) {
+    'loadSent', 'markUnread', 'loadActivity', 'search', 'jumpTo', 'uploadFiles', 'deleteFile', 'setTab']) {
     const fn = features[name];
     features[name] = (...args) => {
       if (!starting || ok()) return fn.apply(features, args);
@@ -1528,6 +1770,8 @@ export function createFeatures({
       waitMember,
       fileIndex,
       blobs,
+      drafts,
+      draftKey,
       side,
     },
   });

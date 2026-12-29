@@ -329,6 +329,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     crate::push::migrate(conn)?;
     crate::group_dms::migrate(conn)?;
     crate::emoji::migrate(conn)?;
+    crate::drafts::migrate(conn)?;
+    crate::scheduled::migrate(conn)?;
+    sessions_migrate(conn)?;
     Ok(())
 }
 
@@ -382,6 +385,106 @@ fn reroot_threads(conn: &Connection) -> Result<()> {
             return Ok(());
         }
     }
+}
+
+// ---------------------------------------------------------------- sessions
+
+/// Bearer sessions kept across restarts (`persist_sessions`). Only the
+/// SHA-256 of each token is stored (`auth::token_hash`), never the token.
+fn sessions_migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sessions (
+             token_hash TEXT PRIMARY KEY,
+             account TEXT NOT NULL,
+             expires_at INTEGER NOT NULL,
+             ttl_secs INTEGER NOT NULL,
+             created_at INTEGER NOT NULL
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS sessions_expires ON sessions (expires_at);",
+    )?;
+    Ok(())
+}
+
+/// One stored session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRow {
+    pub token_hash: String,
+    pub account: String,
+    pub expires_at: u64,
+    pub ttl_secs: u64,
+}
+
+pub fn session_insert(
+    conn: &Connection,
+    token_hash: &str,
+    account: &str,
+    expires_at: u64,
+    ttl_secs: u64,
+    now: u64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO sessions (token_hash, account, expires_at, ttl_secs, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            token_hash,
+            account,
+            expires_at as i64,
+            ttl_secs as i64,
+            now as i64
+        ],
+    )?;
+    Ok(())
+}
+
+/// Move a session's expiry (sliding renewal). No-op for a deleted session.
+pub fn session_touch(conn: &Connection, token_hash: &str, expires_at: u64) -> Result<()> {
+    conn.execute(
+        "UPDATE sessions SET expires_at = ?2 WHERE token_hash = ?1",
+        params![token_hash, expires_at as i64],
+    )?;
+    Ok(())
+}
+
+pub fn session_delete(conn: &Connection, token_hash: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM sessions WHERE token_hash = ?1",
+        params![token_hash],
+    )?;
+    Ok(())
+}
+
+/// Drop sessions that expired at or before `now`.
+pub fn sessions_prune(conn: &Connection, now: u64) -> Result<()> {
+    conn.execute(
+        "DELETE FROM sessions WHERE expires_at <= ?1",
+        params![now as i64],
+    )?;
+    Ok(())
+}
+
+/// Drop every stored session (persistence turned off).
+pub fn sessions_clear(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM sessions", [])?;
+    Ok(())
+}
+
+/// Live sessions, latest expiry first, at most `limit`.
+pub fn sessions_load(conn: &Connection, now: u64, limit: usize) -> Result<Vec<SessionRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT token_hash, account, expires_at, ttl_secs FROM sessions
+          WHERE expires_at > ?1 ORDER BY expires_at DESC LIMIT ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![now as i64, limit as i64], |r| {
+            Ok(SessionRow {
+                token_hash: r.get(0)?,
+                account: r.get(1)?,
+                expires_at: r.get::<_, i64>(2)?.max(0) as u64,
+                ttl_secs: r.get::<_, i64>(3)?.max(0) as u64,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 // ---------------------------------------------------------------- ingest state
@@ -982,6 +1085,39 @@ mod tests {
             .unwrap();
         drop(conn);
         assert!(open(&path).is_ok());
+    }
+
+    #[test]
+    fn sessions_table_is_idempotent_and_prunes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.sqlite3");
+        drop(open(&path).unwrap());
+        let conn = open(&path).unwrap(); // second migrate is a no-op
+        assert!(has_column(&conn, "sessions", "token_hash").unwrap());
+        let h = |c: char| c.to_string().repeat(64);
+        session_insert(&conn, &h('a'), "alice", 100, 50, 10).unwrap();
+        session_insert(&conn, &h('b'), "bob", 200, 50, 10).unwrap();
+        session_insert(&conn, &h('c'), "carol", 300, 50, 10).unwrap();
+        let rows = sessions_load(&conn, 150, 10).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.account.as_str()).collect::<Vec<_>>(),
+            ["carol", "bob"],
+            "live only, latest expiry first"
+        );
+        assert_eq!(sessions_load(&conn, 0, 1).unwrap().len(), 1, "limit");
+        session_touch(&conn, &h('a'), 400).unwrap();
+        session_touch(&conn, &h('z'), 400).unwrap(); // unknown: no-op
+        sessions_prune(&conn, 250).unwrap();
+        let left: Vec<String> = sessions_load(&conn, 0, 10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.account)
+            .collect();
+        assert_eq!(left, ["alice", "carol"]);
+        session_delete(&conn, &h('c')).unwrap();
+        assert_eq!(sessions_load(&conn, 0, 10).unwrap().len(), 1);
+        sessions_clear(&conn).unwrap();
+        assert!(sessions_load(&conn, 0, 10).unwrap().is_empty());
     }
 
     #[test]

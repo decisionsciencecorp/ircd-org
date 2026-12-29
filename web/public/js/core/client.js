@@ -7,6 +7,9 @@
 //
 // Credentials live only in this closure. They are never put in `state`,
 // never written to storage, and are dropped on sign-out or auth failure.
+// With IRC session tickets (useTickets, or signIn with `refresh`) the SASL
+// secret is a short-lived ticket: it is dropped once sent, and every
+// reconnect asks `refresh()` for a fresh one, so no password is kept.
 
 import { applyAck, chooseCaps, createCapLsCollector, saslSupportsPlain, WANTED_CAPS } from './caps.js';
 import { credentialsAllowed, normalizeConfig, resolveIrcUrl } from './config.js';
@@ -59,6 +62,7 @@ export const MESSAGES = {
   insecure:
     'This page is not using an encrypted connection, so sign-in was blocked to keep your password private.',
   authFailed: 'Sign-in failed. Check your account name and password.',
+  sessionEnded: 'Your saved sign-in has ended. Sign in again.',
   tlsRequired: 'Sign-in failed. The server requires an encrypted connection.',
   noSasl: 'Sign-in failed. The server does not offer password sign-in.',
   unreachable: 'Could not reach the chat server. Try again in a moment.',
@@ -109,10 +113,13 @@ export function createClient({
   const memory = createChannelMemory(storage);
 
   // Session (closure-only) data.
-  let creds = null; // {account, password}
+  // {account, password, refresh, ticket}: `password` is the SASL secret (the
+  // password, or a ticket when `ticket`); `refresh` mints the next ticket.
+  let creds = null;
+  let usedTicket = false; // the SASL attempt in flight sent a ticket
   let socket = null;
   let open = false;
-  let phase = 'idle'; // idle | connecting | cap | capreq | sasl | registering | ready
+  let phase = 'idle'; // idle | refreshing | connecting | cap | capreq | sasl | registering | ready
   let enabled = new Set();
   let capCollector = createCapLsCollector();
   let capRetry = 0;
@@ -223,6 +230,10 @@ export function createClient({
 
   function connect() {
     reconnectTimer = null;
+    if (creds && creds.refresh && !creds.password) {
+      refreshThenConnect(creds);
+      return;
+    }
     dropSocket();
     phase = 'connecting';
     enabled = new Set();
@@ -333,10 +344,49 @@ export function createClient({
         .filter((c) => c.type === 'channel' && c.joined)
         .map((c) => c.name);
     }
+    scheduleReconnect();
+  }
+
+  function scheduleReconnect() {
     const delay = backoffDelay(reconnectAttempt, random);
     reconnectAttempt += 1;
     dispatch({ type: 'connection', status: 'reconnecting', error: lastError, retryInMs: delay });
     reconnectTimer = timers.setTimeout(connect, delay);
+  }
+
+  /** Ticket mode: get a fresh ticket, then connect. */
+  function refreshThenConnect(c) {
+    dropSocket();
+    phase = 'refreshing';
+    Promise.resolve()
+      .then(() => c.refresh())
+      .then(
+        (ticket) => {
+          if (creds !== c || intentionalClose || phase !== 'refreshing') return;
+          phase = 'idle';
+          if (typeof ticket !== 'string' || !ticket) {
+            lastError = MESSAGES.unreachable;
+            scheduleReconnect();
+            return;
+          }
+          c.password = ticket;
+          c.ticket = true;
+          connect();
+        },
+        (e) => {
+          if (creds !== c || intentionalClose || phase !== 'refreshing') return;
+          phase = 'idle';
+          const status = e && e.status;
+          if (status === 401 || status === 404 || status === 409) {
+            // The sidecar session is gone: no way to sign in without the password.
+            emit({ type: 'ticketRejected' });
+            fail(MESSAGES.sessionEnded);
+            return;
+          }
+          lastError = MESSAGES.unreachable;
+          scheduleReconnect();
+        },
+      );
   }
 
   // ------------------------------------------------------------ registration
@@ -392,9 +442,15 @@ export function createClient({
   }
 
   function onAuthenticate(msg) {
-    if (phase !== 'sasl' || msg.params[0] !== '+' || !creds) return;
+    if (phase !== 'sasl' || msg.params[0] !== '+' || !creds || !creds.password) return;
     for (const chunk of authenticateChunks(plainPayload(creds.account, creds.password))) {
       sendLine(`AUTHENTICATE ${chunk}`);
+    }
+    usedTicket = Boolean(creds.ticket);
+    // With tickets, nothing is reused: the next connect asks for a fresh one.
+    if (creds.refresh) {
+      creds.password = null;
+      creds.ticket = false;
     }
   }
 
@@ -631,7 +687,15 @@ export function createClient({
 
     if (SASL_FAILURE_NUMERICS.has(msg.command) && phase === 'sasl') {
       const detail = (p[p.length - 1] || '').toLowerCase();
-      fatal(detail.includes('tls') ? MESSAGES.tlsRequired : MESSAGES.authFailed);
+      if (detail.includes('tls')) {
+        fatal(MESSAGES.tlsRequired);
+      } else if (usedTicket) {
+        // A ticket was refused (expired, or the daemon's secret differs).
+        emit({ type: 'ticketRejected' });
+        fatal(MESSAGES.sessionEnded);
+      } else {
+        fatal(MESSAGES.authFailed);
+      }
       return;
     }
 
@@ -877,8 +941,12 @@ export function createClient({
       return () => listeners.delete(fn);
     },
 
-    /** Start a sign-in. Returns false (and sets an error) when blocked up front. */
-    signIn(account, password) {
+    /**
+     * Start a sign-in. Returns false (and sets an error) when blocked up front.
+     * With `refresh` (an async function returning a fresh IRC ticket),
+     * `password` is a session ticket and every reconnect gets a new one.
+     */
+    signIn(account, password, { refresh = null } = {}) {
       const acct = String(account || '').trim();
       if (!acct || !password) {
         dispatch({ type: 'connection', status: 'failed', error: 'Enter your account name and password.' });
@@ -898,7 +966,13 @@ export function createClient({
       clearTimers();
       dropSocket();
       dispatch({ type: 'reset' });
-      creds = { account: acct, password: String(password) };
+      creds = {
+        account: acct,
+        password: String(password),
+        refresh: typeof refresh === 'function' ? refresh : null,
+        ticket: typeof refresh === 'function',
+      };
+      usedTicket = false;
       intentionalClose = false;
       reconnectAttempt = 0;
       awayIntent = null;
@@ -929,6 +1003,31 @@ export function createClient({
     /** True while credentials are held in memory (for tests and diagnostics). */
     hasCredentials() {
       return creds !== null;
+    },
+
+    /** True while the account password itself is held (not a ticket). */
+    hasPassword() {
+      return Boolean(creds && creds.password && !creds.ticket);
+    },
+
+    /**
+     * Switch to IRC session tickets: drop the password and use `refresh()`
+     * (an async function returning a fresh ticket) before every reconnect.
+     * If SASL is still under way, the password goes once it has been sent.
+     */
+    useTickets(refresh) {
+      if (!creds || typeof refresh !== 'function') return false;
+      creds.refresh = refresh;
+      if (!['connecting', 'cap', 'capreq', 'sasl'].includes(phase)) {
+        creds.password = null;
+        creds.ticket = false;
+      }
+      return true;
+    },
+
+    /** True when reconnects sign in with IRC session tickets. */
+    usesTickets() {
+      return Boolean(creds && creds.refresh);
     },
 
     caps() {

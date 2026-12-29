@@ -1,8 +1,9 @@
-// Lists for the sidecar views: Activity, Later, search results, and the
-// Files and Pins tabs. Text only via text nodes.
+// Lists for the sidecar views: Activity, Later, Drafts & sent, search
+// results, and the Files and Pins tabs. Text only via text nodes.
 
 import { formatSize } from '../core/files.js';
 import { dayLabel, formatFull, formatTime } from '../core/format.js';
+import { describeSendAt } from '../core/scheduled.js';
 import { casefold } from '../core/irc.js';
 import { lineText, nickFromPrefix } from '../core/meta.js';
 import { convDisplay, highlightSegments } from '../core/search.js';
@@ -126,6 +127,235 @@ export function renderSaves(container, list, { now, onJump, onDone, onRemove, on
     ul,
     moreButton(list, 'saves-more', onMore) || '',
   );
+}
+
+// ---------------------------------------------------------------- drafts & sent
+
+/** Sub-tabs of the Drafts & sent view, in order. */
+export const DRAFTS_TABS = Object.freeze([
+  Object.freeze({ id: 'drafts', label: 'Drafts' }),
+  Object.freeze({ id: 'scheduled', label: 'Scheduled' }),
+  Object.freeze({ id: 'sent', label: 'Sent' }),
+]);
+
+const DRAFT_PREVIEW = 200;
+
+/** The sidebar's "has a draft" pencil, or null. */
+export function draftPencil(on) {
+  if (!on) return null;
+  return h('span', { class: 'draft-pencil', title: 'Draft', 'aria-label': 'Draft', role: 'img', dataset: { testid: 'draft-pencil' } }, icon('edit', { size: 14 }));
+}
+
+function draftPreview(text) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  return t.length > DRAFT_PREVIEW ? `${t.slice(0, DRAFT_PREVIEW - 1)}…` : t;
+}
+
+function renderDraftItems(drafts, { now, title, onOpen, onDelete }) {
+  if (!drafts.length) {
+    return h('p', { class: 'list-status muted', dataset: { testid: 'drafts-empty' } }, 'No drafts. Anything you leave unsent in a composer is kept here.');
+  }
+  const ul = h('ul', { class: 'view-list', dataset: { testid: 'drafts-list' } });
+  for (const d of drafts) {
+    ul.appendChild(
+      h(
+        'li',
+        { class: 'view-item draft-item', dataset: { testid: 'draft-item', conv: d.conv, replyTo: d.replyTo || '' } },
+        h(
+          'button',
+          { type: 'button', class: 'view-item-main draft-open', dataset: { testid: 'draft-open' }, onclick: () => onOpen(d) },
+          h('span', { class: 'view-item-title' }, 'To ', h('strong', {}, title(d.conv)), d.replyTo ? ' (thread reply)' : ''),
+          h('span', { class: 'view-item-text', dataset: { testid: 'draft-text' } }, draftPreview(d.text)),
+        ),
+        when(d.ts, now),
+        h(
+          'button',
+          { type: 'button', class: 'icon-btn', title: 'Delete draft', 'aria-label': 'Delete draft', dataset: { testid: 'draft-delete' }, onclick: () => onDelete(d) },
+          icon('trash', { size: 16 }),
+        ),
+      ),
+    );
+  }
+  return ul;
+}
+
+function renderSentItems(sent, { now, title, onJump, onMore }) {
+  const ul = h('ul', { class: 'view-list', dataset: { testid: 'sent-list' } });
+  for (const it of sent.items) {
+    const m = it.message || {};
+    ul.appendChild(
+      h(
+        'li',
+        {},
+        h(
+          'button',
+          { type: 'button', class: 'view-item sent-item', dataset: { testid: 'sent-item', msgid: m.msgid || '', conv: it.conv }, onclick: () => onJump(it) },
+          h(
+            'span',
+            { class: 'view-item-main' },
+            h('span', { class: 'view-item-title' }, 'To ', h('strong', {}, title(it.conv)), m.reply_to ? ' (thread reply)' : ''),
+            h('span', { class: 'view-item-text', dataset: { testid: 'sent-text' } }, preview(m)),
+          ),
+          when(m.ts, now),
+        ),
+      ),
+    );
+  }
+  const frag = document.createDocumentFragment();
+  for (const n of [status(sent, { empty: 'Nothing sent yet.', testid: 'sent' }), ul, moreButton(sent, 'sent-more', onMore)]) {
+    if (n) frag.appendChild(n);
+  }
+  return frag;
+}
+
+const SCHEDULED_STATUS = {
+  pending: 'Scheduled',
+  sent: 'Sent',
+  failed: 'Not sent',
+  canceled: 'Canceled',
+};
+
+function scheduledWhen(it, now) {
+  if (it.status === 'pending') {
+    if (it.sending) return 'Sending now…';
+    return it.sendAt !== null ? `Sends ${describeSendAt(it.sendAt, now)}` : 'Scheduled';
+  }
+  if (it.status === 'sent') {
+    const at = it.sentAt ?? it.sendAt;
+    return at !== null ? `Sent ${describeSendAt(at, now)}` : 'Sent';
+  }
+  if (it.status === 'failed') return 'Not sent';
+  return 'Canceled';
+}
+
+function smallButton(testid, label, onclick, { danger = false, title = null } = {}) {
+  return h(
+    'button',
+    { type: 'button', class: danger ? 'btn btn-small btn-danger' : 'btn btn-small', title: title || label, dataset: { testid }, onclick },
+    label,
+  );
+}
+
+/**
+ * The Scheduled tab. `sched` is the core/scheduled.js store (or a plain
+ * {available, loaded, loading, error, items}). Pending rows can be edited,
+ * sent now, or canceled; failed rows rescheduled, sent now, or removed;
+ * sent and canceled rows removed.
+ */
+export function renderScheduledItems(sched, { now, title = convDisplay, onEdit, onSendNow, onCancel, onRemove }) {
+  // No store (no sidecar): the plain empty state.
+  const s = sched || { available: null, loaded: true, loading: false, error: null, items: [] };
+  if (s.available === false) {
+    return h(
+      'div',
+      { class: 'list-status muted', dataset: { testid: 'scheduled-off' } },
+      h('p', {}, 'Scheduled send is not set up on this server.'),
+    );
+  }
+  const items = s.items || [];
+  if (!items.length) {
+    if (s.error) return h('p', { class: 'list-status error', role: 'alert', dataset: { testid: 'scheduled-error' } }, s.error);
+    if (!s.loaded) return h('p', { class: 'list-status muted', dataset: { testid: 'scheduled-loading' } }, 'Loading…');
+    return h(
+      'div',
+      { class: 'list-status muted', dataset: { testid: 'scheduled-empty' } },
+      h('p', {}, 'No scheduled messages.'),
+      h('p', {}, 'Use the clock beside Send to schedule a message for later.'),
+    );
+  }
+  const ul = h('ul', { class: 'view-list', dataset: { testid: 'scheduled-list' } });
+  for (const it of items) {
+    const actions = [];
+    if (it.status === 'pending' && !it.sending) {
+      actions.push(
+        smallButton('scheduled-edit', 'Edit', () => onEdit(it), { title: 'Edit text or time' }),
+        smallButton('scheduled-send-now', 'Send now', () => onSendNow(it)),
+        smallButton('scheduled-cancel', 'Cancel', () => onCancel(it), { title: 'Cancel this message' }),
+      );
+    } else if (it.status === 'failed') {
+      actions.push(
+        smallButton('scheduled-edit', 'Reschedule', () => onEdit(it)),
+        smallButton('scheduled-send-now', 'Send now', () => onSendNow(it)),
+        smallButton('scheduled-remove', 'Remove', () => onRemove(it)),
+      );
+    } else if (it.status === 'sent' || it.status === 'canceled') {
+      actions.push(smallButton('scheduled-remove', 'Remove', () => onRemove(it)));
+    }
+    ul.appendChild(
+      h(
+        'li',
+        {
+          class: `view-item scheduled-item status-${it.status}`,
+          dataset: { testid: 'scheduled-item', id: String(it.id), status: it.status, conv: it.conv },
+        },
+        h('span', { class: 'view-item-icon', title: SCHEDULED_STATUS[it.status] || '' }, icon('clock', { size: 18 })),
+        h(
+          'span',
+          { class: 'view-item-main' },
+          h('span', { class: 'view-item-title' }, 'To ', h('strong', {}, title(it.conv)), it.replyTo ? ' (thread reply)' : ''),
+          h('span', { class: 'view-item-text', dataset: { testid: 'scheduled-text' } }, draftPreview(it.text)),
+          h('span', { class: 'scheduled-when muted', dataset: { testid: 'scheduled-when' } }, scheduledWhen(it, now)),
+          it.status === 'failed' && it.error
+            ? h('span', { class: 'scheduled-error error', role: 'note', dataset: { testid: 'scheduled-reason' } }, it.error)
+            : null,
+        ),
+        h('span', { class: 'scheduled-actions' }, actions),
+      ),
+    );
+  }
+  const frag = document.createDocumentFragment();
+  if (s.error) frag.appendChild(h('p', { class: 'list-status error', role: 'alert', dataset: { testid: 'scheduled-error' } }, s.error));
+  frag.appendChild(ul);
+  return frag;
+}
+
+/**
+ * The Drafts & sent view. `tab` is 'drafts' | 'scheduled' | 'sent';
+ * `drafts` come from features.draftList(), `sent` is state.side.sent,
+ * `scheduled` is the core/scheduled.js store.
+ */
+export function renderDraftsSent(
+  container,
+  { tab = 'drafts', drafts = [], sent, scheduled = null },
+  { now, title = convDisplay, onTab, onOpen, onDelete, onJump, onMore, onScheduledEdit, onScheduledSendNow, onScheduledCancel, onScheduledRemove },
+) {
+  const current = DRAFTS_TABS.some((t) => t.id === tab) ? tab : 'drafts';
+  const pending = scheduled && scheduled.available !== false ? (scheduled.items || []).filter((it) => it.status === 'pending').length : 0;
+  const label = (t) => {
+    if (t.id === 'drafts' && drafts.length) return `${t.label} (${drafts.length})`;
+    if (t.id === 'scheduled' && pending) return `${t.label} (${pending})`;
+    return t.label;
+  };
+  const tabs = h(
+    'nav',
+    { class: 'conv-tabs drafts-tabs', 'aria-label': 'Drafts and sent', dataset: { testid: 'drafts-tabs' } },
+    DRAFTS_TABS.map((t) =>
+      h(
+        'button',
+        {
+          type: 'button',
+          class: t.id === current ? 'conv-tab active' : 'conv-tab',
+          'aria-pressed': String(t.id === current),
+          dataset: { testid: `drafts-tab-${t.id}`, tab: t.id },
+          onclick: () => onTab(t.id),
+        },
+        label(t),
+      ),
+    ),
+  );
+  let body;
+  if (current === 'drafts') body = renderDraftItems(drafts, { now, title, onOpen, onDelete });
+  else if (current === 'scheduled') {
+    body = renderScheduledItems(scheduled, {
+      now,
+      title,
+      onEdit: onScheduledEdit || (() => {}),
+      onSendNow: onScheduledSendNow || (() => {}),
+      onCancel: onScheduledCancel || (() => {}),
+      onRemove: onScheduledRemove || (() => {}),
+    });
+  } else body = renderSentItems(sent, { now, title, onJump, onMore });
+  container.replaceChildren(tabs, h('div', { class: 'drafts-body', dataset: { testid: `drafts-pane-${current}` } }, body));
 }
 
 /** Text with matched terms wrapped in <mark> (text nodes only). */

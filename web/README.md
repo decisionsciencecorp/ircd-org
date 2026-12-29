@@ -16,7 +16,9 @@ browser ──https/wss──▶ gateway (Python stdlib) ──wss──▶ dsc-
 - **Sign in**: account and password, SASL PLAIN, `CAP LS 302`, and requests only
   for the caps the server advertises (`sasl message-tags server-time account-tag
   batch away-notify draft/chathistory echo-message`). The password stays in
-  memory only. A reload returns to the login screen. Credentials are refused over
+  memory only and is never written to storage. Without session tickets a
+  reload returns to the login screen; with them (see below) it signs back in.
+  Credentials are refused over
   `ws:` unless `allowInsecure` is set. After an unexpected drop the client
   reconnects with backoff.
 - **Shell**: rail (Home, DMs), sidebar (channels, DMs, you), conversation pane
@@ -68,10 +70,21 @@ When the gateway runs with `--api-upstream` (the
 [ircd-history](../sidecar) sidecar), `/config.json` reports
 `"apiEnabled": true` and the client adds the features below. After the IRC
 sign-in it opens a sidecar session (`POST /v1/session`). The bearer token is
-held in memory only, never in storage or a URL. On a 401 the client signs in
-again once, and sign-out (or closing the page) revokes it with
-`DELETE /v1/session`. If the sidecar is down, a notice is shown and chat keeps
+never put in a URL. If the sidecar is down, a notice is shown and chat keeps
 working. The client retries every 30 s.
+
+- **Password-only sidecar** (no `session_secret_file`): the token is held in
+  memory only. On a 401 the client signs in again once with the in-memory
+  password, and sign-out (or closing the page) revokes it with
+  `DELETE /v1/session`.
+- **Session tickets** (`session_secret_file` on the daemon and the sidecar,
+  see [docs/INSTALL.md](../docs/INSTALL.md)): the login answer carries an IRC
+  ticket, so the client drops the password from memory and stores only the
+  bearer token, in `sessionStorage`, or `localStorage` when **Stay signed
+  in** is checked. A reload, and every IRC reconnect, gets a fresh ticket from
+  `POST /v1/session/irc-ticket`. Closing the page keeps the token; sign-out
+  revokes it and clears storage. An expired or revoked session, or a ticket
+  the daemon refuses, returns to the login screen and clears storage.
 
 - **DMs, threads, reactions (5)**: DM list from `/v1/dms`; the New DM picker
   lists `/v1/people` (offline people included); a DM to an unknown name is
@@ -109,6 +122,32 @@ working. The client retries every 30 s.
   but the author are ignored. Pins (`PUT`/`DELETE /v1/pins`) show a marker and
   a Pins tab, reconciled every 15 s. "Save for later" adds to the Later rail
   item, with done checkboxes, remove, and jump.
+- **Drafts & sent**: unsent composer text (main composer and each thread's
+  reply box) is kept per conversation. It is written to `localStorage` at
+  once, under a key per account (text only, never credentials), and sent to
+  the sidecar (`PUT`/`DELETE /v1/drafts`) after 800 ms of quiet, so it
+  survives a reload and follows you to another browser. Sending or erasing
+  the text deletes the draft. The sidebar shows a pencil next to
+  conversations with a draft. The Home item **Drafts & sent** has three tabs:
+  Drafts (open the conversation or thread with the text in place, or delete),
+  Scheduled (below), and Sent (your own recent messages from
+  `GET /v1/sent`, jump to one). Sign-out drops drafts the sidecar already has
+  from this browser; ones it does not have yet are kept and sent at the next
+  sign-in.
+- **Schedule for later**: when the sidecar has scheduled send (`irc_upstream`
+  in its config; `GET /v1/scheduled` answers 200), a clock button sits beside
+  Send in the main composer and the thread reply box. It opens a picker (In 1
+  hour, Tomorrow at 9:00, Monday at 9:00, or a date and time); once the
+  sidecar accepts the message (`POST /v1/scheduled`) the composer and its
+  draft clear. Slash commands cannot be scheduled. The **Scheduled** tab of
+  Drafts & sent lists your own scheduled messages: pending ones can be
+  edited (text and time), sent now, or canceled; failed ones show the
+  sidecar's reason and can be rescheduled, sent now, or removed; sent and
+  canceled ones can be removed. The sidecar posts due messages itself over
+  IRC (signed in as you with a short-lived session ticket), so the page does
+  not need to stay open. While a message is due the tab refreshes every 2 s
+  until the outcome shows. Without scheduled send on the sidecar the button
+  stays hidden and the tab says so.
 
 Without the sidecar (`apiEnabled: false`) these controls are hidden and the
 shell behaves as in slice 4. Thread replies then show inline.
@@ -124,11 +163,13 @@ as a separate message after a reload.
 | `public/` | Everything the browser loads. `index.html`, `css/`, `js/` |
 | `public/js/core/` | Pure modules: IRC parsing, caps, SASL, pacing, state reducer, history, messages, text. No DOM. |
 | `public/js/core/api.js` | Sidecar HTTP client: in-memory token, 401 re-login, ingest-lag retry, every route |
-| `public/js/core/features.js` | Slices 5–9 on top of the IRC controller: DMs, threads, unread, Activity, search, files, pins, saves |
+| `public/js/core/features.js` | Slices 5–9 on top of the IRC controller: DMs, threads, unread, Activity, search, files, pins, saves, drafts and sent |
+| `public/js/core/drafts.js` | Per-account draft store in Web Storage: unsynced edits, pending deletes, merge with the sidecar copy |
+| `public/js/core/scheduled.js` | Scheduled send: the caller's `/v1/scheduled` list and actions, time presets, local date-time helpers |
 | `public/js/core/meta.js` | Message metadata: reply/react tags, reactions, edits, deletes, sidecar merges, timeline selectors |
 | `public/js/core/files.js`, `search.js` | File helpers and blob-URL cache; search hints and safe highlighting |
 | `public/js/core/mobile.js` | Mobile shell decisions: bottom nav, sheet stack, message actions, viewport box, connection banner |
-| `public/js/ui/` | Thin DOM rendering and event wiring (`app.js`, `messages-view.js`, `panels.js`, `icons.js`, `mobile-shell.js`) |
+| `public/js/ui/` | Thin DOM rendering and event wiring (`app.js`, `messages-view.js`, `panels.js`, `icons.js`, `mobile-shell.js`, `schedule-dialog.js`) |
 | `public/manifest.webmanifest`, `public/sw.js`, `public/icons/` | PWA install: manifest, shell-only service worker, icons |
 | `gateway/gateway.py` | Static files, `/config.json`, `/irc` WebSocket proxy, `/api/` proxy |
 | `tests/*.test.mjs` | `node:test` unit and integration tests |

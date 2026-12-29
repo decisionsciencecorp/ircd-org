@@ -33,6 +33,7 @@ const SHELL = [
   '/js/core/caps.js',
   '/js/core/client.js',
   '/js/core/config.js',
+  '/js/core/drafts.js',
   '/js/core/emoji.js',
   '/js/core/features.js',
   '/js/core/files.js',
@@ -46,6 +47,7 @@ const SHELL = [
   '/js/core/pacer.js',
   '/js/core/push.js',
   '/js/core/sasl.js',
+  '/js/core/scheduled.js',
   '/js/core/search.js',
   '/js/core/slash.js',
   '/js/core/state.js',
@@ -60,6 +62,7 @@ const SHELL = [
   '/js/ui/messages-view.js',
   '/js/ui/mobile-shell.js',
   '/js/ui/panels.js',
+  '/js/ui/schedule-dialog.js',
 ];
 const SHELL_SET = new Set(SHELL);
 

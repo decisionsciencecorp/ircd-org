@@ -27,6 +27,10 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
     tokens,
     down: false,
     channels: ['#general'],
+    /** IRC session tickets: true acts like a sidecar with `session_secret_file`. */
+    tickets: false,
+    /** Tickets minted so far, in order. */
+    minted: [],
     /** Web Push: set to a base64url key to turn push on (off, like a sidecar without [push]). */
     pushKey: null,
     /** Stored push subscriptions: {id, account, endpoint, p256dh, auth, label, created}. */
@@ -78,8 +82,24 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
     if (!b.account || accounts[b.account.toLowerCase()] !== b.password) return { status: 401, body: { error: 'wrong name or password' } };
     tokenSeq += 1;
     const token = `t${tokenSeq}`.padEnd(64, '0');
-    tokens.set(token, b.account.toLowerCase());
-    return { status: 200, body: { token, account: b.account.toLowerCase(), expires_in: 3600 } };
+    const account = b.account.toLowerCase();
+    tokens.set(token, account);
+    const body = { token, account, expires_in: b.remember ? 2592000 : 3600 };
+    if (sc.tickets) {
+      body.irc_ticket = mintTicket(account);
+      body.irc_ticket_expires_in = 300;
+    }
+    return { status: 200, body };
+  });
+  // Fake tickets: the shape of dsc-t1 with a counter instead of an HMAC.
+  function mintTicket(account) {
+    const t = `dsc-t1.${account}.1800000000.${String(sc.minted.length + 1).padStart(64, '0')}`;
+    sc.minted.push(t);
+    return t;
+  }
+  sc.on('POST', '/v1/session/irc-ticket', (req) => {
+    if (!sc.tickets) return { status: 404, body: { error: 'session tickets are not configured' } };
+    return { ticket: mintTicket(req.account), account: req.account, expires_in: 300 };
   });
   sc.on('DELETE', '/v1/session', (req) => {
     tokens.delete(req.headers.authorization.replace(/^Bearer /, ''));
@@ -95,6 +115,166 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
   sc.on('GET', '/v1/channels/([^/]+)/tags', () => ({ channel: '#general', messages: [] }));
   sc.on('GET', '/v1/dms/([^/]+)/messages', (req) => ({ peer: req.params[0], messages: [], has_more: false }));
   sc.on('GET', '/v1/files', (req) => ({ conv: req.query.get('conv'), files: [], has_more: false }));
+
+  // Drafts and sent (sidecar docs/API.md "Drafts and sent"). Keyed by the
+  // bearer's account: nobody ever reads or writes another account's rows.
+  /** Stored drafts: {account, conv, reply_to, text, updated_at}. */
+  sc.drafts = [];
+  /** Sent rows: {id, account, conv, message}; GET /v1/sent filters by the caller. */
+  sc.sent = [];
+  let draftClock = 0;
+  const draftConv = (c) => typeof c === 'string' && /^[#@][^\s,]+$/.test(c) && c.length >= 2;
+  const draftView = ({ account, ...d }) => ({ ...d });
+  const findDraft = (account, conv, replyTo) =>
+    sc.drafts.findIndex((d) => d.account === account && d.conv === lc(conv) && (d.reply_to || null) === (replyTo || null));
+  sc.on('GET', '/v1/drafts', (req) => ({
+    drafts: sc.drafts
+      .filter((d) => d.account === req.account)
+      .sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1))
+      .map(draftView),
+  }));
+  sc.on('PUT', '/v1/drafts', (req) => {
+    const b = req.body || {};
+    if (!draftConv(b.conv)) return { status: 400, body: { error: 'bad conv (use #channel or @peer)' } };
+    if (typeof b.text !== 'string') return { status: 400, body: { error: 'bad JSON body' } };
+    if (new TextEncoder().encode(b.text).length > 16 * 1024) return { status: 413, body: { error: 'draft too long' } };
+    const at = findDraft(req.account, b.conv, b.reply_to);
+    if (!b.text.trim()) {
+      if (at >= 0) sc.drafts.splice(at, 1);
+      return { status: 204 };
+    }
+    draftClock += 1;
+    const updated_at = `2026-12-28T12:00:${String(draftClock % 60).padStart(2, '0')}.${String(draftClock).padStart(3, '0')}Z`;
+    const d = { account: req.account, conv: lc(b.conv), reply_to: b.reply_to || null, text: b.text, updated_at };
+    if (at >= 0) sc.drafts[at] = d;
+    else sc.drafts.push(d);
+    return draftView(d);
+  });
+  sc.on('DELETE', '/v1/drafts', (req) => {
+    const conv = req.query.get('conv');
+    if (!draftConv(conv)) return { status: 400, body: { error: 'bad conv (use #channel or @peer)' } };
+    const at = findDraft(req.account, conv, req.query.get('reply_to'));
+    if (at >= 0) sc.drafts.splice(at, 1);
+    return { status: 204 };
+  });
+  sc.on('GET', '/v1/sent', (req) => {
+    const before = Number(req.query.get('before') || Infinity);
+    const limit = Number(req.query.get('limit') || 50);
+    const mine = sc.sent.filter((r) => r.account === req.account && r.id < before).sort((a, b) => b.id - a.id);
+    return { sent: mine.slice(0, limit).map(({ account, ...r }) => ({ ...r })), has_more: mine.length > limit };
+  });
+
+  // Scheduled send (sidecar docs/API.md "Scheduled send"). Off (404) until
+  // scheduledOn is set, like a sidecar without irc_upstream. Rows are keyed
+  // by the bearer's account: another account gets 404, as for a missing id.
+  /** Turn scheduled send on (a sidecar with irc_upstream). */
+  sc.scheduledOn = false;
+  /** Stored rows: {id, account, conv, reply_to, text, send_at, status, error, created_at, updated_at, sent_at, sending}. */
+  sc.scheduled = [];
+  /** The fake sidecar's clock (ms); tests may point it at a fake clock. */
+  sc.now = () => Date.parse('2026-12-28T12:00:00.000Z');
+  let schedSeq = 0;
+  const schedOff = { status: 404, body: { error: 'scheduled send is not configured' } };
+  const schedMissing = { status: 404, body: { error: 'unknown scheduled message' } };
+  const schedView = ({ account, ...r }) => ({ ...r });
+  const iso = (ms) => new Date(ms).toISOString();
+  const futureTime = (v) => {
+    const t = Date.parse(v);
+    if (typeof v !== 'string' || !Number.isFinite(t)) return { error: { status: 400, body: { error: 'send_at must be an RFC 3339 time such as 2026-12-29T15:00:00Z' } } };
+    if (t <= sc.now()) return { error: { status: 400, body: { error: 'send_at must be in the future' } } };
+    return { t };
+  };
+  const pendingOf = (account) => sc.scheduled.filter((r) => r.account === account && r.status === 'pending').length;
+  const ownRow = (req) => sc.scheduled.find((r) => String(r.id) === req.params[0] && r.account === req.account) || null;
+  sc.on('GET', '/v1/scheduled', (req) => {
+    if (!sc.scheduledOn) return schedOff;
+    const status = req.query.get('status');
+    const rows = sc.scheduled
+      .filter((r) => r.account === req.account && (!status || r.status === status))
+      .sort((a, b) => {
+        const pa = a.status === 'pending' ? 0 : 1;
+        const pb = b.status === 'pending' ? 0 : 1;
+        if (pa !== pb) return pa - pb;
+        return pa === 0 ? Date.parse(a.send_at) - Date.parse(b.send_at) : (a.updated_at < b.updated_at ? 1 : -1);
+      });
+    return { scheduled: rows.map(schedView), max_pending: 50 };
+  });
+  sc.on('POST', '/v1/scheduled', (req) => {
+    if (!sc.scheduledOn) return schedOff;
+    const b = req.body || {};
+    if (!draftConv(b.conv)) return { status: 400, body: { error: 'bad conv (use #channel or @peer)' } };
+    const when = futureTime(b.send_at);
+    if (when.error) return when.error;
+    if (typeof b.text !== 'string' || !b.text.trim()) return { status: 400, body: { error: 'text is empty' } };
+    if (b.conv.startsWith('#') && !sc.channels.includes(lc(b.conv))) return { status: 404, body: { error: 'unknown or invisible conversation' } };
+    if (pendingOf(req.account) >= 50) return { status: 409, body: { error: 'too many scheduled messages (at most 50 pending)' } };
+    schedSeq += 1;
+    const now = iso(sc.now());
+    const row = {
+      id: schedSeq,
+      account: req.account,
+      conv: lc(b.conv),
+      reply_to: b.reply_to || null,
+      text: b.text,
+      send_at: iso(when.t),
+      status: 'pending',
+      error: null,
+      created_at: now,
+      updated_at: now,
+      sent_at: null,
+      sending: false,
+    };
+    sc.scheduled.push(row);
+    return { status: 201, body: schedView(row) };
+  });
+  sc.on('PATCH', '/v1/scheduled/([^/]+)', (req) => {
+    if (!sc.scheduledOn) return schedOff;
+    const row = ownRow(req);
+    if (!row) return schedMissing;
+    const b = req.body || {};
+    if (Object.keys(b).some((k) => !['text', 'send_at', 'send_now'].includes(k))) return { status: 400, body: { error: 'bad JSON body' } };
+    if (row.sending) return { status: 409, body: { error: 'this message is being sent right now' } };
+    if (row.status !== 'pending' && row.status !== 'failed') return { status: 409, body: { error: 'only pending or failed messages can be changed' } };
+    let sendAt = Date.parse(row.send_at);
+    if (b.send_now) sendAt = sc.now();
+    else if (b.send_at !== undefined) {
+      const when = futureTime(b.send_at);
+      if (when.error) return when.error;
+      sendAt = when.t;
+    } else if (row.status === 'failed') {
+      return { status: 400, body: { error: 'pick a new send_at (or send_now) to retry a failed message' } };
+    }
+    if (b.text !== undefined && (typeof b.text !== 'string' || !b.text.trim())) return { status: 400, body: { error: 'text is empty' } };
+    if (b.text !== undefined) row.text = b.text;
+    row.send_at = iso(sendAt);
+    row.status = 'pending';
+    row.error = null;
+    row.updated_at = iso(sc.now());
+    return schedView(row);
+  });
+  sc.on('DELETE', '/v1/scheduled/([^/]+)', (req) => {
+    if (!sc.scheduledOn) return schedOff;
+    const row = ownRow(req);
+    if (!row) return schedMissing;
+    if (row.sending) return { status: 409, body: { error: 'this message is being sent right now' } };
+    if (row.status === 'pending') {
+      row.status = 'canceled';
+      row.updated_at = iso(sc.now());
+      return schedView(row);
+    }
+    sc.scheduled.splice(sc.scheduled.indexOf(row), 1);
+    return { status: 204 };
+  });
+  /** Play the delivery worker: due pending rows become sent (or failed with `error`). */
+  sc.deliverScheduled = ({ error = null } = {}) => {
+    for (const r of sc.scheduled) {
+      if (r.status !== 'pending' || Date.parse(r.send_at) > sc.now()) continue;
+      r.status = error ? 'failed' : 'sent';
+      r.error = error;
+      r.updated_at = iso(sc.now());
+      if (!error) r.sent_at = r.updated_at;
+    }
+  };
 
   // Web Push (sidecar docs/API.md): 404 for everything until pushKey is set.
   const pushOff = { status: 404, body: { error: 'push is not configured' } };

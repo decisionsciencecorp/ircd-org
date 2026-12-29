@@ -8,6 +8,9 @@
 // Slash commands: '/' as the first character opens the command palette in the
 // same list. Text that parses as a command goes to onCommand(parsed), never to
 // onSend; its error (if any) shows inline in `errorEl`. '//' sends a literal '/'.
+// Schedule for later: `scheduleButton` (beside Send) hands the text to
+// onSchedule(text), which resolves true once it is queued; the composer then
+// clears like a send. Commands cannot be scheduled.
 
 import { activeShortcodeQuery, applyShortcode, insertAt, itemValue } from '../core/emoji.js';
 import { activeSlashQuery, completeCommand, filterCommands, parseSlash } from '../core/slash.js';
@@ -27,6 +30,9 @@ const FORMAT = {
  * `onCommand(parsed)` (optional): runs a slash command (see core/slash.js) and
  * returns {ok, error}. Without it every command is refused inline.
  * `errorEl` (optional): element for inline command errors.
+ * `scheduleButton` / `onSchedule(text)` (optional): Schedule for later.
+ * `onSchedule` returns (a promise of) true when the message was queued.
+ * The button stays hidden until setScheduleAvailable(true).
  */
 export function createComposer({
   form,
@@ -39,6 +45,8 @@ export function createComposer({
   emoji = null,
   onCommand = null,
   errorEl = null,
+  scheduleButton = null,
+  onSchedule = null,
 }) {
   let open = false;
   let options = []; // {kind: 'mention', nick} | {kind: 'emoji', item} | {kind: 'command', cmd}
@@ -235,6 +243,36 @@ export function createComposer({
     if (onSend(parsed ? parsed.escaped : text) !== false) cleared();
   }
 
+  let scheduling = false;
+  /** Schedule for later: the text goes to onSchedule, never to onSend. */
+  async function scheduleText() {
+    if (!onSchedule || scheduling) return false;
+    const text = input.value;
+    if (!text.trim()) {
+      input.focus();
+      return false;
+    }
+    const parsed = parseSlash(text);
+    close();
+    if (parsed && parsed.escaped === undefined) {
+      setError('Commands cannot be scheduled. Send them now instead.');
+      return false;
+    }
+    setError('');
+    scheduling = true;
+    let ok = false;
+    try {
+      ok = Boolean(await onSchedule(parsed ? parsed.escaped : text));
+    } catch {
+      ok = false;
+    } finally {
+      scheduling = false;
+    }
+    // Clear only if nothing was typed meanwhile.
+    if (ok && input.value === text) cleared();
+    return ok;
+  }
+
   function applyWrap(before, after) {
     const start = input.selectionStart ?? input.value.length;
     const end = input.selectionEnd ?? start;
@@ -369,6 +407,13 @@ export function createComposer({
     e.preventDefault();
     submit();
   });
+  if (scheduleButton) {
+    scheduleButton.hidden = true;
+    scheduleButton.addEventListener('click', (e) => {
+      e.preventDefault();
+      scheduleText();
+    });
+  }
 
   return {
     close,
@@ -380,10 +425,33 @@ export function createComposer({
       if (open) renderOptions();
     },
     focus: () => input.focus(),
+    /** The current text. */
+    value: () => input.value,
+    /**
+     * Replace the text (restoring a conversation's draft). Does not call
+     * onInput: no typing notification and no draft save for a restore.
+     */
+    setValue(text) {
+      const v = String(text ?? '');
+      if (input.value === v) return;
+      input.value = v;
+      close();
+      setError('');
+      autosize();
+    },
     setEnabled(on) {
       input.disabled = !on;
       form.classList.toggle('disabled', !on);
+      if (scheduleButton) scheduleButton.disabled = !on;
     },
+    /** Show Schedule for later (the sidecar has scheduled send). */
+    setScheduleAvailable(on) {
+      if (!scheduleButton) return;
+      const hide = !(on && onSchedule);
+      if (scheduleButton.hidden !== hide) scheduleButton.hidden = hide;
+    },
+    /** Schedule the current text (as the button does). Resolves true when queued. */
+    schedule: () => scheduleText(),
     setPlaceholder(text) {
       if (input.placeholder !== text) input.placeholder = text;
     },

@@ -22,9 +22,27 @@ pub struct Config {
     /// How often to check the event log for new lines.
     #[serde(default = "default_poll_ms")]
     pub poll_ms: u64,
-    /// Bearer token lifetime.
+    /// Bearer token lifetime. Active sessions slide (see `auth::Sessions`).
     #[serde(default = "default_session_ttl")]
     pub session_ttl_secs: u64,
+    /// Bearer token lifetime for "Stay signed in" logins (`remember: true`).
+    /// Never shorter than `session_ttl_secs`.
+    #[serde(default = "default_remember_ttl")]
+    pub remember_ttl_secs: u64,
+    /// Keep sessions (token hashes only) in the database so a restart does
+    /// not sign anyone out. Off: sessions are memory-only and any stored
+    /// rows are deleted at startup.
+    #[serde(default)]
+    pub persist_sessions: bool,
+    /// The dsc-ircd `[org] session_secret_file` (0600, at least 32 bytes).
+    /// When set, logins also return a short-lived IRC session ticket and
+    /// `POST /v1/session/irc-ticket` mints fresh ones. Unset: password-only.
+    #[serde(default)]
+    pub session_secret_file: Option<PathBuf>,
+    /// Lifetime of a minted IRC ticket. It is only needed until SASL
+    /// completes, so keep it short.
+    #[serde(default = "default_irc_ticket_ttl")]
+    pub irc_ticket_ttl_secs: u64,
     /// Exact browser origin allowed by CORS. Unset means no CORS headers.
     #[serde(default)]
     pub cors_origin: Option<String>,
@@ -37,6 +55,25 @@ pub struct Config {
     /// Largest accepted upload, in bytes.
     #[serde(default = "default_max_upload")]
     pub max_upload_bytes: u64,
+    /// Scheduled send: the dsc-ircd listener the delivery worker connects
+    /// to, `ircs://host:port` (IRC over TLS) or `wss://host:port/path`
+    /// (IRC over WebSocket). Needs `session_secret_file`: the worker signs
+    /// in as the author with a freshly minted session ticket, never a
+    /// password. Unset: scheduled send is off and `/v1/scheduled` is 404.
+    #[serde(default)]
+    pub irc_upstream: Option<String>,
+    /// Extra PEM certificate(s) to trust for `irc_upstream`, on top of the
+    /// public web roots (a lab self-signed daemon certificate).
+    #[serde(default)]
+    pub irc_ca_file: Option<PathBuf>,
+    /// Name to verify the upstream certificate against, when it differs
+    /// from the `irc_upstream` host (for example `localhost`).
+    #[serde(default)]
+    pub irc_tls_name: Option<String>,
+    /// Testing only: allow plaintext `irc://` and `ws://` upstreams on a
+    /// loopback address.
+    #[serde(default)]
+    pub irc_upstream_insecure: bool,
     /// Optional Web Push (`[push]`). Unset means push is off and its routes 404.
     #[serde(default)]
     pub push: Option<PushConfig>,
@@ -77,6 +114,22 @@ fn default_poll_ms() -> u64 {
 
 fn default_session_ttl() -> u64 {
     3600
+}
+
+/// Default "Stay signed in" lifetime: 30 days.
+pub const DEFAULT_REMEMBER_TTL: u64 = 30 * 24 * 3600;
+
+fn default_remember_ttl() -> u64 {
+    DEFAULT_REMEMBER_TTL
+}
+
+/// Default IRC ticket lifetime: 5 minutes.
+pub const DEFAULT_IRC_TICKET_TTL: u64 = 300;
+/// Longest accepted IRC ticket lifetime: 1 hour.
+pub const MAX_IRC_TICKET_TTL: u64 = 3600;
+
+fn default_irc_ticket_ttl() -> u64 {
+    DEFAULT_IRC_TICKET_TTL
 }
 
 impl Config {
@@ -123,6 +176,19 @@ impl Config {
         if self.session_ttl_secs == 0 {
             bail!("session_ttl_secs must be greater than 0");
         }
+        if self.remember_ttl_secs == 0 {
+            bail!("remember_ttl_secs must be greater than 0");
+        }
+        if self.irc_ticket_ttl_secs == 0 || self.irc_ticket_ttl_secs > MAX_IRC_TICKET_TTL {
+            bail!("irc_ticket_ttl_secs must be between 1 and {MAX_IRC_TICKET_TTL}");
+        }
+        if self
+            .session_secret_file
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            bail!("session_secret_file must not be empty; omit it to turn tickets off");
+        }
         if self.poll_ms < MIN_POLL_MS {
             self.poll_ms = MIN_POLL_MS;
         }
@@ -133,6 +199,25 @@ impl Config {
         }
         if let Some(push) = &self.push {
             push.validate()?;
+        }
+        if let Some(raw) = &self.irc_upstream {
+            if self.session_secret_file.is_none() {
+                bail!(
+                    "irc_upstream needs session_secret_file: the scheduled-send worker signs \
+                     in with session tickets"
+                );
+            }
+            crate::scheduled::check_upstream(raw, self.irc_upstream_insecure)?;
+        }
+        if self.irc_ca_file.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            bail!("irc_ca_file must not be empty");
+        }
+        if self
+            .irc_tls_name
+            .as_deref()
+            .is_some_and(|n| n.trim().is_empty())
+        {
+            bail!("irc_tls_name must not be empty");
         }
         Ok(())
     }
@@ -173,6 +258,70 @@ mod tests {
         assert_eq!(cfg.files_dir(), PathBuf::from("files"));
         assert_eq!(cfg.emoji_dir(), PathBuf::from("emoji"));
         assert!(cfg.push.is_none(), "push is off unless configured");
+        assert!(cfg.session_secret_file.is_none(), "tickets are off unless configured");
+        assert!(!cfg.persist_sessions, "sessions are memory-only by default");
+        assert_eq!(cfg.remember_ttl_secs, DEFAULT_REMEMBER_TTL);
+        assert_eq!(cfg.irc_ticket_ttl_secs, DEFAULT_IRC_TICKET_TTL);
+        assert!(cfg.irc_upstream.is_none(), "scheduled send is off unless configured");
+        assert!(!cfg.irc_upstream_insecure);
+    }
+
+    #[test]
+    fn scheduled_send_settings() {
+        let secret = "session_secret_file = \"/etc/dsc-ircd/session.key\"\n";
+        let cfg = Config::from_toml(&format!(
+            "{MIN}{secret}irc_upstream = \"wss://127.0.0.1:7668/\"\n\
+             irc_ca_file = \"/etc/dsc-ircd/certs/cert.pem\"\nirc_tls_name = \"localhost\"\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.irc_upstream.as_deref(), Some("wss://127.0.0.1:7668/"));
+        assert_eq!(
+            cfg.irc_ca_file.as_deref(),
+            Some(Path::new("/etc/dsc-ircd/certs/cert.pem"))
+        );
+        assert_eq!(cfg.irc_tls_name.as_deref(), Some("localhost"));
+        Config::from_toml(&format!("{MIN}{secret}irc_upstream = \"ircs://irc.example.com:6697\"\n"))
+            .unwrap();
+        Config::from_toml(&format!(
+            "{MIN}{secret}irc_upstream = \"irc://127.0.0.1:6667\"\nirc_upstream_insecure = true\n"
+        ))
+        .unwrap();
+        for bad in [
+            // Tickets are required: the worker never holds a password.
+            "irc_upstream = \"ircs://irc.example.com\"\n".to_string(),
+            format!("{secret}irc_upstream = \"irc://127.0.0.1:6667\"\n"),
+            format!("{secret}irc_upstream = \"irc://irc.example.com\"\nirc_upstream_insecure = true\n"),
+            format!("{secret}irc_upstream = \"https://irc.example.com\"\n"),
+            format!("{secret}irc_upstream = \"ircs://user:pw@irc.example.com\"\n"),
+            format!("{secret}irc_upstream = \"\"\n"),
+            format!("{secret}irc_upstream = \"ircs://irc.example.com\"\nirc_tls_name = \" \"\n"),
+        ] {
+            assert!(Config::from_toml(&format!("{MIN}{bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn session_settings() {
+        let cfg = Config::from_toml(&format!(
+            "{MIN}session_secret_file = \"/etc/dsc-ircd/session.key\"\npersist_sessions = true\n\
+             remember_ttl_secs = 86400\nirc_ticket_ttl_secs = 60\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.session_secret_file.as_deref(),
+            Some(Path::new("/etc/dsc-ircd/session.key"))
+        );
+        assert!(cfg.persist_sessions);
+        assert_eq!(cfg.remember_ttl_secs, 86400);
+        assert_eq!(cfg.irc_ticket_ttl_secs, 60);
+        for bad in [
+            "session_secret_file = \"\"\n",
+            "remember_ttl_secs = 0\n",
+            "irc_ticket_ttl_secs = 0\n",
+            "irc_ticket_ttl_secs = 3601\n",
+        ] {
+            assert!(Config::from_toml(&format!("{MIN}{bad}")).is_err(), "{bad}");
+        }
     }
 
     #[test]

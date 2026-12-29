@@ -73,7 +73,10 @@ exists and picks it up when it appears.
 
 See `config.example.toml`. Keys: `bind` (default `127.0.0.1:7680`),
 `event_log`, `db`, `accounts_file`, `poll_ms` (default 250),
-`session_ttl_secs` (default 3600), optional `cors_origin`, `files_dir`
+`session_ttl_secs` (default 3600), `remember_ttl_secs` (default 30 days),
+`persist_sessions` (default `false`), optional `session_secret_file` and
+`irc_ticket_ttl_secs` (default 300) for IRC session tickets, optional
+`cors_origin`, `files_dir`
 (default: a `files` directory beside `db`), `max_upload_bytes` (default
 20 MiB), and an optional `[push]` table: `vapid_key_file`, `subject`, and
 `push_preview` (default `false`).
@@ -96,8 +99,14 @@ read at startup; restart the sidecar after changing accounts.
   random id. Display names are never used as paths. Downloads are sent with
   `nosniff`, `Content-Security-Policy: sandbox`, and `inline` disposition only
   for PNG, JPEG, GIF, and WebP (detected from magic bytes).
-- Tokens are random 32-byte values held only in memory with a TTL. Failed
-  logins are rate limited. Passwords and tokens are never logged.
+- Tokens are random 32-byte values with a TTL, keyed by their SHA-256. With
+  `persist_sessions = true` only those hashes (with account and expiry) are
+  written to the database. Failed logins are rate limited. Passwords, tokens,
+  and IRC tickets are never logged.
+- IRC session tickets are off unless `session_secret_file` names the
+  daemon's `[org] session_secret_file`. The sidecar refuses a secret file that
+  is missing, shorter than 32 bytes, or readable by group or others, and never
+  creates or chmods it. Never commit it or copy it into a config file.
 - Web Push is off unless `[push]` is set. The VAPID private key is created
   `0600` on first start (an existing key readable by group or others is
   refused) and must never be committed; replacing it invalidates every
@@ -123,7 +132,8 @@ See [docs/API.md](docs/API.md). In short:
 
 ```
 GET    /health
-POST   /v1/session                      {"account","password"} -> {"token","account","expires_in"}
+POST   /v1/session                      {"account","password","remember"?} -> {"token","account","expires_in","irc_ticket"?}
+POST   /v1/session/irc-ticket           -> {"ticket","account","expires_in"} (404 without session_secret_file)
 DELETE /v1/session
 GET    /v1/dms
 GET    /v1/dms/{peer}/messages?before=<msgid>&limit=N
@@ -149,6 +159,14 @@ DELETE /v1/pins/{msgid}
 GET    /v1/saves?before=<id>&limit=N
 PUT    /v1/saves/{msgid}                {"done"?}
 DELETE /v1/saves/{msgid}
+GET    /v1/drafts[?conv=<conv>&reply_to=<msgid>]
+PUT    /v1/drafts                       {"conv","reply_to"?,"text"}  ("" deletes)
+DELETE /v1/drafts?conv=<conv>&reply_to=<msgid>
+GET    /v1/sent?before=<id>&limit=N
+GET    /v1/scheduled[?status=pending|sent|failed|canceled]   (irc_upstream only)
+POST   /v1/scheduled                    {"conv","reply_to"?,"text","send_at"}
+PATCH  /v1/scheduled/{id}               {"text"?,"send_at"?,"send_now"?}
+DELETE /v1/scheduled/{id}               (cancels a pending row; removes a finished one)
 GET    /v1/group-dms
 POST   /v1/group-dms                    {"members":[2-8 others],"display_name"?}
 GET    /v1/group-dms/{conv}
@@ -156,6 +174,21 @@ PATCH  /v1/group-dms/{conv}             {"display_name": "..." | "" | null}
 ```
 
 `conv` is `#channel` or `@peer` (the caller's DM with `peer`).
+
+### Scheduled send
+
+With `irc_upstream` set (and `session_secret_file`, which it requires),
+`/v1/scheduled` keeps a per-account queue of messages to post later (at most
+50 pending each, author-only). A delivery worker in the sidecar posts each
+one when it is due as an ordinary IRC client: it mints a two-minute session
+ticket for the author, connects to `irc_upstream` over TLS (`ircs://`) or
+WSS (`wss://`), signs in with SASL PLAIN, joins the channel if the author is
+still a member account, sends `PRIVMSG` (with `+draft/reply` for a thread
+reply), confirms with `PING`, and marks the row `sent` or `failed` with a
+readable reason. No password is stored and there is no daemon plugin. Since
+the daemon allows one connection per account, a delivery briefly replaces
+the author's live connection; the web client reconnects on its own. Details
+in [docs/API.md](docs/API.md#scheduled-send).
 
 ### Group DMs
 

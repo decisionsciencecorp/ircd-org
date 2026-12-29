@@ -404,3 +404,195 @@ async fn history_survives_restart_and_stays_private() {
     assert_eq!(mode(&db), 0o600);
     assert_eq!(mode(db.parent().unwrap()), 0o700);
 }
+
+/// Test-only secret bytes (41). Never a real key.
+const TEST_SECRET: &[u8] = b"test-only-session-secret-0123456789abcdef";
+
+/// Independent reference for the daemon's ticket rule:
+/// hex(HMAC-SHA256(secret, account 0x00 exp)), checked against a vector
+/// computed with Python's `hmac` module.
+fn ticket_sig(account: &str, exp: &str) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, TEST_SECRET);
+    let mut msg = account.as_bytes().to_vec();
+    msg.push(0);
+    msg.extend_from_slice(exp.as_bytes());
+    ring::hmac::sign(&key, &msg)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn check_ticket(ticket: &str, account: &str) {
+    let parts: Vec<&str> = ticket.split('.').collect();
+    assert_eq!(parts.len(), 4, "{ticket}");
+    assert_eq!(parts[0], "dsc-t1");
+    assert_eq!(parts[1], account);
+    assert!(!parts[2].starts_with('0') && parts[2].parse::<u64>().is_ok());
+    assert_eq!(parts[3], ticket_sig(account, parts[2]));
+}
+
+#[test]
+fn reference_signature_matches_python() {
+    assert_eq!(
+        ticket_sig("alice", "1800000000"),
+        "c74df920122d88d4af0f4927b9553ca531c6e7ef8f9e503b625a04d0702d3ba1"
+    );
+}
+
+fn session_config(dir: &Path, extra: &str) -> Config {
+    let log = dir.join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let accounts = dir.join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\nsession_ttl_secs = 600\n{extra}",
+        log.display(),
+        dir.join("history").join("h.sqlite3").display(),
+        accounts.display(),
+    ))
+    .unwrap()
+}
+
+fn write_secret(dir: &Path) -> std::path::PathBuf {
+    let key = dir.join("session.key");
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&key)
+        .unwrap();
+    f.write_all(TEST_SECRET).unwrap();
+    key
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tickets_revoke_and_persistent_sessions_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = write_secret(dir.path());
+    let cfg = session_config(
+        dir.path(),
+        &format!(
+            "persist_sessions = true\nsession_secret_file = \"{}\"\nirc_ticket_ttl_secs = 120\n",
+            key.display()
+        ),
+    );
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+
+    // Password login returns the bearer token and a short-lived ticket.
+    let (status, body) = http(
+        addr,
+        "POST",
+        "/v1/session",
+        None,
+        Some(json!({"account": "alice", "password": "alice-pass", "remember": true})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let alice = body["token"].as_str().unwrap().to_string();
+    check_ticket(body["irc_ticket"].as_str().unwrap(), "alice");
+    assert!(body["irc_ticket_expires_in"].as_u64().unwrap() <= 120);
+    assert!(body["expires_in"].as_u64().unwrap() > 600, "Stay signed in lasts longer");
+    let bob = login(addr, "bob", "bob-pass").await;
+
+    let (status, t) = http(addr, "POST", "/v1/session/irc-ticket", Some(&alice), None).await;
+    assert_eq!(status, 200, "{t}");
+    assert_eq!(t["account"], "alice");
+    check_ticket(t["ticket"].as_str().unwrap(), "alice");
+
+    // bob signs out: revoked at once, before any restart.
+    assert_eq!(http(addr, "DELETE", "/v1/session", Some(&bob), None).await.0, 204);
+    assert_eq!(http(addr, "GET", "/v1/dms", Some(&bob), None).await.0, 401);
+    assert_eq!(
+        http(addr, "POST", "/v1/session/irc-ticket", Some(&bob), None).await.0,
+        401
+    );
+    running.stop().await.unwrap();
+
+    // The database holds token hashes only.
+    let db = dir.path().join("history").join("h.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let hashes: Vec<String> = conn
+            .prepare("SELECT token_hash FROM sessions")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(hashes.len(), 1, "bob's revoked session is gone");
+        assert_ne!(hashes[0], alice);
+        assert_eq!(hashes[0], ircd_history::auth::token_hash(&alice));
+    }
+    let raw = std::fs::read(&db).unwrap();
+    let needle = alice.as_bytes();
+    assert!(
+        !raw.windows(needle.len()).any(|w| w == needle),
+        "raw token never written to the database file"
+    );
+
+    // Restart: alice's session survives and still mints tickets; bob's stays revoked.
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    assert_eq!(http(addr, "GET", "/v1/dms", Some(&alice), None).await.0, 200);
+    let (status, t) = http(addr, "POST", "/v1/session/irc-ticket", Some(&alice), None).await;
+    assert_eq!(status, 200);
+    check_ticket(t["ticket"].as_str().unwrap(), "alice");
+    assert_eq!(http(addr, "GET", "/v1/dms", Some(&bob), None).await.0, 401);
+
+    // Sign out after the restart revokes the persisted session too.
+    assert_eq!(http(addr, "DELETE", "/v1/session", Some(&alice), None).await.0, 204);
+    assert_eq!(
+        http(addr, "POST", "/v1/session/irc-ticket", Some(&alice), None).await.0,
+        401
+    );
+    running.stop().await.unwrap();
+    let running = start(&cfg).await.unwrap();
+    assert_eq!(
+        http(running.addr(), "GET", "/v1/dms", Some(&alice), None).await.0,
+        401,
+        "a revoked session does not come back after a restart"
+    );
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_secret_login_is_password_only_and_memory_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = session_config(dir.path(), "");
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let (status, body) = http(
+        addr,
+        "POST",
+        "/v1/session",
+        None,
+        Some(json!({"account": "carol", "password": "carol-pass"})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(body.get("irc_ticket").is_none(), "{body}");
+    let carol = body["token"].as_str().unwrap().to_string();
+    assert_eq!(http(addr, "GET", "/v1/dms", Some(&carol), None).await.0, 200);
+    let (status, body) = http(addr, "POST", "/v1/session/irc-ticket", Some(&carol), None).await;
+    assert_eq!(status, 404);
+    assert_eq!(body["error"], "session tickets are not configured");
+    running.stop().await.unwrap();
+
+    // persist_sessions is off: nothing stored, and a restart signs out.
+    let conn = rusqlite::Connection::open(dir.path().join("history").join("h.sqlite3")).unwrap();
+    let n: i64 = conn
+        .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+    drop(conn);
+    let running = start(&cfg).await.unwrap();
+    assert_eq!(
+        http(running.addr(), "GET", "/v1/dms", Some(&carol), None).await.0,
+        401
+    );
+    running.stop().await.unwrap();
+}

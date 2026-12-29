@@ -1,12 +1,23 @@
 // HTTP client for the history sidecar (ircd-history, docs/API.md), reached
 // through the gateway at config.apiUrl ("/api").
 //
-// The bearer token and the credentials used to get it live only in this
-// closure: never in state, storage, or URLs. On a 401 the client signs in
-// again once with the in-memory credentials and repeats the request.
+// The password is never written anywhere: it lives in this closure only
+// until the sidecar answers the login.
 //
-// Injected: fetch, and setTimeout (for retry delays), so tests are
-// deterministic.
+// - Ticket mode (the sidecar has `session_secret_file`): the login response
+//   carries an IRC session ticket. The password is dropped at once, and the
+//   bearer token alone is saved (sessionStorage, or localStorage with "Stay
+//   signed in") so a reload can resume: resume() trades the stored token for
+//   a fresh IRC ticket (POST /v1/session/irc-ticket). Sign-out revokes the
+//   token and clears storage.
+// - Password mode (no secret on the sidecar, the v1 behavior): nothing is
+//   stored; the credentials stay in memory so a 401 signs in again once.
+//
+// Injected: fetch, setTimeout (for retry delays), and the two Web Storage
+// objects, so tests are deterministic.
+
+/** Web Storage key holding {v, token, account} in ticket mode. Never a password. */
+export const SESSION_KEY = 'ircd-chat.session';
 
 export class ApiError extends Error {
   constructor(status, message, data = null) {
@@ -52,13 +63,72 @@ export function createApi({
   baseUrl = '/api',
   fetch: doFetch = globalThis.fetch?.bind(globalThis),
   setTimeout: setT = globalThis.setTimeout?.bind(globalThis),
+  sessionStorage: shortStore = null,
+  localStorage: longStore = null,
 } = {}) {
   const base = String(baseUrl).replace(/\/+$/, '');
-  let creds = null; // {account, password}
+  let creds = null; // {account, password, remember}: password mode, or until the login answers
   let token = null;
   let account = null;
+  let ticketMode = false; // the sidecar mints IRC tickets; the token is stored for reloads
   let loginPromise = null;
   let generation = 0; // bumps on clear(): late logins from an old session are dropped
+
+  // ------------------------------------------------------------ stored session
+
+  function storeGet(store) {
+    try {
+      const raw = store?.getItem(SESSION_KEY);
+      if (!raw) return null;
+      const v = JSON.parse(raw);
+      if (!v || v.v !== 1 || typeof v.token !== 'string' || !/^[\x21-\x7e]{1,512}$/.test(v.token)) return null;
+      return { token: v.token, account: typeof v.account === 'string' ? v.account : null };
+    } catch {
+      return null;
+    }
+  }
+
+  function storeRemove(store) {
+    try {
+      store?.removeItem(SESSION_KEY);
+    } catch {
+      // storage unavailable: nothing to remove
+    }
+  }
+
+  /** Remove the stored session from both storages. */
+  function forgetStored() {
+    storeRemove(shortStore);
+    storeRemove(longStore);
+  }
+
+  /** Save the bearer token (and account name) only; never the password. */
+  function saveStored(remember) {
+    const keep = remember ? longStore : shortStore;
+    forgetStored();
+    try {
+      keep?.setItem(SESSION_KEY, JSON.stringify({ v: 1, token, account }));
+    } catch {
+      // storage full or blocked: this tab still works, a reload asks again
+    }
+  }
+
+  /** Best-effort revoke of a token that is no longer ours. */
+  function revoke(t, keepalive = false) {
+    if (!t) return Promise.resolve();
+    return Promise.resolve()
+      .then(() =>
+        doFetch(url('/v1/session'), {
+          method: 'DELETE',
+          headers: { authorization: `Bearer ${t}` },
+          credentials: 'same-origin',
+          keepalive,
+        }),
+      )
+      .catch(() => {
+        // best effort: the token expires on its own
+      });
+  }
 
   const sleep = (ms) => new Promise((resolve) => setT(resolve, ms));
 
@@ -118,17 +188,28 @@ export function createApi({
   async function doLogin() {
     if (!creds) throw new ApiError(401, 'not signed in');
     const gen = generation;
-    const res = await send('POST', '/v1/session', {
-      json: { account: creds.account, password: creds.password },
-      auth: false,
-    });
+    const sent = creds;
+    const json = { account: sent.account, password: sent.password };
+    if (sent.remember) json.remember = true;
+    const res = await send('POST', '/v1/session', { json, auth: false });
     if (gen !== generation) throw new ApiError(401, 'signed out');
     if (!res.ok || !res.data || typeof res.data.token !== 'string') {
       throw new ApiError(res.status, res.data?.error || 'sign-in failed', res.data);
     }
     token = res.data.token;
-    account = res.data.account || creds.account;
-    return { account, expiresIn: res.data.expires_in };
+    account = res.data.account || sent.account;
+    const ticket = typeof res.data.irc_ticket === 'string' && res.data.irc_ticket ? res.data.irc_ticket : null;
+    if (ticket) {
+      // Ticket mode: the password is not needed again. Keep only the token.
+      const old = storeGet(shortStore) || storeGet(longStore);
+      ticketMode = true;
+      creds = null;
+      saveStored(sent.remember);
+      if (old && old.token !== token) revoke(old.token); // an earlier stored session
+    } else {
+      ticketMode = false;
+    }
+    return { account, expiresIn: res.data.expires_in, ticket };
   }
 
   /** Sign in (shared by concurrent callers). */
@@ -150,6 +231,11 @@ export function createApi({
       if (token === sent) token = null;
       if (!token) await login(); // shared with concurrent callers
       res = await send(method, path, opts);
+    } else if (res.status === 401 && ticketMode && token === sent) {
+      // Ticket mode has no password to sign in again with: the stored
+      // session is over.
+      token = null;
+      forgetStored();
     }
     if (res.ok === false) {
       throw new ApiError(res.status, res.data?.error || `HTTP ${res.status}`, res.data);
@@ -200,23 +286,82 @@ export function createApi({
     retrying,
     sleep,
 
-    setCredentials(acct, password) {
-      creds = { account: String(acct), password: String(password) };
+    /**
+     * Credentials for the next login, held in memory only. With `remember`
+     * a ticket-mode token goes to localStorage instead of sessionStorage.
+     */
+    setCredentials(acct, password, { remember = false } = {}) {
+      creds = { account: String(acct), password: String(password), remember: Boolean(remember) };
     },
     hasToken: () => token !== null,
+    /** True while a password is held in memory (password mode, or before the login answers). */
+    hasPassword: () => creds !== null,
     get account() {
       return account;
     },
+    /** The sidecar mints IRC tickets; the token is stored for reloads. */
+    get ticketMode() {
+      return ticketMode;
+    },
+    /** A token is saved in Web Storage (so a page hide must not revoke it). */
+    get persistent() {
+      return ticketMode && token !== null && Boolean(storeGet(shortStore) || storeGet(longStore));
+    },
     login,
 
-    /** Forget the token and credentials (no network). */
+    /**
+     * Resume a stored session after a reload: trade the stored token for a
+     * fresh IRC ticket. Returns {account, ticket}, or null when there is no
+     * usable stored session (it is then removed). Throws ApiError(0) when
+     * the sidecar cannot be reached, keeping the stored token for later.
+     */
+    async resume() {
+      const stored = storeGet(shortStore) || storeGet(longStore);
+      if (!stored) {
+        forgetStored(); // drop anything malformed
+        return null;
+      }
+      const gen = generation;
+      const res = await send('POST', '/v1/session/irc-ticket', { bearer: stored.token });
+      if (gen !== generation) return null;
+      const ticket = res.ok && typeof res.data?.ticket === 'string' ? res.data.ticket : null;
+      if (!ticket) {
+        if (res.status >= 500) throw new ApiError(res.status, res.data?.error || `HTTP ${res.status}`, res.data);
+        forgetStored(); // revoked, expired, or tickets turned off
+        return null;
+      }
+      creds = null;
+      token = stored.token;
+      account = res.data.account || stored.account;
+      ticketMode = true;
+      return { account, ticket };
+    },
+
+    /** A fresh IRC ticket for the current token (ticket mode). */
+    async ircTicket() {
+      const t = token;
+      if (!t || !ticketMode) throw new ApiError(401, 'not signed in');
+      const res = await send('POST', '/v1/session/irc-ticket', { bearer: t });
+      if (res.ok && typeof res.data?.ticket === 'string' && res.data.ticket) return res.data.ticket;
+      if ((res.status === 401 || res.status === 404) && token === t) {
+        token = null;
+        forgetStored();
+      }
+      throw new ApiError(res.status, res.data?.error || 'no ticket', res.data);
+    },
+
+    /** Forget the token and credentials (no network). The stored session is kept. */
     clear() {
       generation += 1;
       creds = null;
       token = null;
       account = null;
+      ticketMode = false;
       loginPromise = null;
     },
+
+    /** Remove the stored session (no network). */
+    forgetStored,
 
     /**
      * Revoke the token (DELETE /v1/session) and forget everything. The token
@@ -224,8 +369,10 @@ export function createApi({
      * it (sign-out cleanup such as dropping the push subscription).
      */
     async logout({ keepalive = false, before = null } = {}) {
-      const t = token;
+      const stored = storeGet(shortStore) || storeGet(longStore);
+      const t = token || stored?.token || null;
       this.clear();
+      forgetStored();
       if (!t) return;
       if (before) {
         try {
@@ -234,16 +381,8 @@ export function createApi({
           // best effort: revoke the token regardless
         }
       }
-      try {
-        await doFetch(url('/v1/session'), {
-          method: 'DELETE',
-          headers: { authorization: `Bearer ${t}` },
-          credentials: 'same-origin',
-          keepalive,
-        });
-      } catch {
-        // best effort: the token expires on its own
-      }
+      await revoke(t, keepalive);
+      if (stored && stored.token !== t) await revoke(stored.token, keepalive);
     },
 
     // ---------------------------------------------------------------- reads
@@ -319,6 +458,37 @@ export function createApi({
       request('PUT', `/v1/saves/${seg(msgid)}`, done === undefined ? {} : { json: { done: Boolean(done) } }),
     unsave: (msgid) => request('DELETE', `/v1/saves/${seg(msgid)}`),
     saves: ({ before, limit } = {}) => get('/v1/saves', { before, limit }),
+
+    // ---------------------------------------------------------------- drafts and sent
+    /** {drafts: [{conv, reply_to, text, updated_at}]}: the caller's own drafts only. */
+    drafts: () => get('/v1/drafts'),
+    /** Store a draft; '' (or whitespace) deletes it (204 → null). */
+    putDraft: (conv, text, replyTo = null) =>
+      request('PUT', '/v1/drafts', { json: replyTo ? { conv, reply_to: replyTo, text: String(text ?? '') } : { conv, text: String(text ?? '') } }),
+    deleteDraft: (conv, replyTo = null) =>
+      request('DELETE', '/v1/drafts', { query: replyTo ? { conv, reply_to: replyTo } : { conv } }),
+    /** {sent: [{id, conv, message}], has_more}: the caller's own recent messages. */
+    sent: ({ before, limit } = {}) => get('/v1/sent', { before, limit }),
+
+    // ---------------------------------------------------------------- scheduled send
+    /** {scheduled: [...], max_pending}: the caller's own rows; 404 when the sidecar has no irc_upstream. */
+    scheduled: ({ status } = {}) => get('/v1/scheduled', { status }),
+    /** Queue a message; `sendAt` is an RFC 3339 string. Returns the row (201). */
+    schedule: ({ conv, text, sendAt, replyTo = null } = {}) => {
+      const json = { conv, text: String(text ?? ''), send_at: sendAt };
+      if (replyTo) json.reply_to = replyTo;
+      return request('POST', '/v1/scheduled', { json });
+    },
+    /** Edit, reschedule, or send now: {text?, sendAt?, sendNow?}. Returns the row. */
+    updateScheduled: (id, { text, sendAt, sendNow } = {}) => {
+      const json = {};
+      if (text !== undefined) json.text = String(text);
+      if (sendAt !== undefined) json.send_at = sendAt;
+      if (sendNow) json.send_now = true;
+      return request('PATCH', `/v1/scheduled/${seg(id)}`, { json });
+    },
+    /** Cancel a pending row (returns it, now `canceled`) or remove a finished one (204 → null). */
+    cancelScheduled: (id) => request('DELETE', `/v1/scheduled/${seg(id)}`),
 
     // ---------------------------------------------------------------- group DMs
     /** {group_dms: [...]}: the caller's visible group DMs. */

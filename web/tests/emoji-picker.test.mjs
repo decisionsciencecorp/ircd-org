@@ -213,3 +213,18 @@ test('composer: insert() puts a picked emoji over the selection', () => {
   assert.equal(f.input.selectionStart, 1 + '👍'.length);
   assert.equal(f.inputs.at(-1), 'a👍b');
 });
+
+test('composer: setValue restores a draft without onInput; a send reports "" so the draft is deleted', () => {
+  const f = composerFixture();
+  f.c.setValue('restored draft');
+  assert.equal(f.input.value, 'restored draft');
+  assert.equal(f.c.value(), 'restored draft');
+  assert.deepEqual(f.inputs, [], 'no typing notification and no re-save for a restore');
+  f.type('restored draft!');
+  assert.deepEqual(f.inputs, ['restored draft!']);
+  f.key('Enter');
+  assert.deepEqual(f.sent, ['restored draft!']);
+  assert.equal(f.inputs.at(-1), '', 'cleared after the send');
+  f.c.setValue('');
+  assert.equal(f.inputs.length, 2);
+});

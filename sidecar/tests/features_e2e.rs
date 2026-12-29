@@ -1,7 +1,7 @@
 //! End to end for slices 5-9 over real TCP HTTP: unread markers, activity,
 //! search, files, edits and deletes, pins, saves, and persistence across a
-//! restart. Plus group-DM metadata, and Web Push against a fake push service
-//! on loopback.
+//! restart. Plus group-DM metadata, Web Push against a fake push service
+//! on loopback, and scheduled send against a fake IRC server on loopback.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -15,7 +15,7 @@ use ircd_history::{clock, start, Config};
 use ring::agreement::{EphemeralPrivateKey, ECDH_P256};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 const ACCOUNTS: &str = "\
@@ -802,6 +802,150 @@ async fn custom_emoji_over_http_survive_restart() {
     running.stop().await.unwrap();
 }
 
+// ---------------------------------------------------------------- Drafts and sent
+
+fn msgids(rows: &Value) -> Vec<String> {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["message"]["msgid"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drafts_and_sent_over_http_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let accounts = dir.path().join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+    ))
+    .unwrap();
+    append(
+        &log,
+        &[
+            record("j1", "JOIN", "alice", "#lab", "", json!({})),
+            record("j2", "JOIN", "bob", "#lab", "", json!({})),
+            record("c1", "PRIVMSG", "alice", "#lab", "morning", json!({})),
+            record("c2", "PRIVMSG", "bob", "#lab", "hi alice", json!({})),
+            record("d1", "PRIVMSG", "alice", "bob", "psst", json!({})),
+            record("d2", "PRIVMSG", "carol", "bob", "carol here", json!({})),
+        ],
+    );
+
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    let carol = login(addr, "carol").await;
+    eventually(addr, "/v1/sent", &carol, |b| b["sent"].as_array().map(Vec::len) == Some(1)).await;
+
+    let (s, d) = send(
+        addr,
+        "PUT",
+        "/v1/drafts",
+        &alice,
+        Some(json!({"conv": "#lab", "text": "unfinished"})),
+    )
+    .await;
+    assert_eq!(s, 200, "{d}");
+    assert_eq!(d["conv"], "#lab");
+    let (s, _) = send(
+        addr,
+        "PUT",
+        "/v1/drafts",
+        &alice,
+        Some(json!({"conv": "@bob", "reply_to": "d1", "text": "thread note"})),
+    )
+    .await;
+    assert_eq!(s, 200);
+    // Bob writes his own draft in the same channel; carol tries to read.
+    let (s, _) = send(
+        addr,
+        "PUT",
+        "/v1/drafts",
+        &bob,
+        Some(json!({"conv": "#lab", "text": "bob draft"})),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(send(addr, "PUT", "/v1/drafts", &carol, Some(json!({"text": "x"}))).await.0, 400);
+    assert_eq!(get(addr, "/v1/drafts", "not-a-token").await.0, 401);
+
+    running.stop().await.unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    let carol = login(addr, "carol").await;
+
+    let (s, drafts) = get(addr, "/v1/drafts", &alice).await;
+    assert_eq!(s, 200);
+    let texts: Vec<_> = drafts["drafts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["text"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(texts.len(), 2, "{drafts}");
+    assert!(texts.contains(&"unfinished".to_string()));
+    assert!(texts.contains(&"thread note".to_string()));
+    assert!(!drafts.to_string().contains("bob draft"));
+    let (_, bobs) = get(addr, "/v1/drafts", &bob).await;
+    assert_eq!(bobs["drafts"].as_array().unwrap().len(), 1);
+    assert_eq!(bobs["drafts"][0]["text"], "bob draft");
+    let (_, carols) = get(addr, "/v1/drafts", &carol).await;
+    assert!(carols["drafts"].as_array().unwrap().is_empty());
+
+    // Empty text deletes; bob's DELETE never touches alice's draft.
+    assert_eq!(
+        send(addr, "DELETE", "/v1/drafts?conv=%40alice&reply_to=d1", &bob, None).await.0,
+        204
+    );
+    let (s, _) = send(
+        addr,
+        "PUT",
+        "/v1/drafts",
+        &alice,
+        Some(json!({"conv": "#lab", "text": ""})),
+    )
+    .await;
+    assert_eq!(s, 204);
+    let (_, drafts) = get(addr, "/v1/drafts", &alice).await;
+    assert_eq!(drafts["drafts"].as_array().unwrap().len(), 1);
+    assert_eq!(drafts["drafts"][0]["reply_to"], "d1");
+    assert_eq!(
+        send(addr, "DELETE", "/v1/drafts?conv=%40bob&reply_to=d1", &alice, None).await.0,
+        204
+    );
+    let (_, drafts) = get(addr, "/v1/drafts", &alice).await;
+    assert!(drafts["drafts"].as_array().unwrap().is_empty());
+
+    // Sent: own rows only, in visible conversations.
+    let (s, sent) = get(addr, "/v1/sent", &alice).await;
+    assert_eq!(s, 200);
+    assert_eq!(msgids(&sent["sent"]), ["d1", "c1"]);
+    assert_eq!(sent["sent"][0]["conv"], "@bob");
+    let (_, sent) = get(addr, "/v1/sent", &carol).await;
+    assert_eq!(msgids(&sent["sent"]), ["d2"]);
+    let (_, sent) = get(addr, "/v1/sent", &bob).await;
+    assert_eq!(msgids(&sent["sent"]), ["c2"]);
+    append(&log, &[record("p1", "PART", "alice", "#lab", "", json!({}))]);
+    eventually(addr, "/v1/sent", &alice, |b| {
+        b["sent"].as_array().map(Vec::len) == Some(1)
+    })
+    .await;
+
+    running.stop().await.unwrap();
+}
+
 // ---------------------------------------------------------------- Group DMs
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1250,5 +1394,238 @@ async fn web_push_for_dms_and_mentions() {
     assert_eq!(paths.len(), 3, "{paths:?}");
     assert!(paths.contains(&"/gone/old".to_string()));
 
+    running.stop().await.unwrap();
+}
+
+// ---------------------------------------------------------------- scheduled send
+
+/// Lines a fake IRC server received, and how many connections it took.
+#[derive(Clone, Default)]
+struct IrcLog {
+    lines: Arc<Mutex<Vec<String>>>,
+    conns: Arc<Mutex<usize>>,
+}
+
+impl IrcLog {
+    fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+
+    fn conns(&self) -> usize {
+        *self.conns.lock().unwrap()
+    }
+}
+
+/// A dsc-ircd stand-in on loopback (plaintext; the sidecar allows that only
+/// with `irc_upstream_insecure` on a loopback address). Each PRIVMSG is
+/// written to the event log, as the daemon would.
+async fn fake_irc_server(log: std::path::PathBuf) -> (u16, IrcLog) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = IrcLog::default();
+    let out = seen.clone();
+    tokio::spawn(async move {
+        let mut msg_seq = 0;
+        while let Ok((sock, _)) = listener.accept().await {
+            *seen.conns.lock().unwrap() += 1;
+            let (r, mut w) = sock.into_split();
+            let mut r = BufReader::new(r).lines();
+            let mut nick = String::from("*");
+            while let Ok(Some(line)) = r.next_line().await {
+                seen.lines.lock().unwrap().push(line.clone());
+                let body = line.strip_prefix('@').map_or(line.as_str(), |l| {
+                    l.split_once(' ').map_or("", |x| x.1)
+                });
+                let (cmd, rest) = body.split_once(' ').unwrap_or((body, ""));
+                let replies: Vec<String> = match cmd {
+                    "CAP" if rest.starts_with("LS") => {
+                        vec![":srv CAP * LS :sasl=PLAIN message-tags server-time".into()]
+                    }
+                    "CAP" if rest.starts_with("REQ") => {
+                        vec![format!(":srv CAP {nick} ACK {}", &rest[4..])]
+                    }
+                    "CAP" => vec![
+                        format!(":srv 001 {nick} :Welcome to DSC"),
+                        format!(":srv 376 {nick} :End of MOTD"),
+                    ],
+                    "NICK" => {
+                        nick = rest.to_string();
+                        vec![]
+                    }
+                    "AUTHENTICATE" if rest == "PLAIN" => vec!["AUTHENTICATE +".into()],
+                    "AUTHENTICATE" => vec![format!(":srv 903 {nick} :SASL authentication successful")],
+                    "PING" => vec![format!(":srv PONG srv {rest}")],
+                    "JOIN" => vec![format!(":{nick}!{nick}@dsc.local JOIN {rest}")],
+                    "PRIVMSG" => {
+                        let (target, text) = rest.split_once(" :").unwrap();
+                        msg_seq += 1;
+                        append(
+                            &log,
+                            &[record(&format!("sch{msg_seq}"), "PRIVMSG", &nick, target, text, json!({}))],
+                        );
+                        vec![]
+                    }
+                    "QUIT" => break,
+                    _ => vec![],
+                };
+                for reply in replies {
+                    if w.write_all(format!("{reply}\r\n").as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    (port, out)
+}
+
+fn b64_decode(s: &str) -> Vec<u8> {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in s.bytes().filter(|&c| c != b'=') {
+        acc = (acc << 6) | T.iter().position(|&t| t == c).unwrap() as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+async fn scheduled_row(addr: SocketAddr, token: &str, id: i64) -> Value {
+    let (s, b) = get(addr, "/v1/scheduled", token).await;
+    assert_eq!(s, 200, "{b}");
+    b["scheduled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduled_send_over_http_and_irc() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let accounts = dir.path().join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    // Test-only bytes; never a real secret.
+    let key = dir.path().join("session.key");
+    std::fs::write(&key, b"test-only-session-secret-0123456789abcdef").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (irc_port, irc) = fake_irc_server(log.clone()).await;
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\nsession_secret_file = \"{}\"\n\
+         irc_upstream = \"irc://127.0.0.1:{irc_port}\"\nirc_upstream_insecure = true\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+        key.display(),
+    ))
+    .unwrap();
+    append(
+        &log,
+        &[
+            record("j1", "JOIN", "alice", "#lab", "", json!({})),
+            record("j2", "JOIN", "bob", "#lab", "", json!({})),
+            record("c1", "PRIVMSG", "bob", "#lab", "standup at ten", json!({})),
+        ],
+    );
+
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    eventually(addr, "/v1/sent", &bob, |b| b["sent"].as_array().map(Vec::len) == Some(1)).await;
+
+    let in_an_hour = clock::format_ts(now_ms() + 3_600_000);
+    let (s, row) = send(
+        addr,
+        "POST",
+        "/v1/scheduled",
+        &alice,
+        Some(json!({"conv": "#lab", "reply_to": "c1", "text": "notes from the future", "send_at": in_an_hour})),
+    )
+    .await;
+    assert_eq!(s, 201, "{row}");
+    assert_eq!(row["status"], "pending");
+    let id = row["id"].as_i64().unwrap();
+
+    // Bob shares #lab but cannot see, edit, send, or cancel alice's row.
+    let (_, b) = get(addr, "/v1/scheduled", &bob).await;
+    assert!(b["scheduled"].as_array().unwrap().is_empty());
+    let path = format!("/v1/scheduled/{id}");
+    assert_eq!(send(addr, "PATCH", &path, &bob, Some(json!({"send_now": true}))).await.0, 404);
+    assert_eq!(send(addr, "PATCH", &path, &bob, Some(json!({"text": "bob"}))).await.0, 404);
+    assert_eq!(send(addr, "DELETE", &path, &bob, None).await.0, 404);
+    assert_eq!(irc.conns(), 0, "nothing is due");
+
+    // Send now: the worker signs in with a ticket and posts the reply.
+    let (s, b) = send(addr, "PATCH", &path, &alice, Some(json!({"send_now": true}))).await;
+    assert_eq!(s, 200, "{b}");
+    let sent = eventually(addr, "/v1/scheduled", &alice, |b| {
+        b["scheduled"][0]["status"] == "sent"
+    })
+    .await;
+    assert_eq!(sent["scheduled"][0]["text"], "notes from the future");
+    assert!(sent["scheduled"][0]["error"].is_null());
+    let lines = irc.lines();
+    assert!(
+        lines.contains(&"@+draft/reply=c1 PRIVMSG #lab :notes from the future".to_string()),
+        "{lines:?}"
+    );
+    let payload = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("AUTHENTICATE ").filter(|p| *p != "PLAIN"))
+        .unwrap();
+    let plain = String::from_utf8(b64_decode(payload)).unwrap();
+    assert!(plain.starts_with("\0alice\0dsc-t1.alice."), "a ticket, not a password");
+    assert!(!plain.contains("alice-pass"));
+    // The daemon logged it, so it shows up in alice's sent list.
+    eventually(addr, "/v1/sent", &alice, |b| {
+        b["sent"][0]["message"]["text"] == "notes from the future"
+    })
+    .await;
+
+    // Cancel: never sent.
+    let in_a_day = clock::format_ts(now_ms() + 86_400_000);
+    let (s, row) = send(
+        addr,
+        "POST",
+        "/v1/scheduled",
+        &alice,
+        Some(json!({"conv": "@bob", "text": "never mind", "send_at": in_a_day})),
+    )
+    .await;
+    assert_eq!(s, 201, "{row}");
+    let cancel_id = row["id"].as_i64().unwrap();
+    let (s, b) = send(addr, "DELETE", &format!("/v1/scheduled/{cancel_id}"), &alice, None).await;
+    assert_eq!((s, b["status"].as_str()), (200, Some("canceled")));
+    let (s, _) = send(
+        addr,
+        "PATCH",
+        &format!("/v1/scheduled/{cancel_id}"),
+        &alice,
+        Some(json!({"send_now": true})),
+    )
+    .await;
+    assert_eq!(s, 409);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(irc.conns(), 1, "the canceled row never reached IRC");
+
+    // Rows survive a restart.
+    running.stop().await.unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    assert_eq!(scheduled_row(addr, &alice, id).await["status"], "sent");
+    assert_eq!(scheduled_row(addr, &alice, cancel_id).await["status"], "canceled");
     running.stop().await.unwrap();
 }

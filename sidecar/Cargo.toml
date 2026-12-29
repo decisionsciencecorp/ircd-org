@@ -30,6 +30,11 @@ subtle = "2"
 ring = "0.17"
 # Web Push delivery to the browser vendors' push services over HTTPS.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# Scheduled send: the delivery worker's TLS / WSS client to the daemon. The
+# same rustls (ring provider) and web roots reqwest already uses.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 tempfile = "3"

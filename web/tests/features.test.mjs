@@ -3,7 +3,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createApi } from '../public/js/core/api.js';
+import { createApi, SESSION_KEY } from '../public/js/core/api.js';
 import { createClient } from '../public/js/core/client.js';
 import {
   API_RETRY_MS,
@@ -18,6 +18,9 @@ import { threadItems } from '../public/js/core/meta.js';
 import { messageActions, runMessageAction } from '../public/js/core/mobile.js';
 import { createPush } from '../public/js/core/push.js';
 import { getConversation } from '../public/js/core/state.js';
+import { byteLength, createDraftStore, DRAFT_SYNC_MS, draftKey } from '../public/js/core/drafts.js';
+import { draftPencil, DRAFTS_TABS, renderDraftsSent } from '../public/js/ui/panels.js';
+import { installMiniDom } from './helpers/mini-dom.mjs';
 import { memoryStorage } from '../public/js/core/storage.js';
 import { createFakeClock, socketFactory } from './helpers/fakes.mjs';
 import { apiMsg, createFakeSidecar, flush, settle } from './helpers/fake-sidecar.mjs';
@@ -37,11 +40,35 @@ function historyBatch(s, target, ids, { author = 'bob' } = {}) {
   s.recv(':srv BATCH -h');
 }
 
-async function boot({ apiEnabled = true, history = [1, 2, 3], setup = null, visible = true, push = null } = {}) {
+async function boot({
+  apiEnabled = true,
+  history = [1, 2, 3],
+  setup = null,
+  visible = true,
+  push = null,
+  // Session tickets: a sidecar with session_secret_file, the page's Web
+  // Storage, "Stay signed in", and a reload (resume instead of a password).
+  tickets = false,
+  stores = null,
+  remember = false,
+  resume = false,
+  sidecar = null,
+  // Web Storage for composer drafts (localStorage in the browser).
+  storage = null,
+  account = 'alice',
+  password = 'pw',
+} = {}) {
   const clock = createFakeClock();
-  const sc = createFakeSidecar();
+  const sc = sidecar || createFakeSidecar();
+  if (tickets) sc.tickets = true;
   if (setup) setup(sc);
-  const api = createApi({ baseUrl: '/api', fetch: sc.fetch, setTimeout: clock.setTimeout });
+  const api = createApi({
+    baseUrl: '/api',
+    fetch: sc.fetch,
+    setTimeout: clock.setTimeout,
+    sessionStorage: stores?.short || null,
+    localStorage: stores?.long || null,
+  });
   const sf = socketFactory();
   const client = createClient({
     config: { workspace: 'Org chat', ircUrl: '/irc', apiUrl: '/api', defaultChannels: [], allowInsecure: false, apiEnabled },
@@ -71,25 +98,29 @@ async function boot({ apiEnabled = true, history = [1, 2, 3], setup = null, visi
     revokeObjectURL: (u) => blobs.revoked.push(u),
     logger: (...a) => logs.push(a),
     push: push ? push(api, clock) : null,
+    storage,
   });
-  assert.equal(features.signIn('alice', 'pw'), true);
+  if (resume) assert.equal(await features.resume(), true);
+  else assert.equal(features.signIn(account, password, { remember }), true);
   const s = sf.sockets[0];
   s.open();
   s.recv(LS);
   const req = s.sent.find((l) => l.startsWith('CAP REQ'));
   s.recv(`:srv CAP * ACK :${req.slice('CAP REQ :'.length)}`);
   s.recv('AUTHENTICATE +');
-  s.recv(':srv 900 * alice!alice@dsc.local alice :You are now logged in as alice');
+  const me = account;
+  s.recv(`:srv 900 * ${me}!${me}@dsc.local ${me} :You are now logged in as ${me}`);
   s.recv(':srv 903 * :SASL authentication successful');
-  s.recv(':srv 001 alice :Welcome');
-  s.recv(':srv 005 alice CHATHISTORY=200 PREFIX=(o)@ :are supported');
-  s.recv('@account=alice :alice!alice@dsc.local JOIN #general');
-  s.recv(':srv 353 alice = #general :@alice bob carol');
-  s.recv(':srv 366 alice #general :End of /NAMES list.');
+  s.recv(`:srv 001 ${me} :Welcome`);
+  s.recv(`:srv 005 ${me} CHATHISTORY=200 PREFIX=(o)@ :are supported`);
+  s.recv(`@account=${me} :${me}!${me}@dsc.local JOIN #general`);
+  s.recv(`:srv 353 ${me} = #general :@alice bob carol`);
+  s.recv(`:srv 366 ${me} #general :End of /NAMES list.`);
   historyBatch(s, '#general', history);
   await settle(clock, 1000);
   const state = client.state;
   return {
+    sf,
     clock,
     sc,
     api,
@@ -1309,4 +1340,503 @@ test('group DMs: a sidecar without group-DM routes still signs in; a failing met
   const member = t.features._debug.waitMember(GDM);
   await settle(t.clock, 6000, 100);
   assert.equal(await member, false);
+});
+
+// ------------------------------------------------------------ session tickets
+
+/** Decode the SASL PLAIN payload the client sent on socket `s`. */
+function saslPlain(s) {
+  const line = s.sent.find((l) => l.startsWith('AUTHENTICATE ') && l !== 'AUTHENTICATE PLAIN');
+  const [, authzid, authcid, secret] = Buffer.from(line.slice('AUTHENTICATE '.length), 'base64').toString('utf8').match(/^([^\0]*)\0([^\0]*)\0(.*)$/s);
+  return { authzid, authcid, secret };
+}
+
+function pageStores() {
+  return { short: memoryStorage(), long: memoryStorage() };
+}
+
+function dumpStores({ short, long }) {
+  return [short, long].map((st) => st.keys().map((k) => `${k}=${st.getItem(k)}`).join('\n')).join('\n');
+}
+
+/** Advance the clock until socket number `n` exists (or `ms` pass). */
+async function untilSockets(t, n, ms = 120_000) {
+  await flush();
+  for (let i = 0; i < ms && t.sf.sockets.length < n; i += 50) {
+    t.clock.advance(50);
+    await flush();
+  }
+}
+
+/** Drive a fresh socket through registration (after a reconnect). */
+async function register(t, s) {
+  s.open();
+  s.recv(LS);
+  const req = s.sent.find((l) => l.startsWith('CAP REQ'));
+  s.recv(`:srv CAP * ACK :${req.slice('CAP REQ :'.length)}`);
+  s.recv('AUTHENTICATE +');
+  s.recv(':srv 903 * :SASL authentication successful');
+  s.recv(':srv 001 alice :Welcome');
+  await settle(t.clock, 1000);
+}
+
+test('tickets: after sign-in the password is gone and storage holds only the bearer token', async () => {
+  const stores = pageStores();
+  const t = await boot({ tickets: true, stores });
+  assert.equal(t.state.side.status, 'ok');
+  assert.equal(saslPlain(t.s).secret, 'pw', 'first IRC sign-in used the password');
+  assert.equal(t.api.ticketMode, true);
+  assert.equal(t.api.hasPassword(), false, 'API client dropped the password');
+  assert.equal(t.client.hasPassword(), false, 'IRC client dropped the password');
+  assert.equal(t.client.usesTickets(), true);
+  const all = dumpStores(stores);
+  assert.ok(!all.includes('pw"') && !all.includes('password'), `no password in storage: ${all}`);
+  assert.equal(stores.long.size, 0, 'sessionStorage unless Stay signed in');
+  const saved = JSON.parse(stores.short.getItem(SESSION_KEY));
+  assert.deepEqual(Object.keys(saved).sort(), ['account', 'token', 'v']);
+  assert.ok(t.sc.tokens.has(saved.token));
+
+  // A reconnect asks the sidecar for a fresh ticket; no password is sent.
+  t.s.serverClose();
+  await untilSockets(t, 2);
+  const s2 = t.sf.sockets[1];
+  assert.ok(s2, 'reconnected');
+  await register(t, s2);
+  assert.equal(t.sc.callsTo('POST', '/v1/session/irc-ticket').length, 1);
+  assert.equal(saslPlain(s2).secret, t.sc.minted.at(-1));
+  assert.match(saslPlain(s2).secret, /^dsc-t1\.alice\./);
+  assert.equal(t.client.hasPassword(), false);
+  assert.equal(t.sc.callsTo('POST', '/v1/session').length, 1, 'no password re-login');
+});
+
+test('tickets: Stay signed in uses localStorage; pageHide keeps the stored session', async () => {
+  const stores = pageStores();
+  const t = await boot({ tickets: true, stores, remember: true });
+  assert.deepEqual(t.sc.callsTo('POST', '/v1/session')[0].body, { account: 'alice', password: 'pw', remember: true });
+  assert.equal(stores.short.size, 0);
+  assert.equal(stores.long.size, 1);
+  assert.ok(!dumpStores(stores).includes('pw"'));
+  t.features.pageHide();
+  await flush();
+  assert.equal(t.sc.callsTo('DELETE', '/v1/session').length, 0, 'a reload must be able to resume');
+  assert.equal(t.api.hasToken(), true);
+});
+
+test('tickets: reload resumes with /v1/session/irc-ticket and no password', async () => {
+  const stores = pageStores();
+  const first = await boot({ tickets: true, stores });
+  first.features.pageHide();
+  const sidecar = first.sc;
+  const before = sidecar.callsTo('POST', '/v1/session').length;
+
+  // The reloaded page: new client, new API, same storage and sidecar.
+  const t = await boot({ tickets: true, stores, sidecar, resume: true });
+  assert.equal(sidecar.callsTo('POST', '/v1/session').length, before, 'no password login on reload');
+  const ticketCalls = sidecar.callsTo('POST', '/v1/session/irc-ticket');
+  assert.equal(ticketCalls.length, 1);
+  const stored = JSON.parse(stores.short.getItem(SESSION_KEY));
+  assert.equal(ticketCalls[0].headers.authorization, `Bearer ${stored.token}`);
+  const sasl = saslPlain(t.s);
+  assert.equal(sasl.authcid, 'alice');
+  assert.equal(sasl.secret, sidecar.minted.at(-1), 'SASL used the fresh ticket');
+  assert.equal(t.state.registeredOnce, true);
+  assert.equal(t.state.side.status, 'ok', 'the stored token serves the sidecar too');
+  assert.equal(t.client.hasPassword(), false);
+  assert.equal(t.api.hasPassword(), false);
+  assert.ok(!dumpStores(stores).includes('pw"'));
+});
+
+test('tickets: sign-out clears storage and revokes; the next reload shows the login form', async () => {
+  const stores = pageStores();
+  const t = await boot({ tickets: true, stores, remember: true });
+  const token = JSON.parse(stores.long.getItem(SESSION_KEY)).token;
+  t.features.signOut();
+  await flush();
+  assert.equal(stores.short.size + stores.long.size, 0, 'storage cleared');
+  const del = t.sc.callsTo('DELETE', '/v1/session');
+  assert.equal(del.length, 1);
+  assert.equal(del[0].headers.authorization, `Bearer ${token}`);
+  assert.equal(t.sc.tokens.has(token), false, 'revoked');
+  assert.equal(t.state.connection.status, 'idle');
+
+  // Reload: nothing to resume.
+  const sf = socketFactory();
+  const clock = createFakeClock();
+  const api = createApi({ baseUrl: '/api', fetch: t.sc.fetch, setTimeout: clock.setTimeout, sessionStorage: stores.short, localStorage: stores.long });
+  const client = createClient({
+    config: { workspace: 'Org chat', ircUrl: '/irc', apiUrl: '/api', defaultChannels: [], allowInsecure: false, apiEnabled: true },
+    location: HTTPS,
+    createSocket: sf.create,
+    storage: memoryStorage(),
+    timers: clock,
+    now: clock.now,
+  });
+  const features = createFeatures({ client, api, timers: clock, now: clock.now, location: HTTPS });
+  assert.equal(await features.resume(), false);
+  assert.equal(sf.sockets.length, 0, 'no IRC connection without a stored session');
+});
+
+test('tickets: a revoked session on reconnect ends the sign-in and forgets storage', async () => {
+  const stores = pageStores();
+  const t = await boot({ tickets: true, stores });
+  t.sc.expireTokens(); // revoked elsewhere, or expired
+  t.s.serverClose();
+  await settle(t.clock, 60_000);
+  assert.equal(t.sf.sockets.length, 1, 'no reconnect without a ticket');
+  assert.equal(t.state.connection.status, 'failed');
+  assert.match(t.state.connection.error, /saved sign-in has ended/);
+  assert.equal(stores.short.size, 0);
+  assert.equal(t.client.hasCredentials(), false);
+});
+
+test('tickets: an IRC 904 for a ticket forgets and revokes the stored session', async () => {
+  const stores = pageStores();
+  const first = await boot({ tickets: true, stores });
+  const sidecar = first.sc;
+  const clock = createFakeClock();
+  const sf = socketFactory();
+  const api = createApi({ baseUrl: '/api', fetch: sidecar.fetch, setTimeout: clock.setTimeout, sessionStorage: stores.short, localStorage: stores.long });
+  const client = createClient({
+    config: { workspace: 'Org chat', ircUrl: '/irc', apiUrl: '/api', defaultChannels: [], allowInsecure: false, apiEnabled: true },
+    location: HTTPS,
+    createSocket: sf.create,
+    storage: memoryStorage(),
+    timers: clock,
+    now: clock.now,
+    random: () => 1,
+  });
+  const features = createFeatures({ client, api, timers: clock, now: clock.now, location: HTTPS });
+  assert.equal(await features.resume(), true);
+  const s = sf.sockets[0];
+  s.open();
+  s.recv(LS);
+  const req = s.sent.find((l) => l.startsWith('CAP REQ'));
+  s.recv(`:srv CAP * ACK :${req.slice('CAP REQ :'.length)}`);
+  s.recv('AUTHENTICATE +');
+  s.recv(':srv 904 * :SASL authentication failed');
+  await settle(clock, 1000);
+  assert.equal(client.state.connection.status, 'failed');
+  assert.match(client.state.connection.error, /saved sign-in has ended/);
+  assert.equal(stores.short.size + stores.long.size, 0);
+  assert.ok(sidecar.callsTo('DELETE', '/v1/session').length >= 1, 'revoked');
+});
+
+test('without a secret on the sidecar, sign-in is password-only and nothing is stored', async () => {
+  const stores = pageStores();
+  const t = await boot({ stores, remember: true });
+  assert.equal(t.state.side.status, 'ok');
+  assert.equal(t.api.ticketMode, false);
+  assert.equal(t.client.usesTickets(), false);
+  assert.equal(t.client.hasPassword(), true, 'v1: IRC reconnects still use the in-memory password');
+  assert.equal(stores.short.size + stores.long.size, 0);
+  assert.equal(t.sc.callsTo('POST', '/v1/session/irc-ticket').length, 0);
+  // v1 pageHide still revokes at once.
+  t.features.pageHide();
+  await flush();
+  assert.equal(t.sc.callsTo('DELETE', '/v1/session').length, 1);
+});
+
+// ---------------------------------------------------------------- drafts and Drafts & sent
+
+const DRAFTS_KEY = 'ircd-chat.drafts.alice';
+const storedDrafts = (st, key = DRAFTS_KEY) => JSON.parse(st.getItem(key) || '[]');
+
+test('drafts: Web Storage at once, one debounced PUT, restored after a reload', async () => {
+  const storage = memoryStorage();
+  const t = await boot({ storage });
+  const { features, sc, clock } = t;
+  assert.equal(features.draft('#general'), '');
+
+  assert.equal(features.setDraft('#general', 'hel'), true);
+  // Saved locally before any request.
+  assert.deepEqual(storedDrafts(storage).map((d) => [d.conv, d.text, d.dirty]), [['#general', 'hel', true]]);
+  assert.equal(sc.callsTo('PUT', '/v1/drafts').length, 0);
+  await settle(clock, DRAFT_SYNC_MS - 200);
+  features.setDraft('#general', 'hello');
+  await settle(clock, DRAFT_SYNC_MS - 200);
+  assert.equal(sc.callsTo('PUT', '/v1/drafts').length, 0, 'still typing: no request yet');
+  await settle(clock, 400);
+  const puts = sc.callsTo('PUT', '/v1/drafts');
+  assert.equal(puts.length, 1, 'one PUT after ~800ms of quiet');
+  assert.deepEqual(puts[0].body, { conv: '#general', text: 'hello' });
+  assert.deepEqual(sc.drafts.map((d) => [d.account, d.conv, d.text]), [['alice', '#general', 'hello']]);
+  assert.equal(storedDrafts(storage)[0].dirty, false, 'synced');
+  assert.equal(features.hasDraft('#general'), true);
+  assert.equal(features.hasDraft(t.conv('#general')), true);
+
+  // Thread reply boxes are their own drafts (reply_to).
+  features.setDraft('#general', 'in the thread', 'dsc1');
+  await settle(clock, DRAFT_SYNC_MS + 100);
+  assert.deepEqual(sc.callsTo('PUT', '/v1/drafts').at(-1).body, { conv: '#general', reply_to: 'dsc1', text: 'in the thread' });
+  assert.equal(features.draft('#general'), 'hello');
+  assert.equal(features.draft('#general', 'dsc1'), 'in the thread');
+
+  // Reload in this browser: restored from Web Storage as soon as sign-in starts.
+  const again = await boot({ storage, sidecar: sc });
+  assert.equal(again.features.draft('#general'), 'hello');
+  assert.equal(again.features.draft('#general', 'dsc1'), 'in the thread');
+
+  // Another browser (empty storage): restored from GET /v1/drafts.
+  const elsewhere = await boot({ storage: memoryStorage(), sidecar: sc });
+  assert.equal(elsewhere.features.draft('#general'), 'hello');
+  assert.equal(elsewhere.features.draft(elsewhere.conv('#general'), 'dsc1'), 'in the thread');
+  assert.equal(elsewhere.state.side.drafts.length, 2);
+});
+
+test('drafts: erasing or sending deletes; a draft cleared while the sidecar is down stays cleared', async () => {
+  const storage = memoryStorage();
+  const t = await boot({ storage });
+  const { features, sc, clock } = t;
+  features.setDraft('#general', 'temporary');
+  await settle(clock, DRAFT_SYNC_MS + 100);
+  assert.equal(sc.drafts.length, 1);
+
+  // The composer reports '' after a send (or the text was erased).
+  features.setDraft('#general', '');
+  assert.equal(features.draft('#general'), '');
+  assert.equal(features.hasDraft('#general'), false);
+  await settle(clock, DRAFT_SYNC_MS + 100);
+  const dels = sc.callsTo('DELETE', '/v1/drafts');
+  assert.equal(dels.length, 1);
+  assert.equal(dels[0].query.get('conv'), '#general');
+  assert.equal(sc.drafts.length, 0);
+  assert.equal(storage.getItem(DRAFTS_KEY), null, 'nothing left in storage');
+
+  // Whitespace only counts as empty.
+  features.setDraft('#general', 'x');
+  features.setDraft('#general', '   ');
+  assert.equal(features.hasDraft('#general'), false);
+  await settle(clock, DRAFT_SYNC_MS + 100);
+
+  // Sidecar copy exists, then the text is cleared while the sidecar is down:
+  // the next session start must not bring it back.
+  features.setDraft('@bob', 'keep me?');
+  await settle(clock, DRAFT_SYNC_MS + 100);
+  assert.equal(sc.drafts.filter((d) => d.conv === '@bob').length, 1);
+  sc.down = true;
+  features.setDraft('@bob', '');
+  await settle(clock, DRAFT_SYNC_MS + 100);
+  assert.equal(storedDrafts(storage).find((d) => d.conv === '@bob').dirty, true, 'pending delete kept');
+  sc.down = false;
+  const reload = await boot({ storage, sidecar: sc });
+  assert.equal(reload.features.draft('@bob'), '', 'not restored from the stale sidecar copy');
+  await settle(reload.clock, 100);
+  assert.equal(sc.drafts.filter((d) => d.conv === '@bob').length, 0, 'the pending delete was sent');
+});
+
+test('drafts: private per account on a shared browser; sign-out keeps nothing already synced', async () => {
+  const storage = memoryStorage();
+  const t = await boot({ storage });
+  t.features.setDraft('#general', 'alice private draft');
+  await settle(t.clock, DRAFT_SYNC_MS + 100);
+  t.features.signOut();
+  await flush();
+  assert.equal(storage.getItem(DRAFTS_KEY), null, 'synced drafts leave this browser on sign-out');
+  assert.equal(t.features.draft('#general'), '');
+
+  // Bob on the same browser and the same sidecar sees none of alice's drafts.
+  const bob = await boot({ storage, sidecar: t.sc, account: 'bob', password: 'pw2' });
+  assert.equal(bob.state.side.status, 'ok');
+  assert.equal(bob.features.draft('#general'), '');
+  assert.deepEqual(bob.features.draftList(), []);
+  const gets = t.sc.callsTo('GET', '/v1/drafts');
+  assert.equal(gets.at(-1).account, 'bob');
+  bob.features.setDraft('#general', 'bob draft');
+  await settle(bob.clock, DRAFT_SYNC_MS + 100);
+  assert.deepEqual(
+    t.sc.drafts.map((d) => [d.account, d.text]).sort(),
+    [['alice', 'alice private draft'], ['bob', 'bob draft']],
+  );
+  assert.ok(!storage.keys().some((k) => k.endsWith('alice') && storage.getItem(k).includes('alice private')));
+  assert.ok(!(storage.getItem('ircd-chat.drafts.bob') || '').includes('alice'));
+  // Alice signs in again elsewhere: her draft is back, bob's is not.
+  const alice = await boot({ storage: memoryStorage(), sidecar: t.sc });
+  assert.equal(alice.features.draft('#general'), 'alice private draft');
+  assert.ok(!alice.features.draftList().some((d) => d.text === 'bob draft'));
+  // No credentials in draft storage.
+  for (const k of storage.keys()) assert.doesNotMatch(storage.getItem(k), /pw2?"|password|token/);
+});
+
+test('drafts: an older sidecar without /v1/drafts keeps drafts local and still signs in', async () => {
+  const storage = memoryStorage();
+  const t = await boot({
+    storage,
+    setup(sc) {
+      sc.on('GET', '/v1/drafts', () => ({ status: 404, body: { error: 'not found' } }));
+      sc.on('PUT', '/v1/drafts', () => ({ status: 404, body: { error: 'not found' } }));
+    },
+  });
+  assert.equal(t.state.side.status, 'ok');
+  t.features.setDraft('#general', 'local only');
+  await settle(t.clock, DRAFT_SYNC_MS + 100);
+  assert.equal(t.state.side.status, 'ok', 'a 404 does not mark the sidecar down');
+  assert.equal(t.features.draft('#general'), 'local only');
+});
+
+test('pencil: hasDraft drives the sidebar marker', async () => {
+  const uninstall = installMiniDom();
+  try {
+    const t = await boot({ storage: memoryStorage() });
+    const revBefore = t.state.side.draftsRev;
+    assert.equal(draftPencil(t.features.hasDraft('#general')), null);
+    t.features.setDraft('#general', 'a');
+    assert.equal(t.state.side.draftsRev, revBefore + 1, 'the sidebar re-renders when a draft appears');
+    t.features.setDraft('#general', 'ab');
+    assert.equal(t.state.side.draftsRev, revBefore + 1, 'not on every keystroke');
+    const pencil = draftPencil(t.features.hasDraft('#general'));
+    assert.equal(pencil.dataset.testid, 'draft-pencil');
+    assert.equal(pencil.getAttribute('aria-label'), 'Draft');
+    assert.equal(draftPencil(t.features.hasDraft('@bob')), null);
+    t.features.setDraft('#general', '');
+    assert.equal(t.state.side.draftsRev, revBefore + 2);
+    assert.equal(draftPencil(t.features.hasDraft('#general')), null);
+  } finally {
+    uninstall();
+  }
+});
+
+test('Drafts & sent: open a draft focused, delete it, jump to a sent message', async () => {
+  const t = await boot({
+    storage: memoryStorage(),
+    setup(sc) {
+      sc.sent.push(
+        { id: 7, account: 'alice', conv: '#general', message: apiMsg('dsc2', 'alice', 'history 2') },
+        { id: 9, account: 'bob', conv: '#general', message: apiMsg('dsc3', 'bob', 'not mine') },
+      );
+      sc.on('GET', '/v1/threads/([^/]+)', (req) => ({ parent: apiMsg(req.params[0], 'bob', 'root'), replies: [], has_more: false }));
+    },
+  });
+  const { features, sc, state, clock } = t;
+  await t.recv("@account=bob :bob!bob@dsc.local PRIVMSG alice :hi");
+  features.setDraft('@bob', 'to bob');
+  features.setDraft('#general', 'reply draft', 'dsc1');
+  await settle(clock, DRAFT_SYNC_MS + 100);
+  const list = features.draftList();
+  assert.deepEqual(list.map((d) => [d.conv, d.replyTo, d.text]).sort(), [['#general', 'dsc1', 'reply draft'], ['@bob', null, 'to bob']]);
+
+  // Open: the DM becomes active; a thread draft opens its thread.
+  assert.equal(features.openDraft(list.find((d) => d.conv === '@bob')), true);
+  assert.equal(state.activeKey, 'bob');
+  assert.equal(features.openDraft(list.find((d) => d.replyTo === 'dsc1')), true);
+  await flush();
+  assert.equal(state.activeKey, '#general');
+  assert.deepEqual([state.side.thread.key, state.side.thread.root], ['#general', 'dsc1']);
+  assert.equal(features.openDraft({ conv: '#nowhere', replyTo: null, text: 'x' }), false);
+
+  // Delete: DELETE /v1/drafts at once, gone from the list and the pencil.
+  assert.equal(await features.deleteDraft(list.find((d) => d.conv === '@bob')), true);
+  const del = sc.callsTo('DELETE', '/v1/drafts').at(-1);
+  assert.equal(del.query.get('conv'), '@bob');
+  assert.equal(del.query.get('reply_to'), null);
+  assert.equal(features.hasDraft('@bob'), false);
+  assert.deepEqual(features.draftList().map((d) => d.conv), ['#general']);
+  assert.deepEqual(sc.drafts.map((d) => d.conv), ['#general']);
+  await features.deleteDraft(features.draftList()[0]);
+  assert.equal(sc.callsTo('DELETE', '/v1/drafts').at(-1).query.get('reply_to'), 'dsc1');
+  assert.equal(sc.drafts.length, 0);
+
+  // Sent: only the caller's own rows; jumping opens the conversation at the message.
+  await features.loadSent();
+  assert.equal(state.side.sent.loaded, true);
+  assert.deepEqual(state.side.sent.items.map((i) => i.message.msgid), ['dsc2']);
+  const item = state.side.sent.items[0];
+  assert.equal(await features.jumpTo(item.conv, item.message.msgid), true);
+  assert.equal(state.side.highlight.msgid, 'dsc2');
+});
+
+test('Drafts & sent view: tabs, open/delete/jump handlers, Scheduled empty state', () => {
+  const uninstall = installMiniDom();
+  try {
+    const calls = [];
+    const drafts = [
+      { key: '#general\u001f', conv: '#general', replyTo: null, text: 'line one\nline two', ts: '2026-12-28T12:00:00.000Z' },
+      { key: '@bob\u001fm1', conv: '@bob', replyTo: 'm1', text: '<img src=x onerror=alert(1)>', ts: '2026-12-28T11:00:00.000Z' },
+    ];
+    const sent = { items: [{ id: 4, conv: '#general', message: apiMsg('s1', 'alice', 'shipped it') }], hasMore: true, loading: false, error: null, loaded: true };
+    const handlers = {
+      now: Date.parse('2026-12-28T13:00:00Z'),
+      title: (l) => (l === '@bob' ? 'bob' : l),
+      onTab: (tab) => calls.push(['tab', tab]),
+      onOpen: (d) => calls.push(['open', d.conv, d.replyTo]),
+      onDelete: (d) => calls.push(['delete', d.conv]),
+      onJump: (it) => calls.push(['jump', it.conv, it.message.msgid]),
+      onMore: () => calls.push(['more']),
+    };
+    const box = document.createElement('div');
+    renderDraftsSent(box, { tab: 'drafts', drafts, sent }, handlers);
+    const tabs = box.byTestid('drafts-tabs')[0];
+    assert.deepEqual(tabs.children.map((b) => b.dataset.tab), DRAFTS_TABS.map((x) => x.id));
+    assert.equal(box.byTestid('drafts-tab-drafts')[0].getAttribute('aria-pressed'), 'true');
+    assert.equal(box.byTestid('drafts-tab-drafts')[0].textContent, 'Drafts (2)');
+    const items = box.byTestid('draft-item');
+    assert.equal(items.length, 2);
+    assert.equal(box.byTestid('draft-text')[0].textContent, 'line one line two');
+    // Markup in a draft stays text.
+    assert.equal(box.byTestid('draft-text')[1].textContent, '<img src=x onerror=alert(1)>');
+    assert.equal(box.findAll((e) => e.tagName === 'IMG').length, 0);
+    assert.match(items[1].textContent, /To bob \(thread reply\)/);
+    box.byTestid('draft-open')[1].click();
+    box.byTestid('draft-delete')[0].click();
+    box.byTestid('drafts-tab-sent')[0].click();
+    assert.deepEqual(calls, [['open', '@bob', 'm1'], ['delete', '#general'], ['tab', 'sent']]);
+
+    calls.length = 0;
+    renderDraftsSent(box, { tab: 'scheduled', drafts, sent }, handlers);
+    const empty = box.byTestid('scheduled-empty');
+    assert.equal(empty.length, 1);
+    assert.match(empty[0].textContent, /No scheduled messages/);
+    assert.equal(box.byTestid('draft-item').length, 0);
+
+    renderDraftsSent(box, { tab: 'sent', drafts, sent }, handlers);
+    assert.equal(box.byTestid('sent-text')[0].textContent, 'shipped it');
+    box.byTestid('sent-item')[0].click();
+    box.byTestid('sent-more')[0].click();
+    assert.deepEqual(calls, [['jump', '#general', 's1'], ['more']]);
+
+    renderDraftsSent(box, { tab: 'drafts', drafts: [], sent: { ...sent, items: [], hasMore: false } }, handlers);
+    assert.equal(box.byTestid('drafts-empty').length, 1);
+    renderDraftsSent(box, { tab: 'sent', drafts: [], sent: { items: [], hasMore: false, loading: false, error: null, loaded: true } }, handlers);
+    assert.equal(box.byTestid('sent-empty').length, 1);
+  } finally {
+    uninstall();
+  }
+});
+
+test('draft store: tombstones, merge keeps unsynced edits, bad storage is ignored', () => {
+  const st = memoryStorage();
+  const store = createDraftStore({ storage: st, now: () => Date.parse('2026-12-28T12:00:00Z') });
+  store.load('Alice');
+  const a = store.set('#Lab', null, 'one');
+  assert.deepEqual([a.changed, a.had, a.has], [true, false, true]);
+  assert.equal(store.text('#lab'), 'one', 'labels are casefolded');
+  store.synced(a.key, 'one');
+  store.set('@bob', 'm1', 'reply');
+  // Server says: #lab changed elsewhere, @bob unknown, #new appeared.
+  const changed = store.merge([
+    { conv: '#lab', reply_to: null, text: 'one (edited elsewhere)', updated_at: '2026-12-28T12:05:00Z' },
+    { conv: '#new', reply_to: null, text: 'fresh', updated_at: '2026-12-28T12:06:00Z' },
+    { conv: '#blank', reply_to: null, text: '   ' },
+  ]);
+  assert.equal(changed, true);
+  assert.equal(store.text('#lab'), 'one (edited elsewhere)', 'synced entries follow the sidecar');
+  assert.equal(store.text('@bob', 'm1'), 'reply', 'unsynced edits win');
+  assert.equal(store.text('#new'), 'fresh');
+  assert.equal(store.text('#blank'), '');
+  assert.deepEqual(store.list().map((d) => d.conv), ['#new', '#lab', '@bob']);
+  // Clear a synced one: tombstone until synced, survives a merge.
+  store.set('#new', null, '');
+  store.merge([{ conv: '#new', reply_to: null, text: 'fresh' }]);
+  assert.equal(store.text('#new'), '');
+  assert.ok(store.dirtyKeys().includes(draftKey('#new')));
+  store.synced(draftKey('#new'), '');
+  assert.ok(!store.dirtyKeys().includes(draftKey('#new')));
+  // Per account keys; garbage in storage is ignored.
+  assert.ok(st.getItem('ircd-chat.drafts.alice'));
+  st.setItem('ircd-chat.drafts.bob', '{not json');
+  store.load('bob');
+  assert.deepEqual(store.list(), []);
+  st.setItem('ircd-chat.drafts.bob', JSON.stringify([{ conv: 5 }, { conv: '#ok', text: 'ok', replyTo: null }]));
+  store.load('bob');
+  assert.deepEqual(store.list().map((d) => d.text), ['ok']);
+  assert.equal(byteLength('é😀'), 6);
 });

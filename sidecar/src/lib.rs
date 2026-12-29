@@ -5,8 +5,11 @@
 //! membership in its own SQLite database, and serves them over a small
 //! authenticated JSON API. On top of that it keeps read markers, an
 //! activity feed, a full-text index, uploaded files, edits and deletes,
-//! pins, saved messages, group-DM metadata, custom emoji, and Web Push notifications for
-//! DMs and mentions.
+//! pins, saved messages, per-conversation drafts, group-DM metadata, custom emoji, and Web Push notifications for
+//! DMs and mentions. With the daemon's session secret it also mints IRC
+//! session tickets, so a reloaded browser signs back in without a password,
+//! and (with `irc_upstream`) posts scheduled messages as an ordinary IRC
+//! client signed in with such a ticket.
 //! It never writes to the event log and never reads dsc-ircd's own history
 //! database.
 
@@ -15,6 +18,7 @@ pub mod api;
 pub mod auth;
 pub mod clock;
 pub mod config;
+pub mod drafts;
 pub mod edits;
 pub mod emoji;
 pub mod files;
@@ -24,6 +28,7 @@ pub mod messages;
 pub mod pins;
 pub mod push;
 pub mod saves;
+pub mod scheduled;
 pub mod search;
 pub mod store;
 pub mod unread;
@@ -42,14 +47,15 @@ use tokio::task::JoinHandle;
 
 pub use config::Config;
 
-/// A running sidecar: HTTP server, ingest thread, and (with `[push]`) the
-/// push delivery task.
+/// A running sidecar: HTTP server, ingest thread, (with `[push]`) the push
+/// delivery task, and (with `irc_upstream`) the scheduled-send worker.
 pub struct Running {
     addr: SocketAddr,
     shutdown: oneshot::Sender<()>,
     server: JoinHandle<std::io::Result<()>>,
     ingest: ingest::IngestHandle,
     push: Option<push::Worker>,
+    scheduled: Option<scheduled::Worker>,
 }
 
 impl Running {
@@ -64,6 +70,9 @@ impl Running {
         let _ = self.shutdown.send(());
         let served = self.server.await.context("join http server")?;
         if let Some(worker) = self.push {
+            worker.stop().await;
+        }
+        if let Some(worker) = self.scheduled {
             worker.stop().await;
         }
         let ingest = self.ingest;
@@ -95,6 +104,37 @@ pub async fn start(cfg: &Config) -> Result<Running> {
             None
         }
     };
+    let tickets = match &cfg.session_secret_file {
+        Some(path) => Some(auth::TicketKey::load(path)?),
+        None => None,
+    };
+    let mut sessions = auth::Sessions::new(Duration::from_secs(cfg.session_ttl_secs))
+        .with_remember_ttl(Duration::from_secs(cfg.remember_ttl_secs));
+    if cfg.persist_sessions {
+        sessions = sessions.with_store(store::open(&cfg.db)?, auth::unix_now())?;
+    } else {
+        // Memory-only: forget rows from an earlier persist_sessions setup.
+        store::sessions_clear(&api_conn)?;
+    }
+    // Scheduled send: its own connection and its own copy of the ticket key.
+    // Rows a crashed worker left half-sent are marked failed, never resent.
+    let scheduled_parts = match scheduled::Upstream::from_config(cfg)? {
+        Some(upstream) => {
+            let secret = cfg
+                .session_secret_file
+                .as_ref()
+                .context("irc_upstream needs session_secret_file")?;
+            let key = auth::TicketKey::load(secret)?;
+            let conn = store::open(&cfg.db)?;
+            let interrupted = scheduled::recover(&conn)?;
+            if interrupted > 0 {
+                tracing::warn!(interrupted, "scheduled messages interrupted by a restart");
+            }
+            let ctx = scheduled::Ctx::new(conn, upstream, key, cfg.irc_ticket_ttl_secs);
+            Some((Arc::new(scheduled::Scheduler::new()), ctx))
+        }
+        None => None,
+    };
     let push_conn = if push.is_some() {
         Some(store::open(&cfg.db)?)
     } else {
@@ -117,16 +157,27 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         )),
         _ => None,
     };
+    let (scheduler, scheduled_worker) = match scheduled_parts {
+        Some((sched, ctx)) => {
+            let worker = scheduled::spawn_worker(ctx, Arc::clone(&sched));
+            (Some(sched), Some(worker))
+        }
+        None => (None, None),
+    };
     let state = Arc::new(api::AppState {
         db: Mutex::new(api_conn),
-        sessions: auth::Sessions::new(Duration::from_secs(cfg.session_ttl_secs)),
+        sessions,
         accounts,
         cors_origin: cfg.cors_origin.clone(),
         files_dir,
         emoji_dir,
         max_upload_bytes: cfg.max_upload_bytes,
         push,
+        tickets,
+        irc_ticket_ttl_secs: cfg.irc_ticket_ttl_secs,
+        scheduled: scheduler,
     });
+    let state_tickets = state.tickets.is_some();
     let app = api::router(state);
     let (tx, rx) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {
@@ -140,6 +191,9 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         %addr,
         log = %cfg.event_log.display(),
         push = push_worker.is_some(),
+        tickets = state_tickets,
+        scheduled = scheduled_worker.is_some(),
+        persist_sessions = cfg.persist_sessions,
         "ircd-history listening"
     );
     Ok(Running {
@@ -148,6 +202,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         server,
         ingest,
         push: push_worker,
+        scheduled: scheduled_worker,
     })
 }
 
@@ -208,6 +263,50 @@ mod tests {
 
         // A key file others can read is refused at startup.
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(start(&cfg).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_checks_the_session_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg(dir.path());
+        let key = dir.path().join("session.key");
+        cfg.session_secret_file = Some(key.clone());
+        assert!(start(&cfg).await.is_err(), "missing secret file");
+        // Test-only bytes; never a real secret.
+        std::fs::write(&key, b"test-only-session-secret-0123456789abcdef").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(start(&cfg).await.is_err(), "group/world readable secret");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cfg.persist_sessions = true;
+        start(&cfg).await.unwrap().stop().await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "never chmodded"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_with_scheduled_send() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg(dir.path());
+        cfg.irc_upstream = Some("irc://127.0.0.1:9".into());
+        cfg.irc_upstream_insecure = true;
+        // Without the ticket key, the worker cannot sign in: refused.
+        assert!(start(&cfg).await.is_err());
+        let key = dir.path().join("session.key");
+        // Test-only bytes; never a real secret.
+        std::fs::write(&key, b"test-only-session-secret-0123456789abcdef").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cfg.session_secret_file = Some(key);
+        let running = start(&cfg).await.unwrap();
+        running.stop().await.unwrap();
+        // A CA file that does not exist is refused at startup.
+        cfg.irc_upstream = Some("ircs://127.0.0.1:9".into());
+        cfg.irc_ca_file = Some(dir.path().join("missing.pem"));
         assert!(start(&cfg).await.is_err());
     }
 

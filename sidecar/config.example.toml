@@ -20,9 +20,53 @@ accounts_file = "/etc/dsc-ircd/config.toml"
 # How often to check the event log for new lines, in milliseconds (min 10).
 poll_ms = 250
 
-# Bearer token lifetime in seconds. Tokens are kept in memory only, so a
-# restart signs everyone out.
+# Bearer token lifetime in seconds. Active sessions slide: a request in the
+# second half of the lifetime extends it.
 session_ttl_secs = 3600
+
+# Lifetime for "Stay signed in" logins, in seconds. Default 30 days.
+# remember_ttl_secs = 2592000
+
+# Keep sessions across sidecar restarts. Only the SHA-256 of each bearer
+# token is stored in the database, never the token. Off by default: sessions
+# are memory-only and a restart signs everyone out.
+# persist_sessions = true
+
+# IRC session tickets (optional). Point this at the SAME file as dsc-ircd's
+# [org] session_secret_file. The sidecar then returns a short-lived IRC
+# ticket at login and mints fresh ones at POST /v1/session/irc-ticket, so a
+# reloaded browser signs back in to IRC without a stored password. The file
+# must be 0600 (or 0400) and hold at least 32 bytes; the sidecar never
+# creates or chmods it, and runs as the daemon's Unix user to read it.
+# Never copy the key into this file or a repository. Unset: password-only.
+# session_secret_file = "/etc/dsc-ircd/session.key"
+
+# Lifetime of a minted IRC ticket in seconds (1..3600). It is only needed
+# until SASL completes.
+# irc_ticket_ttl_secs = 300
+
+# Scheduled send (optional). The daemon listener the delivery worker connects
+# to when a scheduled message is due: ircs://host:port (IRC over TLS) or
+# wss://host:port/path (IRC over WebSocket, subprotocol "irc"). The worker is
+# an ordinary IRC client: it signs in as the author with a freshly minted
+# session ticket (so session_secret_file above is required), joins the
+# channel, sends PRIVMSG, and quits. No account password is stored. The
+# daemon allows one connection per account, so a delivery briefly replaces
+# the author's live connection; the web client reconnects on its own.
+# Unset: scheduled send is off and /v1/scheduled answers 404.
+# irc_upstream = "wss://127.0.0.1:7668/"
+#
+# Extra PEM certificate(s) to trust for irc_upstream, on top of the public
+# web roots. Use it for a lab self-signed daemon certificate.
+# irc_ca_file = "/etc/dsc-ircd/certs/cert.pem"
+#
+# Name to check the upstream certificate against when it differs from the
+# irc_upstream host (for example a "localhost" certificate on 127.0.0.1).
+# irc_tls_name = "localhost"
+#
+# Testing only: allow plaintext irc:// or ws:// on a loopback address. The
+# ticket would cross the socket unencrypted; never set this in production.
+# irc_upstream_insecure = false
 
 # Exact browser origin allowed to call the API (CORS). Omit for no CORS.
 # cors_origin = "https://chat.example.com"

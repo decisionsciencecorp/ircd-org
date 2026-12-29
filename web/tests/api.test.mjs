@@ -2,7 +2,8 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ApiError, chunks, createApi, errorText, INGEST_RETRY_MS, TAGS_CHUNK } from '../public/js/core/api.js';
+import { ApiError, chunks, createApi, errorText, INGEST_RETRY_MS, SESSION_KEY, TAGS_CHUNK } from '../public/js/core/api.js';
+import { memoryStorage } from '../public/js/core/storage.js';
 import { createFakeClock } from './helpers/fakes.mjs';
 import { createFakeSidecar, flush, response } from './helpers/fake-sidecar.mjs';
 
@@ -363,4 +364,193 @@ test('group DMs: bad members, strangers, and non-members are errors', async () =
   assert.deepEqual((await api.groupDms()).group_dms, []);
   // GET /v1/channels keeps its string-list shape and never lists group DMs.
   assert.deepEqual(await api.channels(), { channels: ['#general'] });
+});
+
+// ------------------------------------------------------------ session tickets
+
+const PASSWORD = 'pw';
+
+/** Every key and value in both storages, as one string. */
+function dump(...stores) {
+  return stores.map((st) => st.keys().map((k) => `${k}=${st.getItem(k)}`).join('\n')).join('\n');
+}
+
+function ticketSetup({ tickets = true } = {}) {
+  const clock = createFakeClock();
+  const sc = createFakeSidecar();
+  sc.tickets = tickets;
+  const short = memoryStorage();
+  const long = memoryStorage();
+  const make = () =>
+    createApi({ baseUrl: '/api', fetch: sc.fetch, setTimeout: clock.setTimeout, sessionStorage: short, localStorage: long });
+  return { clock, sc, short, long, make, api: make() };
+}
+
+test('ticket mode: the password is dropped after login and only the token is stored', async () => {
+  const { api, sc, short, long } = ticketSetup();
+  api.setCredentials('alice', PASSWORD);
+  assert.equal(api.hasPassword(), true);
+  assert.equal(dump(short, long).trim(), '', 'nothing stored before login');
+  const r = await api.login();
+  assert.equal(r.ticket, sc.minted[0]);
+  assert.equal(api.ticketMode, true);
+  assert.equal(api.hasPassword(), false, 'password discarded');
+  assert.equal(api.persistent, true);
+  const token = [...sc.tokens.keys()][0];
+  // sessionStorage by default; localStorage untouched.
+  assert.deepEqual(JSON.parse(short.getItem(SESSION_KEY)), { v: 1, token, account: 'alice' });
+  assert.equal(long.size, 0);
+  const all = dump(short, long);
+  assert.ok(!all.includes(PASSWORD) && !all.includes('password'), 'no password in storage');
+  assert.ok(!all.includes('dsc-t1'), 'no IRC ticket in storage');
+  // The login request did not ask to be remembered.
+  assert.deepEqual(sc.callsTo('POST', '/v1/session')[0].body, { account: 'alice', password: PASSWORD });
+
+  // An expired token cannot be renewed with a password any more.
+  sc.expireTokens();
+  await assert.rejects(api.people(), (e) => e.status === 401);
+  assert.equal(api.hasToken(), false);
+  assert.equal(sc.callsTo('POST', '/v1/session').length, 1, 'no silent re-login without a password');
+  assert.equal(short.getItem(SESSION_KEY), null, 'a dead stored session is removed');
+});
+
+test('ticket mode: Stay signed in stores the token in localStorage only', async () => {
+  const { api, sc, short, long } = ticketSetup();
+  short.setItem(SESSION_KEY, JSON.stringify({ v: 1, token: 'old-token', account: 'alice' }));
+  api.setCredentials('alice', PASSWORD, { remember: true });
+  await api.login();
+  assert.deepEqual(sc.callsTo('POST', '/v1/session')[0].body, { account: 'alice', password: PASSWORD, remember: true });
+  const token = [...sc.tokens.keys()][0];
+  assert.equal(short.getItem(SESSION_KEY), null);
+  assert.deepEqual(JSON.parse(long.getItem(SESSION_KEY)), { v: 1, token, account: 'alice' });
+  assert.ok(!dump(short, long).includes(PASSWORD));
+  await flush();
+  // The earlier stored session was revoked, best effort.
+  const del = sc.callsTo('DELETE', '/v1/session');
+  assert.equal(del.length, 1);
+  assert.equal(del[0].headers.authorization, 'Bearer old-token');
+});
+
+test('password mode (no secret on the sidecar): nothing is stored and 401 re-logs in', async () => {
+  const { api, sc, short, long } = ticketSetup({ tickets: false });
+  api.setCredentials('alice', PASSWORD, { remember: true });
+  const r = await api.login();
+  assert.equal(r.ticket, null);
+  assert.equal(api.ticketMode, false);
+  assert.equal(api.persistent, false);
+  assert.equal(api.hasPassword(), true, 'v1 keeps the password in memory for re-login');
+  assert.equal(short.size + long.size, 0, 'nothing stored');
+  sc.expireTokens();
+  await api.people();
+  assert.equal(sc.callsTo('POST', '/v1/session').length, 2);
+  await assert.rejects(api.ircTicket(), (e) => e.status === 401);
+  assert.equal(await api.resume(), null);
+});
+
+test('reload: resume trades the stored token for a fresh IRC ticket', async () => {
+  const first = ticketSetup();
+  first.api.setCredentials('alice', PASSWORD);
+  await first.api.login();
+  const token = [...first.sc.tokens.keys()][0];
+
+  // A new page: a new API client over the same storage, no password anywhere.
+  const api = first.make();
+  assert.equal(api.hasToken(), false);
+  const r = await api.resume();
+  assert.deepEqual(r, { account: 'alice', ticket: first.sc.minted[1] });
+  const [call] = first.sc.callsTo('POST', '/v1/session/irc-ticket');
+  assert.equal(call.headers.authorization, `Bearer ${token}`);
+  assert.equal(first.sc.callsTo('POST', '/v1/session').length, 1, 'no password login on reload');
+  assert.equal(api.hasToken(), true);
+  assert.equal(api.hasPassword(), false);
+  assert.equal(api.ticketMode, true);
+  assert.equal(api.persistent, true);
+  // The resumed token works for reads, and mints more tickets.
+  await api.people();
+  assert.equal(await api.ircTicket(), first.sc.minted[2]);
+  assert.ok(!dump(first.short, first.long).includes(PASSWORD));
+});
+
+test('resume: nothing stored, malformed, revoked, tickets off, and sidecar down', async () => {
+  const t = ticketSetup();
+  assert.equal(await t.api.resume(), null, 'nothing stored');
+  assert.equal(t.sc.calls.length, 0);
+
+  t.short.setItem(SESSION_KEY, '{not json');
+  assert.equal(await t.api.resume(), null);
+  assert.equal(t.short.getItem(SESSION_KEY), null, 'malformed entry removed');
+  t.long.setItem(SESSION_KEY, JSON.stringify({ v: 1, token: 'has space' }));
+  assert.equal(await t.api.resume(), null);
+  assert.equal(t.sc.calls.length, 0);
+
+  // Revoked or expired: 401, and the stored token is removed.
+  t.long.setItem(SESSION_KEY, JSON.stringify({ v: 1, token: 'revoked', account: 'alice' }));
+  assert.equal(await t.api.resume(), null);
+  assert.equal(t.long.getItem(SESSION_KEY), null);
+
+  // Tickets turned off on the sidecar: 404, removed.
+  t.api.setCredentials('alice', PASSWORD);
+  await t.api.login();
+  t.sc.tickets = false;
+  const again = t.make();
+  assert.equal(await again.resume(), null);
+  assert.equal(t.short.size, 0);
+
+  // Sidecar unreachable: an error, and the stored token is kept for later.
+  t.sc.tickets = true;
+  const u = t.make();
+  u.setCredentials('alice', PASSWORD);
+  await u.login();
+  t.sc.down = true;
+  await assert.rejects(t.make().resume(), (e) => e instanceof ApiError && e.status === 0);
+  assert.notEqual(t.short.getItem(SESSION_KEY), null);
+});
+
+test('sign-out (logout) clears storage and revokes the stored token', async () => {
+  const t = ticketSetup();
+  t.api.setCredentials('alice', PASSWORD, { remember: true });
+  await t.api.login();
+  const token = [...t.sc.tokens.keys()][0];
+  await t.api.logout();
+  assert.equal(t.short.size + t.long.size, 0, 'storage cleared');
+  assert.equal(t.sc.tokens.size, 0, 'revoked on the sidecar');
+  assert.equal(t.sc.callsTo('DELETE', '/v1/session')[0].headers.authorization, `Bearer ${token}`);
+  assert.equal(t.api.ticketMode, false);
+  assert.equal(await t.make().resume(), null, 'a reload after sign-out shows the login form');
+
+  // A stored token this page never loaded is revoked too.
+  const u = ticketSetup();
+  u.long.setItem(SESSION_KEY, JSON.stringify({ v: 1, token: 'stale-token', account: 'alice' }));
+  await u.api.logout();
+  assert.equal(u.long.size, 0);
+  assert.equal(u.sc.callsTo('DELETE', '/v1/session')[0].headers.authorization, 'Bearer stale-token');
+
+  // Storage that throws never breaks login or logout.
+  const broken = { getItem() { throw new Error('blocked'); }, setItem() { throw new Error('blocked'); }, removeItem() { throw new Error('blocked'); } };
+  const sc = createFakeSidecar();
+  sc.tickets = true;
+  const api = createApi({ baseUrl: '/api', fetch: sc.fetch, sessionStorage: broken, localStorage: broken });
+  api.setCredentials('alice', PASSWORD);
+  assert.ok((await api.login()).ticket);
+  assert.equal(api.persistent, false);
+  await api.logout();
+});
+
+test('ircTicket: a revoked token ends the stored session', async () => {
+  const t = ticketSetup();
+  t.api.setCredentials('alice', PASSWORD);
+  await t.api.login();
+  assert.match(await t.api.ircTicket(), /^dsc-t1\.alice\./);
+  t.sc.expireTokens();
+  await assert.rejects(t.api.ircTicket(), (e) => e.status === 401);
+  assert.equal(t.api.hasToken(), false);
+  assert.equal(t.short.size, 0);
+  // Down: an error, nothing forgotten.
+  const u = ticketSetup();
+  u.api.setCredentials('alice', PASSWORD);
+  await u.api.login();
+  u.sc.down = true;
+  await assert.rejects(u.api.ircTicket(), (e) => e.status === 0);
+  assert.equal(u.api.hasToken(), true);
+  assert.equal(u.short.size, 1);
 });

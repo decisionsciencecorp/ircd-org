@@ -24,9 +24,52 @@ Accounts come from `accounts_file` (`[[accounts]]` `name` / `password`, the
 same entries dsc-ircd uses for SASL PLAIN). Names compare ASCII
 case-insensitively; passwords are compared in constant time.
 
-Tokens are 32 random bytes, hex encoded (64 characters). They live in memory
-only and expire after `session_ttl_secs`. A restart of the sidecar revokes all
-of them. Passwords and tokens are never logged.
+Tokens are 32 random bytes, hex encoded (64 characters). They expire after
+`session_ttl_secs`, or `remember_ttl_secs` for a login with
+`"remember": true` ("Stay signed in"). Active sessions slide: once less than
+half the lifetime is left, an authenticated request extends it by a full
+lifetime. `DELETE /v1/session` revokes a token at once. Passwords, tokens,
+and IRC tickets are never logged.
+
+The sidecar keeps only the SHA-256 of each token, never the token itself.
+By default sessions live in memory and a restart signs everyone out. With
+`persist_sessions = true` each session (token hash, account, expiry) is also
+written to the `sessions` table of the sidecar database and reloaded at
+startup, so a restart keeps valid sessions. Revoked and expired sessions are
+deleted from the table. Turning `persist_sessions` off deletes every stored
+row at the next start.
+
+### IRC session tickets
+
+With `session_secret_file` set to the same file as dsc-ircd's
+`[org] session_secret_file`, the sidecar mints **IRC session tickets**: a
+short-lived value the browser sends as its SASL PLAIN password instead of
+the account password. That is what lets a reloaded page sign back in to IRC
+without storing the password anywhere. The format and the daemon's rules are
+in the ircd repository, `docs/protocol.md` § Session tickets:
+
+```text
+dsc-t1.<account>.<exp_unix>.<sig>
+sig = hex(HMAC-SHA256(key = <secret file bytes>, msg = <account> 0x00 <exp_unix>))
+```
+
+- The key is the secret file's exact bytes (no trimming). The file must be a
+  regular file with no group or other permission bits (`0600` or `0400`) and
+  hold at least 32 bytes, or the sidecar refuses to start. It is never
+  chmodded or created by the sidecar.
+- If `<secret>.nonce` exists (the daemon's revocation nonce), it is read at
+  startup, trimmed, and appended to the signed message as `0x00 <nonce>`.
+  After writing a new nonce, restart **both** the daemon and the sidecar.
+- A ticket expires after `irc_ticket_ttl_secs` (default 300, at most 3600),
+  or with the bearer session, whichever is first.
+- The sidecar only mints. The daemon checks the signature (constant time),
+  expiry, and account.
+- An account whose name contains `.`, whitespace, or control characters
+  cannot carry a ticket; it still gets a bearer token.
+
+Without `session_secret_file`, login is password-only, exactly as before:
+no `irc_ticket` in the login response, and `POST /v1/session/irc-ticket`
+answers `404`.
 
 Every route except `GET /health` and `POST /v1/session` needs:
 
@@ -126,11 +169,12 @@ same as one that does not exist.
 
 ### `POST /v1/session`
 
-Body: `{"account": "alice", "password": "..."}`
+Body: `{"account": "alice", "password": "...", "remember": false}`.
+`remember` is optional; `true` asks for the `remember_ttl_secs` lifetime.
 
 | Status | Meaning |
 |---|---|
-| 200 | `{"token": "...", "account": "alice", "expires_in": 3600}` (`account` as configured) |
+| 200 | `{"token": "...", "account": "alice", "expires_in": 3600}` (`account` as configured). With `session_secret_file` set, also `"irc_ticket": "dsc-t1...", "irc_ticket_expires_in": 300`. |
 | 400 | Body is not that JSON shape |
 | 401 | Wrong name or password |
 | 429 | Rate limited |
@@ -138,8 +182,22 @@ Body: `{"account": "alice", "password": "..."}`
 
 ### `DELETE /v1/session`
 
-Revokes the bearer token used for the request. `204`, or `401` if the token
-was not valid.
+Revokes the bearer token used for the request, at once, in memory and in
+the `sessions` table. `204`, or `401` if the token was not valid.
+
+### `POST /v1/session/irc-ticket`
+
+Mints a fresh [IRC session ticket](#irc-session-tickets) for the bearer
+token's account. No body (or `{}`). A browser that kept its bearer token
+across a reload calls this, then sends `AUTHENTICATE PLAIN` with
+`\0<account>\0<ticket>` and the account name as its nick.
+
+| Status | Meaning |
+|---|---|
+| 200 | `{"ticket": "dsc-t1.alice.<exp>.<sig>", "account": "alice", "expires_in": 300}` |
+| 401 | Missing, invalid, expired, or revoked bearer token |
+| 404 | `session_secret_file` is not configured |
+| 409 | The account name cannot appear in a ticket |
 
 ### `GET /v1/dms`
 
@@ -614,6 +672,173 @@ The caller's saves, most recently saved first. `before` is a save `id`
 }
 ```
 
+## Drafts and sent
+
+Unsent composer text, one draft per `(account, conv, reply_to)`. An empty
+or absent `reply_to` is the conversation's main composer; a msgid is that
+thread's reply box. Drafts belong to the caller only: no route takes an
+account name, and nobody else (not even the other party of a DM) can read,
+overwrite, or delete them. Drafts are not visibility-checked, since they
+hold only the caller's own text and nothing about the conversation. Each
+account keeps at most 500 drafts of at most 16 KiB each.
+
+### Draft object
+
+```json
+{"conv": "#lab", "reply_to": null, "text": "half a thought",
+ "updated_at": "2026-12-28T15:04:09.870Z"}
+```
+
+`conv` is the caller's address (`#channel` or `@peer`). `reply_to` is
+`null` for the main composer.
+
+### `GET /v1/drafts`
+
+`{"drafts": [ ...draft... ]}`, most recently updated first. With
+`?conv=<conv>&reply_to=<msgid>`, only that one draft (an empty array if
+there is none). `400` for a bad `conv` or `reply_to`.
+
+### `PUT /v1/drafts`
+
+Body `{"conv": "#lab", "reply_to": "<msgid>", "text": "..."}` (`reply_to`
+optional). Creates or replaces the caller's draft and answers `200` with
+the draft object. Text that is empty or only whitespace deletes the draft
+instead and answers `204`. `400` for bad JSON, `conv`, or `reply_to`;
+`413` for text over 16 KiB; `409` when the caller already has 500 other
+drafts.
+
+### `DELETE /v1/drafts?conv=<conv>&reply_to=<msgid>`
+
+Deletes the caller's draft. `204` whether or not one existed; `400`
+without a valid `conv`.
+
+### `GET /v1/sent?before=<id>&limit=N`
+
+The caller's own `PRIVMSG`/`NOTICE` messages (thread replies included),
+newest first, only in conversations the caller can see right now (channel
+rows reappear on rejoin). Deleted messages are left out. Never includes
+another account's messages. `before` is an item `id` (integer); `400` for
+a bad cursor.
+
+```json
+{
+  "sent": [
+    {"id": 412, "conv": "@bob", "message": { ...message... }}
+  ],
+  "has_more": false
+}
+```
+
+## Scheduled send
+
+Messages the caller wants posted later. Off unless the sidecar has
+`irc_upstream` (and `session_secret_file`) configured; otherwise every
+route below answers `404` `{"error": "scheduled send is not configured"}`,
+which is how the web client knows to hide **Schedule for later**.
+
+Rows belong to the account that wrote them. No route takes an account
+name: another account (even the other party of a DM, or a fellow channel
+member) cannot list, read, edit, send, or cancel them, and gets `404` as
+for an id that does not exist. Each account may have at most **50 pending**
+rows. Text is at most 8 KiB and at most 20 IRC lines once split the way the
+web client splits it. Sent, failed, and canceled rows are deleted 30 days
+after their last change.
+
+### Delivery
+
+The sidecar's delivery worker checks for due rows every second (and at once
+after a create or "send now"). For each due row it:
+
+1. checks that the author can still see the conversation (still a member
+   account of the channel) and, for a thread reply, the root message; if
+   not, the row fails without contacting IRC;
+2. mints a [session ticket](#irc-session-tickets) for the author, valid for
+   at most two minutes (no password is stored or used);
+3. opens a short-lived client to `irc_upstream` (`ircs://` IRC over TLS, or
+   `wss://` IRC over WebSocket with subprotocol `irc`), sends `CAP LS 302`,
+   `NICK`/`USER` (the account name), `CAP REQ :sasl` (plus `message-tags`
+   for a thread reply), and `AUTHENTICATE PLAIN` with the ticket;
+4. for a channel, sends `JOIN` and waits for it (the account is already a
+   member account, so this only puts the connection on the channel);
+5. sends one `PRIVMSG` per line, with `@+draft/reply=<root>` for a thread
+   reply, then `PING` and waits for the `PONG`, so any refusal numeric
+   (`404 Cannot send to channel`, for example) is seen first;
+6. sends `QUIT` and marks the row `sent`, or `failed` with a readable
+   `error`.
+
+The whole delivery is bounded by 30 seconds. The daemon allows one
+connection per account, so a delivery briefly replaces the author's live
+connection (`Session replaced by a new connection`); the web client
+reconnects by itself. A row that was mid-delivery when the sidecar stopped
+is marked `failed` at the next start, never resent blindly.
+
+### Scheduled object
+
+```json
+{
+  "id": 17,
+  "conv": "#lab",
+  "reply_to": null,
+  "text": "Standup notes are in the doc.",
+  "send_at": "2026-12-30T09:00:00.000Z",
+  "status": "pending",
+  "error": null,
+  "created_at": "2026-12-29T17:12:03.441Z",
+  "updated_at": "2026-12-29T17:12:03.441Z",
+  "sent_at": null,
+  "sending": false
+}
+```
+
+`conv` is the [address](#conversation-addresses-conv) as the caller sees it.
+`reply_to` is the thread root msgid or `null`. `status` is `pending`,
+`sent`, `failed`, or `canceled`. `error` explains a `failed` row, for
+example `"You are no longer a member of #lab, so it was not sent."` or
+`"The IRC server refused the message: Cannot send to channel"`. `sending`
+is `true` while the worker is delivering it; it cannot be changed then.
+Times are RFC 3339 UTC.
+
+### `GET /v1/scheduled?status=<status>`
+
+`{"scheduled": [ ...scheduled... ], "max_pending": 50}`: the caller's rows,
+pending first (soonest first), then the rest (most recently changed
+first), at most 200. `status` filters to one status; `400` for any other
+value.
+
+### `POST /v1/scheduled`
+
+Body `{"conv": "#lab", "reply_to": "<msgid>", "text": "...", "send_at":
+"2026-12-30T09:00:00Z"}` (`reply_to` optional). `send_at` is RFC 3339 with
+`Z` or a numeric offset, in the future, at most 366 days ahead. Answers
+`201` with the scheduled object.
+
+| Status | When |
+|---|---|
+| 400 | Bad JSON, `conv`, or `reply_to`; missing or bad `send_at`; `send_at` not in the future or too far ahead; blank text |
+| 404 | The caller cannot see `conv` (not a member), a DM peer is not a configured account, or `reply_to` is not a visible message in `conv` |
+| 409 | The caller already has 50 pending rows |
+| 413 | Text over 8 KiB or over 20 lines |
+
+### `PATCH /v1/scheduled/{id}`
+
+Edit, reschedule, or send now. Body (all optional) `{"text": "...",
+"send_at": "...", "send_now": true}`; unknown keys (`conv`, for example)
+are `400`. `send_now` sets `send_at` to now and wakes the worker. Works on
+`pending` rows, and on `failed` rows given a new `send_at` or `send_now`
+(the row goes back to `pending`, with `error` cleared). The conversation is
+visibility-checked again. Answers `200` with the scheduled object.
+
+`404` for an unknown id or another account's row; `409` for a sent or
+canceled row, a row being sent right now, or (retrying a failed row) 50
+pending rows already; `400`/`413` as for `POST`.
+
+### `DELETE /v1/scheduled/{id}`
+
+On a `pending` row: cancels it (it is never sent) and answers `200` with
+the scheduled object, `status` `canceled`. On a sent, failed, or canceled
+row: removes it from the list and answers `204`. `404` for an unknown id or
+another account's row; `409` while it is being sent.
+
 ## Group DMs
 
 A group DM is a private (`+i`) dsc-ircd channel named `#gdm-<id>` (`<id>` is
@@ -791,15 +1016,15 @@ The caller's subscriptions, oldest first. Keys are never returned.
 | Code | When |
 |---|---|
 | 200 | OK (also: an existing unnamed group DM reused) |
-| 201 | File or custom emoji uploaded, push subscription saved, group DM created |
-| 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete, custom emoji delete, push unsubscribe |
+| 201 | File or custom emoji uploaded, push subscription saved, group DM created, message scheduled |
+| 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete, custom emoji delete, push unsubscribe, finished scheduled message removed |
 | 400 | Bad body, bad `limit`/`offset`/`before`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name, bad emoji form or name |
 | 401 | Missing or invalid token, wrong login |
 | 403 | Channel tags for a non-member; deleting someone else's file or custom emoji |
-| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji |
+| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message |
 | 405 | Known route, wrong method |
-| 409 | Too many push subscriptions; custom emoji name taken |
-| 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB |
+| 409 | Too many push subscriptions; custom emoji name taken; account name cannot carry an IRC ticket; 50 pending scheduled messages; scheduled message already sent, canceled, or being sent |
+| 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB; scheduled text over 8 KiB or 20 lines |
 | 415 | Custom emoji upload not multipart, or the image is not PNG/JPEG/GIF/WebP |
 | 429 | Login rate limit |
 | 500 | Database error (details only in the service log) |

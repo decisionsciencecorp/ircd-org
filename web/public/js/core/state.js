@@ -58,6 +58,9 @@ export function createSide() {
     activityUnread: 0,
     activity: list(),
     saves: list(),
+    sent: list(), // GET /v1/sent, for Drafts & sent
+    drafts: [], // non-empty drafts (core/drafts.js list()), refreshed with each draftsRev bump
+    draftsRev: 0, // bumps when a draft appears, goes away, or the sidecar copy merges in
     files: list(),
     pins: list(),
     search: { query: '', results: [], hasMore: false, loading: false, error: null },

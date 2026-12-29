@@ -23,7 +23,7 @@ export function navTab({ view, mode = 'home' }) {
 }
 
 /** Views a conversation sheet can be opened from; back returns to them. */
-const SHEET_ORIGINS = new Set(['activity', 'later', 'search']);
+const SHEET_ORIGINS = new Set(['activity', 'later', 'drafts', 'search']);
 
 /**
  * Full-screen sheets open on a narrow screen, bottom first. Empty on wide

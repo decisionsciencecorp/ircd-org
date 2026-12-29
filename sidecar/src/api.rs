@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
@@ -21,7 +20,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{Accounts, LoginError, Sessions};
+use crate::auth::{unix_now, Accounts, LoginError, Sessions, TicketKey};
 use crate::store::{self, Conv};
 
 /// Default page size for message lists.
@@ -47,6 +46,14 @@ pub struct AppState {
     pub max_upload_bytes: u64,
     /// Web Push key and settings; `None` when `[push]` is not configured.
     pub push: Option<Arc<crate::push::Push>>,
+    /// IRC session ticket key (`session_secret_file`); `None` means
+    /// password-only sign-in and `/v1/session/irc-ticket` answers 404.
+    pub tickets: Option<TicketKey>,
+    /// Lifetime of a minted IRC ticket, in seconds.
+    pub irc_ticket_ttl_secs: u64,
+    /// Scheduled send (`irc_upstream`); `None` means `/v1/scheduled`
+    /// answers 404. Wakes the delivery worker.
+    pub scheduled: Option<Arc<crate::scheduled::Scheduler>>,
 }
 
 /// A JSON error response: `{"error": "..."}`.
@@ -102,6 +109,10 @@ pub fn router(state: Shared) -> Router {
                 .delete(logout)
                 .layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
+        .route(
+            "/v1/session/irc-ticket",
+            axum::routing::post(irc_ticket).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route("/v1/dms", get(list_dms))
         .route("/v1/dms/{peer}/messages", get(dm_messages))
         .route("/v1/channels/{channel}/tags", get(channel_tags))
@@ -116,6 +127,8 @@ pub fn router(state: Shared) -> Router {
         .merge(crate::push::routes())
         .merge(crate::group_dms::routes())
         .merge(crate::emoji::routes())
+        .merge(crate::drafts::routes())
+        .merge(crate::scheduled::routes())
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(Arc::clone(&state), cors))
         .with_state(state)
@@ -185,7 +198,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 pub(crate) fn caller(st: &AppState, headers: &HeaderMap) -> ApiResult<String> {
     let token = bearer(headers).ok_or_else(ApiError::unauthorized)?;
     st.sessions
-        .check(token, Instant::now())
+        .check(token, unix_now())
         .ok_or_else(ApiError::unauthorized)
 }
 
@@ -262,22 +275,56 @@ async fn health() -> Json<Value> {
 struct LoginBody {
     account: String,
     password: String,
+    /// "Stay signed in": the longer `remember_ttl_secs` lifetime.
+    #[serde(default)]
+    remember: bool,
+}
+
+/// A fresh IRC ticket for `account`, expiring after the configured ticket
+/// lifetime or with the session, whichever is first. `None` without a key
+/// or for an account name a ticket cannot carry.
+fn mint_ticket(
+    st: &AppState,
+    account: &str,
+    session_expires: u64,
+    now: u64,
+) -> Option<(String, u64)> {
+    let key = st.tickets.as_ref()?;
+    let exp = now
+        .saturating_add(st.irc_ticket_ttl_secs)
+        .min(session_expires);
+    if exp <= now {
+        return None;
+    }
+    key.mint(account, exp).map(|t| (t, exp - now))
 }
 
 async fn login(State(st): State<Shared>, body: Bytes) -> ApiResult<Json<Value>> {
     let req: LoginBody = serde_json::from_slice(&body)
         .map_err(|_| ApiError::bad_request("expected {\"account\", \"password\"}"))?;
-    match st
-        .sessions
-        .login(&st.accounts, &req.account, &req.password, Instant::now())
-    {
+    let st2 = Arc::clone(&st);
+    let now = unix_now();
+    // Blocking pool: the password check is constant-time over every account
+    // and a persistent session is written to SQLite.
+    let result = tokio::task::spawn_blocking(move || {
+        st2.sessions
+            .login(&st2.accounts, &req.account, &req.password, req.remember, now)
+    })
+    .await
+    .map_err(|_| ApiError::internal())?;
+    match result {
         Ok(issued) => {
             tracing::info!(account = %issued.account, "session issued");
-            Ok(Json(json!({
+            let mut out = json!({
                 "token": issued.token,
                 "account": issued.account,
                 "expires_in": issued.expires_in,
-            })))
+            });
+            if let Some((ticket, ttl)) = mint_ticket(&st, &issued.account, issued.expires_at, now) {
+                out["irc_ticket"] = Value::from(ticket);
+                out["irc_ticket_expires_in"] = Value::from(ttl);
+            }
+            Ok(Json(out))
         }
         Err(LoginError::Invalid) => {
             tracing::warn!("login failed");
@@ -299,6 +346,35 @@ async fn login(State(st): State<Shared>, body: Bytes) -> ApiResult<Json<Value>> 
         )),
         Err(LoginError::Random) => Err(ApiError::internal()),
     }
+}
+
+/// `POST /v1/session/irc-ticket`: a fresh IRC ticket for the bearer's
+/// account, so a reloaded page can sign in to IRC without the password.
+async fn irc_ticket(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(ApiError::unauthorized)?;
+    let now = unix_now();
+    let live = st
+        .sessions
+        .lookup(token, now)
+        .ok_or_else(ApiError::unauthorized)?;
+    if st.tickets.is_none() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "session tickets are not configured",
+        ));
+    }
+    let (ticket, ttl) =
+        mint_ticket(&st, &live.account, live.expires_at, now).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "this account cannot use session tickets",
+            )
+        })?;
+    Ok(Json(json!({
+        "ticket": ticket,
+        "account": live.account,
+        "expires_in": ttl,
+    })))
 }
 
 async fn logout(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<StatusCode> {
@@ -452,6 +528,13 @@ mod tests {
     }
 
     fn fixture(cors_origin: Option<&str>) -> Fx {
+        fixture_with(cors_origin, None)
+    }
+
+    /// A made-up secret for tests only. Not used anywhere else.
+    const TEST_SECRET: &[u8] = b"test-only-session-secret-0123456789abcdef";
+
+    fn fixture_with(cors_origin: Option<&str>, tickets: Option<TicketKey>) -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let conn = store::open(&dir.path().join("db").join("h.sqlite3")).unwrap();
         line(
@@ -518,6 +601,9 @@ mod tests {
             emoji_dir: dir.path().join("emoji"),
             max_upload_bytes: 1024,
             push: None,
+            tickets,
+            irc_ticket_ttl_secs: 300,
+            scheduled: None,
         });
         Fx {
             _dir: dir,
@@ -615,6 +701,155 @@ mod tests {
         );
         let (s, _, _) = call(&fx.app, get_req("/v1/dms", Some(&token))).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "revoked");
+    }
+
+    fn post_json(uri: &str, token: Option<&str>, body: Value) -> HttpRequest<Body> {
+        let mut b = HttpRequest::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            b = b.header(AUTHORIZATION, format!("Bearer {t}"));
+        }
+        b.body(Body::from(body.to_string())).unwrap()
+    }
+
+    /// Split `dsc-t1.<account>.<exp>.<sig>` and check its signature with an
+    /// independent key built from the same test secret.
+    fn check_ticket(ticket: &str, account: &str) -> u64 {
+        let parts: Vec<&str> = ticket.split('.').collect();
+        assert_eq!(parts.len(), 4, "{ticket}");
+        assert_eq!(parts[0], "dsc-t1");
+        assert_eq!(parts[1], account);
+        let exp: u64 = parts[2].parse().unwrap();
+        let key = TicketKey::new(TEST_SECRET, None).unwrap();
+        assert_eq!(parts[3], key.sign(account, exp));
+        exp
+    }
+
+    #[tokio::test]
+    async fn login_returns_an_irc_ticket_when_a_secret_is_configured() {
+        let fx = fixture_with(None, Some(TicketKey::new(TEST_SECRET, None).unwrap()));
+        let before = unix_now();
+        let (s, _, b) = call(
+            &fx.app,
+            post_json("/v1/session", None, json!({"account": "ALICE", "password": "a-pass"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b["account"], "alice");
+        assert_eq!(b["expires_in"], 60);
+        let exp = check_ticket(b["irc_ticket"].as_str().unwrap(), "alice");
+        assert!(exp > before && exp <= unix_now() + 60, "short-lived, within the session");
+        assert!(b["irc_ticket_expires_in"].as_u64().unwrap() <= 60);
+        let token = b["token"].as_str().unwrap().to_string();
+
+        // A fresh ticket while the bearer token is valid.
+        let (s, _, t) = call(&fx.app, post_json("/v1/session/irc-ticket", Some(&token), json!({}))).await;
+        assert_eq!(s, StatusCode::OK, "{t}");
+        assert_eq!(t["account"], "alice");
+        check_ticket(t["ticket"].as_str().unwrap(), "alice");
+        assert!(t["expires_in"].as_u64().unwrap() <= 60);
+        // An empty body is fine too.
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/session/irc-ticket")
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(call(&fx.app, req).await.0, StatusCode::OK);
+
+        // No token, a bad token: 401 and no ticket.
+        for t in [None, Some("bogus")] {
+            let (s, h, b) = call(&fx.app, post_json("/v1/session/irc-ticket", t, json!({}))).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED);
+            assert_eq!(h.get(WWW_AUTHENTICATE).unwrap(), "Bearer");
+            assert!(b.get("ticket").is_none());
+        }
+
+        // Revoke: DELETE /v1/session ends ticket minting at once.
+        let del = HttpRequest::builder()
+            .method("DELETE")
+            .uri("/v1/session")
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(call(&fx.app, del).await.0, StatusCode::NO_CONTENT);
+        let (s, _, _) = call(&fx.app, post_json("/v1/session/irc-ticket", Some(&token), json!({}))).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "revoked");
+        let (s, _, _) = call(&fx.app, get_req("/v1/dms", Some(&token))).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+        // A wrong password never yields a ticket.
+        let (s, _, b) = call(
+            &fx.app,
+            post_json("/v1/session", None, json!({"account": "bob", "password": "nope"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert!(b.get("irc_ticket").is_none() && b.get("token").is_none());
+    }
+
+    #[tokio::test]
+    async fn password_only_login_still_works_without_a_secret() {
+        let fx = fixture(None);
+        let (s, _, b) = call(
+            &fx.app,
+            post_json("/v1/session", None, json!({"account": "bob", "password": "b-pass"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(b.get("irc_ticket").is_none(), "no ticket without a secret: {b}");
+        assert!(b.get("irc_ticket_expires_in").is_none());
+        let token = b["token"].as_str().unwrap().to_string();
+        let (s, _, _) = call(&fx.app, get_req("/v1/dms", Some(&token))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _, b) = call(&fx.app, post_json("/v1/session/irc-ticket", Some(&token), json!({}))).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert_eq!(b["error"], "session tickets are not configured");
+        // `remember` is accepted (and optional) either way.
+        let (s, _, b) = call(
+            &fx.app,
+            post_json(
+                "/v1/session",
+                None,
+                json!({"account": "bob", "password": "b-pass", "remember": true}),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(b["expires_in"].as_u64().unwrap() >= 60);
+    }
+
+    #[tokio::test]
+    async fn account_names_a_ticket_cannot_carry_get_no_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = store::open(&dir.path().join("h.sqlite3")).unwrap();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            sessions: Sessions::new(Duration::from_secs(60)),
+            accounts: Accounts::from_toml("[[accounts]]\nname = \"a.b\"\npassword = \"pw\"\n")
+                .unwrap(),
+            cors_origin: None,
+            files_dir: dir.path().join("files"),
+            emoji_dir: dir.path().join("emoji"),
+            max_upload_bytes: 1024,
+            push: None,
+            tickets: Some(TicketKey::new(TEST_SECRET, None).unwrap()),
+            irc_ticket_ttl_secs: 300,
+            scheduled: None,
+        });
+        let app = router(state);
+        let (s, _, b) = call(
+            &app,
+            post_json("/v1/session", None, json!({"account": "a.b", "password": "pw"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "the sidecar session still works");
+        assert!(b.get("irc_ticket").is_none());
+        let token = b["token"].as_str().unwrap();
+        let (s, _, _) = call(&app, post_json("/v1/session/irc-ticket", Some(token), json!({}))).await;
+        assert_eq!(s, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

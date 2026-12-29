@@ -60,6 +60,59 @@ Copy `config.example.toml`, point `event_log` at the daemon's log, and point `ac
 
 Keep `bind` on loopback. The process speaks plain HTTP.
 
+### Reload-safe sign-in (optional)
+
+By default a page reload returns to the login screen: the browser keeps the password in memory only, and nothing is stored. To let a reload sign back in without storing the password, give the daemon and the sidecar one shared session secret. The sidecar then mints short-lived IRC session tickets, and the browser keeps only a revocable sidecar bearer token.
+
+1. Create the secret once, as the daemon's user, with no group or other access. Do not copy its contents anywhere else, and never commit it:
+
+   ```bash
+   (umask 077; head -c 32 /dev/urandom > /etc/dsc-ircd/session.key)
+   ```
+
+2. Point the daemon at it (`[org]` must be enabled), then restart the daemon:
+
+   ```toml
+   [org]
+   enabled = true
+   path = "/var/lib/dsc-ircd/data/org.sqlite3"
+   session_secret_file = "/etc/dsc-ircd/session.key"
+   ```
+
+3. Point the sidecar at the **same file**, then restart the sidecar. It reads the file directly, so it must run as the same Unix user. It refuses to start if the file is missing, shorter than 32 bytes, or readable by group or others.
+
+   ```toml
+   # sidecar config
+   session_secret_file = "/etc/dsc-ircd/session.key"
+   persist_sessions = true      # optional: keep sessions across sidecar restarts
+   # remember_ttl_secs = 2592000  # "Stay signed in" lifetime, default 30 days
+   # irc_ticket_ttl_secs = 300    # IRC ticket lifetime, default 5 minutes
+   ```
+
+With the secret on both sides:
+
+- **Sign in** still takes the password. The browser sends it to the daemon (SASL) and to the sidecar once, then drops it. The sidecar answers with a bearer token and an IRC ticket.
+- **Storage.** Only the bearer token and account name are saved, in `sessionStorage` (this tab, until it closes), or in `localStorage` when **Stay signed in** is checked on the login form. The password and IRC tickets are never stored.
+- **Reload or reconnect.** The page trades the stored token for a fresh ticket (`POST /v1/session/irc-ticket`) and signs in to IRC with it.
+- **Sign out** revokes the token on the sidecar at once and clears browser storage.
+- **Persistence.** With `persist_sessions = true` the sidecar stores only the SHA-256 of each token (with account and expiry), so a sidecar restart does not sign anyone out. Without it, a sidecar restart ends every session and the next reload shows the login form.
+- **Revoke everything.** Write a new value to `/etc/dsc-ircd/session.key.nonce` (`0600`) and restart both the daemon and the sidecar. Every outstanding ticket stops working; stored bearer tokens stay valid until they expire or are signed out, and mint tickets with the new nonce.
+
+Leave `session_secret_file` unset on both sides to keep password-only sign-in. **Stay signed in** then has no effect. If only the sidecar has the secret, reconnects with a ticket fail and the page asks for the password again, so set it on both or neither.
+
+### Scheduled send (optional)
+
+With the shared session secret in place, the sidecar can also post messages people schedule for later. Its delivery worker is an ordinary IRC client: when a message is due it mints a two-minute ticket for the author, connects to the daemon, signs in with SASL, joins the channel (only if the author is still a member), sends the `PRIVMSG`, and quits. No password is stored and the daemon needs no plugin. Point the sidecar at a daemon listener it can reach over TLS:
+
+```toml
+# sidecar config (needs session_secret_file, above)
+irc_upstream = "wss://127.0.0.1:7668/"          # or ircs://host:port for an IRC-over-TLS listener
+irc_ca_file = "/etc/dsc-ircd/certs/cert.pem"    # only for a self-signed daemon certificate
+irc_tls_name = "localhost"                      # only if the certificate name is not the irc_upstream host
+```
+
+The WSS listener from section 1 works as is: the worker sends no `Origin` header (allowed by the daemon's default `allow_missing_origin = true`) and offers the `irc` subprotocol. The daemon allows one connection per account, so a delivery briefly replaces the author's own connection (`Session replaced by a new connection`); the web client reconnects by itself. Without `irc_upstream`, `/v1/scheduled` answers 404 and the web client hides **Schedule for later**.
+
 ## 3. Monolith
 
 One public origin serves the pages and reaches both backends on that same origin.

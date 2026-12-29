@@ -58,21 +58,32 @@ pub struct Fx {
 
 impl Fx {
     pub fn new() -> Self {
-        Self::build(ACCOUNTS, None)
+        Self::build(ACCOUNTS, None, false)
     }
 
     /// Like [`Fx::new`], with Web Push configured.
     pub fn with_push(push: Arc<crate::push::Push>) -> Self {
-        Self::build(ACCOUNTS, Some(push))
+        Self::build(ACCOUNTS, Some(push), false)
     }
 
     /// Like [`Fx::new`], with a different accounts file (passwords must be
     /// `<name>-pw` for [`Fx::login`]).
     pub fn with_accounts(accounts: &str) -> Self {
-        Self::build(accounts, None)
+        Self::build(accounts, None, false)
     }
 
-    fn build(accounts: &str, push: Option<Arc<crate::push::Push>>) -> Self {
+    /// Like [`Fx::new`], with scheduled send turned on (the routes answer;
+    /// tests drive the worker themselves).
+    pub fn with_scheduled() -> Self {
+        Self::build(ACCOUNTS, None, true)
+    }
+
+    /// The database file, for a second connection (a worker's).
+    pub fn db_path(&self) -> std::path::PathBuf {
+        self._dir.path().join("db").join("h.sqlite3")
+    }
+
+    fn build(accounts: &str, push: Option<Arc<crate::push::Push>>, scheduled: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let conn = store::open(&dir.path().join("db").join("h.sqlite3")).unwrap();
         let files_dir = dir.path().join("db").join("files");
@@ -88,6 +99,9 @@ impl Fx {
             emoji_dir,
             max_upload_bytes: TEST_MAX_UPLOAD,
             push,
+            tickets: None,
+            irc_ticket_ttl_secs: 300,
+            scheduled: scheduled.then(|| Arc::new(crate::scheduled::Scheduler::new())),
         });
         Self {
             _dir: dir,
