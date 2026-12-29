@@ -321,6 +321,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     crate::unread::migrate(conn)?;
     crate::activity::migrate(conn)?;
     crate::search::migrate(conn)?;
+    crate::push::migrate(conn)?;
     Ok(())
 }
 

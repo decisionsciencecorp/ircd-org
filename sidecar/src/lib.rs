@@ -5,8 +5,9 @@
 //! membership in its own SQLite database, and serves them over a small
 //! authenticated JSON API. On top of that it keeps read markers, an
 //! activity feed, a full-text index, uploaded files, edits and deletes,
-//! pins, and saved messages. It never writes to the event log and never
-//! reads dsc-ircd's own history database.
+//! pins, saved messages, and Web Push notifications for DMs and mentions.
+//! It never writes to the event log and never reads dsc-ircd's own history
+//! database.
 
 pub mod activity;
 pub mod api;
@@ -18,6 +19,7 @@ pub mod files;
 pub mod ingest;
 pub mod messages;
 pub mod pins;
+pub mod push;
 pub mod saves;
 pub mod search;
 pub mod store;
@@ -37,12 +39,14 @@ use tokio::task::JoinHandle;
 
 pub use config::Config;
 
-/// A running sidecar: HTTP server plus ingest thread.
+/// A running sidecar: HTTP server, ingest thread, and (with `[push]`) the
+/// push delivery task.
 pub struct Running {
     addr: SocketAddr,
     shutdown: oneshot::Sender<()>,
     server: JoinHandle<std::io::Result<()>>,
     ingest: ingest::IngestHandle,
+    push: Option<push::Worker>,
 }
 
 impl Running {
@@ -51,10 +55,14 @@ impl Running {
         self.addr
     }
 
-    /// Stop accepting requests, finish in-flight ones, and stop ingest.
+    /// Stop accepting requests, finish in-flight ones, and stop ingest and
+    /// push delivery.
     pub async fn stop(self) -> Result<()> {
         let _ = self.shutdown.send(());
         let served = self.server.await.context("join http server")?;
+        if let Some(worker) = self.push {
+            worker.stop().await;
+        }
         let ingest = self.ingest;
         tokio::task::spawn_blocking(move || ingest.stop())
             .await
@@ -74,6 +82,19 @@ pub async fn start(cfg: &Config) -> Result<Running> {
     let ingest_conn = store::open(&cfg.db)?;
     let files_dir = cfg.files_dir();
     files::prepare_dir(&files_dir)?;
+    let push = match &cfg.push {
+        Some(p) => Some(Arc::new(push::Push::from_config(p)?)),
+        None => {
+            // Nothing would ever send what an earlier [push] setup queued.
+            push::clear_outbox(&api_conn)?;
+            None
+        }
+    };
+    let push_conn = if push.is_some() {
+        Some(store::open(&cfg.db)?)
+    } else {
+        None
+    };
     let listener = TcpListener::bind(cfg.bind.as_str())
         .await
         .with_context(|| format!("bind {}", cfg.bind))?;
@@ -83,6 +104,14 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         ingest_conn,
         Duration::from_millis(cfg.poll_ms),
     )?;
+    let push_worker = match (&push, push_conn) {
+        (Some(p), Some(conn)) => Some(push::spawn_worker(
+            Arc::clone(p),
+            conn,
+            push::poll_interval(cfg.poll_ms),
+        )),
+        _ => None,
+    };
     let state = Arc::new(api::AppState {
         db: Mutex::new(api_conn),
         sessions: auth::Sessions::new(Duration::from_secs(cfg.session_ttl_secs)),
@@ -90,6 +119,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         cors_origin: cfg.cors_origin.clone(),
         files_dir,
         max_upload_bytes: cfg.max_upload_bytes,
+        push,
     });
     let app = api::router(state);
     let (tx, rx) = oneshot::channel::<()>();
@@ -100,12 +130,18 @@ pub async fn start(cfg: &Config) -> Result<Running> {
             })
             .await
     });
-    tracing::info!(%addr, log = %cfg.event_log.display(), "ircd-history listening");
+    tracing::info!(
+        %addr,
+        log = %cfg.event_log.display(),
+        push = push_worker.is_some(),
+        "ircd-history listening"
+    );
     Ok(Running {
         addr,
         shutdown: tx,
         server,
         ingest,
+        push: push_worker,
     })
 }
 
@@ -138,6 +174,32 @@ mod tests {
         let files = dir.path().join("db").join("files");
         let mode = std::fs::metadata(files).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "files directory is private");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_with_push_creates_a_private_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg(dir.path());
+        let key = dir.path().join("push").join("vapid.pem");
+        cfg.push = Some(config::PushConfig {
+            vapid_key_file: key.clone(),
+            subject: "mailto:ops@example.test".into(),
+            push_preview: false,
+            allow_insecure_endpoints: false,
+        });
+        let running = start(&cfg).await.unwrap();
+        running.stop().await.unwrap();
+        let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "VAPID key is private");
+        // The same key is used again on the next start.
+        let pem = std::fs::read(&key).unwrap();
+        start(&cfg).await.unwrap().stop().await.unwrap();
+        assert_eq!(std::fs::read(&key).unwrap(), pem);
+
+        // A key file others can read is refused at startup.
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(start(&cfg).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use crate::activity::{self, Event};
 use crate::edits::{self, DELETE_TAG, EDIT_TAG};
 use crate::store::{self, Conv, NewMessage};
-use crate::{files, unread};
+use crate::{files, push, unread};
 
 /// Most bytes read from the log per poll. A record is far smaller.
 pub const MAX_CHUNK: usize = 4 * 1024 * 1024;
@@ -228,6 +228,9 @@ fn apply_message(
             read: false,
         };
         activity::on_message(conn, &event, seq, &rec.text, reply_to.as_deref())?;
+        if command == "PRIVMSG" {
+            push::on_message(conn, &conv, &rec.msgid, sender, &rec.ts)?;
+        }
     }
     Ok(if reply_to.is_some() {
         Applied::Reply

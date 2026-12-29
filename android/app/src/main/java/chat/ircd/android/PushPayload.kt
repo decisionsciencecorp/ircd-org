@@ -1,0 +1,60 @@
+package chat.ircd.android
+
+import org.json.JSONException
+import org.json.JSONObject
+
+/**
+ * A decrypted push from the sidecar (sidecar docs/API.md, "Web Push"):
+ *
+ * ```json
+ * {"v": 1, "kind": "dm", "conv": "@bob", "from": "bob", "msgid": "dsc-0f3a",
+ *  "ts": "2026-12-28T15:04:09.870Z", "body": "only with push_preview"}
+ * ```
+ *
+ * Title and text follow the web client's service worker (web/public/sw.js,
+ * notificationFor), so a push reads the same in a browser and in the app.
+ */
+data class PushPayload(
+    val kind: String,
+    /** A valid conversation label, or null when the payload has none. */
+    val conv: String?,
+    val from: String,
+    val body: String?,
+    val msgid: String?,
+) {
+    val isDm: Boolean get() = kind == "dm"
+
+    val title: String get() = if (isDm || conv == null) from else "$from in $conv"
+
+    val text: String get() = body ?: if (isDm) "Sent you a message" else "Mentioned you"
+
+    /** Notifications for one conversation replace each other (sw.js: tag `conv:<label>`). */
+    val tag: String get() = if (conv != null) "conv:$conv" else "chat"
+
+    companion object {
+        /** Longest field kept from a payload; the sidecar sends far less. */
+        const val MAX_FIELD_CHARS = 300
+
+        /** Parse UTF-8 payload bytes; null for anything that is not a JSON object. */
+        fun parse(bytes: ByteArray): PushPayload? {
+            if (bytes.isEmpty() || bytes.size > 4096) return null
+            val obj = try {
+                JSONObject(String(bytes, Charsets.UTF_8))
+            } catch (e: JSONException) {
+                return null
+            }
+            fun str(key: String): String? {
+                val v = obj.opt(key) as? String ?: return null
+                val clean = v.filterNot { Character.isISOControl(it) }.take(MAX_FIELD_CHARS)
+                return clean.ifEmpty { null }
+            }
+            return PushPayload(
+                kind = str("kind") ?: "mention",
+                conv = DeepLink.validLabel(str("conv")),
+                from = str("from") ?: "Someone",
+                body = str("body"),
+                msgid = str("msgid"),
+            )
+        }
+    }
+}

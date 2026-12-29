@@ -25,7 +25,7 @@
 }
 
 * { box-sizing: border-box; }
-html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); overscroll-behavior: none; }
 [hidden] { display: none !important; }
 button { font: inherit; color: inherit; cursor: pointer; }
 input, textarea { font: inherit; color: inherit; }
@@ -182,7 +182,6 @@ input, textarea { font: inherit; color: inherit; }
   display: flex; align-items: center; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--border);
   min-height: 56px; min-width: 0;
 }
-.drawer-toggle { display: none; }
 .conv-title { flex: 1; min-width: 0; }
 .conv-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .conv-title h2 { margin: 0; font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -208,7 +207,8 @@ input, textarea { font: inherit; color: inherit; }
   display: flex; align-items: center; justify-content: center; gap: 10px; padding: 6px 16px; font-size: 13px;
   background: #e8f5fa; border-bottom: 1px solid #cde6f0; flex-wrap: wrap;
 }
-.status-bar { background: #fdf2d0; color: #6b5200; padding: 6px 16px; font-size: 13px; }
+.status-bar { background: #fdf2d0; color: #6b5200; padding: 6px 16px; font-size: 13px; flex: 0 0 auto; text-align: center; }
+.status-bar[data-kind="offline"] { background: #3d3d3d; color: #fff; }
 .invites { display: flex; flex-direction: column; }
 .invite {
   display: flex; align-items: center; gap: 8px; padding: 8px 16px; background: #e8f5fa;
@@ -216,7 +216,7 @@ input, textarea { font: inherit; color: inherit; }
 }
 .invite .invite-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 
-.messages { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 8px 0 12px; min-height: 0; }
+.messages { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 8px 0 12px; min-height: 0; overscroll-behavior: contain; }
 .empty-state { flex: 1; display: flex; align-items: center; justify-content: center; color: var(--muted); padding: 16px; text-align: center; }
 .history-top { text-align: center; padding: 8px; color: var(--muted); font-size: 13px; }
 .day-sep { display: flex; align-items: center; margin: 12px 16px 4px; color: var(--muted); font-size: 13px; font-weight: 600; }
@@ -386,7 +386,6 @@ input, textarea { font: inherit; color: inherit; }
 
 /* ------------------------------------------------ views (Activity, Later, Search) */
 .view-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; height: 100%; }
-.view-pane .drawer-toggle { display: none; }
 .view-body { flex: 1; overflow-y: auto; min-height: 0; padding: 8px 0 16px; }
 .view-list { list-style: none; margin: 0; padding: 0; }
 .view-item {
@@ -458,18 +457,83 @@ button.view-item:hover, .view-item:hover { background: var(--hover); }
 .toast .toast-text { flex: 1; overflow-wrap: anywhere; }
 .toast .icon-btn { color: #fff; width: 22px; height: 22px; }
 
-.scrim { display: none; }
+/* ------------------------------------------------ bottom nav (narrow screens only) */
+.bottom-nav { display: none; }
+.bnav-btn {
+  position: relative; flex: 1 1 0; min-width: 0; border: none; background: transparent; color: var(--muted);
+  display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 2px 4px; touch-action: manipulation;
+}
+.bnav-btn.active { color: var(--accent); }
+.bnav-label { font-size: 11px; font-weight: 600; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bnav-badge {
+  position: absolute; top: 2px; left: calc(50% + 6px); min-width: 18px; height: 18px; border-radius: 9px; padding: 0 5px;
+  background: #e01e5a; color: #fff; font-size: 11px; font-weight: 700; line-height: 18px; text-align: center;
+}
 
-/* ------------------------------------------------ narrow screens */
+/* ------------------------------------------------ touch action sheet */
+.action-sheet { width: min(520px, calc(100vw - 24px)); max-height: calc(100% - 24px); overflow-y: auto; }
+.sheet-body { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }
+.sheet-grip { width: 36px; height: 4px; border-radius: 2px; background: #ccc; align-self: center; }
+.sheet-preview { font-size: 14px; padding: 0 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheet-reactions { display: flex; justify-content: space-between; gap: 4px; padding: 4px 0; overflow-x: auto; }
+.sheet-reaction {
+  flex: 0 0 auto; width: 44px; height: 44px; border: none; border-radius: 50%; background: #f3f3f3; font-size: 22px; padding: 0;
+  touch-action: manipulation;
+}
+.sheet-reaction:active, .sheet-reaction:focus-visible { background: #e1e1e1; outline: 2px solid var(--accent); }
+.sheet-list { display: flex; flex-direction: column; border-top: 1px solid var(--border); padding-top: 4px; }
+.sheet-item {
+  display: flex; align-items: center; gap: 14px; min-height: 48px; padding: 10px 8px; border: none; background: transparent;
+  text-align: left; font-size: 16px; border-radius: 8px; touch-action: manipulation;
+}
+.sheet-item:active, .sheet-item:focus-visible { background: var(--hover); outline: none; }
+.sheet-item .icon { color: var(--muted); }
+.sheet-item.danger, .sheet-item.danger .icon { color: var(--danger); }
+.sheet-cancel { padding: 12px; font-size: 16px; }
+@keyframes sheet-up { from { transform: translateY(100%); } }
+@keyframes sheet-in { from { transform: translateX(100%); } }
+
+/* ------------------------------------------------ narrow screens: Slack-shaped mobile shell */
 @media (max-width: 768px) {
-  .nav {
-    position: fixed; inset: 0 auto 0 0; z-index: 50; transform: translateX(-100%);
-    transition: transform 0.2s ease; max-width: calc(100vw - 48px);
+  /* The shell fills the visual viewport, so the composer rides above the soft keyboard. */
+  .app {
+    position: fixed; left: 0; right: 0; top: var(--vv-top, 0px); height: var(--vv-h, 100%);
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) 0 env(safe-area-inset-left, 0px);
   }
-  .app.drawer-open .nav { transform: translateX(0); }
-  .sidebar { width: min(var(--sidebar-w), calc(100vw - 48px - var(--rail-w))); }
-  .scrim { display: block; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4); z-index: 40; }
-  .drawer-toggle, .view-pane .drawer-toggle { display: inline-flex; }
+  .app-body { position: relative; overflow: hidden; }
+  .app-body > * { min-width: 0; }
+  input, textarea, .search-form input { font-size: 16px; } /* below 16px iOS zooms on focus */
+
+  /* Home / DMs: the sidebar is the page; the rail becomes the bottom nav. */
+  .nav { display: none; }
+  .app.m-list .nav { display: flex; flex: 1 1 auto; width: 100%; }
+  .app.m-list .rail { display: none; }
+  .app.m-list .sidebar { width: 100%; }
+  .app.m-list .conversation { display: none !important; }
+  .side-item { padding: 9px 16px 9px 22px; }
+  .section-head .icon-btn, .sidebar-head .icon-btn { width: 40px; height: 40px; }
+
+  .bottom-nav {
+    display: flex; flex: 0 0 auto; border-top: 1px solid var(--border); background: #fff;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .app.kb-open .bottom-nav { display: none; }
+
+  /* Sheets: full screen, sliding in from the right. */
+  .conversation, .view-pane { width: 100%; }
+  .app.is-narrow:not(.m-list) .conversation { animation: sheet-in 0.22s ease-out; }
+  .member-panel, .side-panel, .thread-panel {
+    position: absolute; inset: 0; width: 100%; z-index: 20; border-left: none; animation: sheet-in 0.22s ease-out;
+  }
+  .view-pane[data-view="search"] { animation: sheet-in 0.22s ease-out; }
+  .view-pane[data-view="search"] > .conv-header { display: none; }
+  .back-btn { width: 40px; height: 40px; margin-left: -4px; }
+  .member-head { padding: 8px 12px 8px 8px; gap: 4px; }
+
+  /* The composer clears the home indicator unless the keyboard is up. */
+  .composer, .thread-composer { margin: 0 8px calc(8px + env(safe-area-inset-bottom, 0px)); }
+  .app.kb-open .composer { margin-bottom: 8px; }
+
   .narrow-only { display: inline-flex !important; }
   .narrow-only[hidden] { display: none !important; }
   .wide-only { display: none !important; }
@@ -477,23 +541,30 @@ button.view-item:hover, .view-item:hover { background: var(--hover); }
   .conv-title h2 { font-size: 16px; }
   .conv-actions { gap: 2px; }
   .conv-actions .btn-small { padding: 4px 6px; }
+  .conv-actions .icon-btn { width: 36px; height: 36px; }
   .conv-tabs { padding: 0 8px; }
-  .member-panel, .side-panel, .thread-panel {
-    position: fixed; inset: 0; width: 100%; z-index: 60; border-left: none;
-  }
   .topbar { display: none; padding: 6px 8px; }
   .app.search-open .topbar { display: flex; }
-  .search-close { display: inline-flex; }
+  .search-close { display: inline-flex; width: 36px; height: 36px; }
   .msg-tools { right: 8px; }
   .uploads, .drop-hint { margin-left: 8px; margin-right: 8px; }
   .view-item { padding: 10px 8px; flex-wrap: wrap; row-gap: 2px; }
   .list-time { order: 3; flex-basis: 100%; padding-left: 28px; }
   .search-result .list-time { padding-left: 0; }
-  .composer { margin: 0 8px 8px; }
   .msg { padding: 2px 8px; }
-  .toasts { right: 8px; left: 8px; bottom: 8px; max-width: none; }
+  .toasts { right: 8px; left: 8px; bottom: calc(8px + env(safe-area-inset-bottom, 0px)); max-width: none; }
+  .app.m-top ~ .toasts { bottom: calc(68px + env(safe-area-inset-bottom, 0px)); }
+
+  .action-sheet {
+    margin: auto auto 0; width: 100%; max-width: 100%; border-radius: 14px 14px 0 0; animation: sheet-up 0.2s ease-out;
+  }
+}
+
+/* Touch screens wider than a phone get the sheet as a card near the bottom. */
+@media (hover: none) and (min-width: 769px) {
+  .action-sheet { margin-bottom: 24px; animation: sheet-up 0.2s ease-out; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .nav { transition: none; }
+  .conversation, .side-panel, .view-pane, .topbar, .action-sheet { animation: none !important; }
 }

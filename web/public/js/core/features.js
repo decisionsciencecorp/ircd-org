@@ -1,6 +1,6 @@
 // Sidecar-backed features layered on the IRC controller: DM history,
 // threads, reactions, unread state, Activity, search, files, edits and
-// deletes, pins, and saves.
+// deletes, pins, saves, and Web Push.
 //
 // The IRC client stays the source of live events. This module listens to
 // it, calls the sidecar API (api.js), and writes results back through
@@ -8,7 +8,8 @@
 // with the sidecar down, every feature degrades to the plain shell.
 //
 // Injected: client, api, timers {setTimeout, clearTimeout}, now(), location,
-// isVisible(), createObjectURL/revokeObjectURL. No DOM.
+// isVisible(), createObjectURL/revokeObjectURL, and push (core/push.js, or
+// null for no Web Push). No DOM.
 
 import { errorText, INGEST_RETRY_MS } from './api.js';
 import { casefold, isChannelName } from './irc.js';
@@ -45,6 +46,7 @@ export function createFeatures({
   createObjectURL = (b) => URL.createObjectURL(b),
   revokeObjectURL = (u) => URL.revokeObjectURL(u),
   logger = null,
+  push = null,
 }) {
   const state = client.state;
   const config = client.config;
@@ -177,6 +179,8 @@ export function createFeatures({
         if (c.type === 'channel' && c.joined && c.log.items.length) onSelfJoin({ channel: c.name });
       }
       onActivated(null);
+      // Subscribes only if notifications are already allowed: never a prompt here.
+      syncPush(gen);
     } catch (e) {
       if (gen !== session) return;
       log('api start failed', e && e.status);
@@ -264,6 +268,25 @@ export function createFeatures({
     mutate((s) => {
       s.side.activityUnread = Number(data?.unread) || 0;
     });
+  }
+
+  // ---------------------------------------------------------------- Web Push
+
+  /** Subscribe this browser if allowed (`prompt` only from a user tap). */
+  async function syncPush(gen, opts) {
+    if (!push) return null;
+    let status;
+    try {
+      status = await push.sync(opts);
+    } catch (e) {
+      log('push sync failed', e && e.message);
+      status = 'error';
+    }
+    if (gen !== session) return null;
+    mutate((s) => {
+      s.side.push = status;
+    });
+    return status;
   }
 
   // ---------------------------------------------------------------- membership
@@ -762,10 +785,51 @@ export function createFeatures({
 
     signOut() {
       const had = running || hasCreds;
+      const pushed = Boolean(push && state.side.push === 'on');
       stop();
       hasCreds = false;
-      if (enabled && had) api.logout();
+      mutate((s) => {
+        s.side.push = null;
+      });
+      if (enabled && had) {
+        // Drop this browser's push subscription with the old token before it
+        // is revoked, so a shared device stops getting this account's pushes.
+        api.logout(pushed ? { before: (via) => push.disable({ via }) } : undefined);
+      }
       client.signOut();
+    },
+
+    // ---- Web Push
+    /** The push state (core/push.js PUSH_STATES), or null before it is known. */
+    pushStatus: () => state.side.push || null,
+
+    /** "Enable notifications" was tapped: ask for permission, then subscribe. */
+    enablePush() {
+      if (!push || !ok()) return Promise.resolve(state.side.push || null);
+      return syncPush(session, { prompt: true });
+    },
+
+    /** The browser replaced the subscription (service worker message): register again. */
+    resyncPush() {
+      if (!push || !ok()) return Promise.resolve(null);
+      return syncPush(session);
+    },
+
+    /**
+     * Open a conversation by its label (#channel or @peer), for a
+     * notification click. False when it cannot be opened yet (a channel
+     * not joined), so the caller can try again later.
+     */
+    openConversation(label) {
+      const p = parseConvLabel(label);
+      if (!p) return false;
+      if (p.type === 'channel') {
+        const conv = state.conversations.get(p.key);
+        if (!conv || !conv.joined) return false;
+        client.setActive(conv.name);
+        return true;
+      }
+      return Boolean(client.openDm(p.name));
     },
 
     /** The page is going away: revoke the token without waiting. */

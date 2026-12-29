@@ -219,6 +219,80 @@ test('logout revokes the token; clear() drops a login still in flight', async ()
   assert.equal(api.hasToken(), false);
 });
 
+test('Web Push routes: VAPID key, subscribe, list, unsubscribe', async () => {
+  const { api, sc } = setup();
+  api.setCredentials('alice', 'pw');
+  // A sidecar without [push] answers 404.
+  await assert.rejects(api.pushVapidKey(), (e) => e.status === 404 && /not configured/.test(e.message));
+  sc.pushKey = 'BKey';
+  assert.deepEqual(await api.pushVapidKey(), { public_key: 'BKey' });
+  const sub = await api.pushSubscribe({ endpoint: 'https://push.example.com/1', p256dh: 'p', auth: 'a', label: 'phone' });
+  assert.equal(sub.label, 'phone');
+  assert.match(sub.id, /^[0-9a-f]{32}$/);
+  const [post] = sc.callsTo('POST', '/v1/push/subscribe');
+  assert.deepEqual(post.body, { endpoint: 'https://push.example.com/1', p256dh: 'p', auth: 'a', label: 'phone' });
+  assert.equal(post.headers['content-type'], 'application/json');
+  await assert.rejects(api.pushSubscribe(), (e) => e.status === 400);
+  assert.deepEqual((await api.pushSubscriptions()).subscriptions.map((x) => x.id), [sub.id]);
+  assert.equal(await api.pushUnsubscribe(sub.id), null);
+  assert.equal(sc.callsTo('DELETE', `/v1/push/subscribe/${sub.id}`).length, 1);
+  await assert.rejects(api.pushUnsubscribe(sub.id), (e) => e.status === 404);
+  // Ids are checked before anything is sent.
+  const before = sc.calls.length;
+  for (const bad of ['', 'x', '../session', 'A'.repeat(32), undefined]) {
+    await assert.rejects(api.pushUnsubscribe(bad), (e) => e.status === 400);
+  }
+  assert.equal(sc.calls.length, before);
+});
+
+test('logout: `before` cleanup runs with the old token, which is already forgotten', async () => {
+  const { api, sc } = setup();
+  sc.pushKey = 'BKey';
+  api.setCredentials('alice', 'pw');
+  const sub = await api.pushSubscribe({ endpoint: 'https://push.example.com/1', p256dh: 'p', auth: 'a' });
+  const token = [...sc.tokens.keys()][0];
+  let sawToken = null;
+  const done = api.logout({
+    async before(via) {
+      sawToken = api.hasToken();
+      const list = await via.pushSubscriptions();
+      assert.equal(list.subscriptions.length, 1);
+      await via.pushUnsubscribe(sub.id);
+      await assert.rejects(via.pushUnsubscribe('nope'), (e) => e.status === 400);
+      await assert.rejects(via.pushUnsubscribe(sub.id), (e) => e.status === 404);
+    },
+  });
+  assert.equal(api.hasToken(), false, 'forgotten at once, before any cleanup');
+  await done;
+  assert.equal(sawToken, false);
+  assert.equal(sc.pushSubs.length, 0);
+  // Cleanup used the old token (no re-login), then the token was revoked.
+  assert.equal(sc.callsTo('POST', '/v1/session').length, 1);
+  const order = sc.calls.slice(-4).map((c) => `${c.method} ${c.path}`);
+  assert.deepEqual(order, [
+    'GET /v1/push/subscriptions',
+    `DELETE /v1/push/subscribe/${sub.id}`,
+    `DELETE /v1/push/subscribe/${sub.id}`,
+    'DELETE /v1/session',
+  ]);
+  for (const c of sc.calls.slice(-4)) assert.equal(c.headers.authorization, `Bearer ${token}`);
+  assert.equal(sc.tokens.size, 0);
+
+  // A failing cleanup still revokes the token.
+  api.setCredentials('alice', 'pw');
+  await api.login();
+  await api.logout({
+    before: async () => {
+      throw new Error('boom');
+    },
+  });
+  assert.equal(sc.tokens.size, 0);
+  // Nothing to revoke: cleanup does not run.
+  let ran = false;
+  await api.logout({ before: async () => (ran = true) });
+  assert.equal(ran, false);
+});
+
 test('errorText gives readable messages', () => {
   assert.match(errorText(null), /went wrong/);
   assert.match(errorText(new ApiError(0, 'x')), /could not be reached/);

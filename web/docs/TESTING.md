@@ -24,11 +24,16 @@ node --test tests/*.test.mjs        # same as: npm test
 | `client.test.mjs` | The controller against a fake socket: sign-in, join, send, history and paging, DM, away, reconnect, failure paths |
 | `client-meta.test.mjs` | Thread reply tags and reply counts, reactions (send, echo, unreact, escaping, size limit), edits and deletes (author only), file messages, servers without `message-tags` |
 | `meta.test.mjs` | Tag readers, sidecar message mapping and merging, reactions, authorship, timeline/thread selectors, the unread divider, conversation labels |
-| `api.test.mjs` | The sidecar client: bearer header (never in a URL), 401 re-login shared by concurrent calls, ingest-lag retry, every route's path and body, tag chunking, blobs, logout |
+| `api.test.mjs` | The sidecar client: bearer header (never in a URL), 401 re-login shared by concurrent calls, ingest-lag retry, every route's path and body (Web Push included), tag chunking, blobs, logout and its cleanup hook bound to the old token |
+| `push.test.mjs` | `core/push.js` against a fake Push API: no prompt unless Enable is tapped, subscribe only with permission granted, VAPID key reuse and replacement, sidecar without push, 409 full, service-worker timeout, sign-out unsubscribe |
 | `files-search.test.mjs` | Inline image types, sizes, upload names, file URLs, the blob-URL cache; search hints and whole-word highlighting |
-| `features.test.mjs` | `features.js` driving the real controller and API client against a fake sidecar: initial load, tags after history, DM paging, threads, reactions/edits/deletes, Activity, unread and mark-unread, search, jumps with context, uploads (404 retry, 413), file resolution, blobs, Files/Pins tabs, saves, sidecar down and recovery, token expiry, sign-out, and no sidecar at all |
+| `features.test.mjs` | `features.js` driving the real controller and API client against a fake sidecar: initial load, tags after history, DM paging, threads, reactions/edits/deletes, Activity, unread and mark-unread, search, jumps with context, uploads (404 retry, 413), file resolution, blobs, Files/Pins tabs, saves, sidecar down and recovery, token expiry, sign-out, no sidecar at all, the mobile action sheet's actions run through the sidecar, Web Push after sign-in / Enable / sign-out, and opening a conversation from a notification |
+| `mobile.test.mjs` | `core/mobile.js`: bottom-nav tabs, the sheet stack and where back lands, browser-history sync, message actions (never Copy link or Forward), the visual-viewport box above the soft keyboard, the connection banner |
+| `pwa.test.mjs` | The manifest and icon sizes, `index.html` PWA tags, the service worker run in a `vm` sandbox (install, activate, network first, offline fallback, never `/api`/`/irc`/`/config.json`; push notifications with and without previews, click to focus or open the conversation, resubscribe on `pushsubscriptionchange`), and repo-wide guards: no `innerHTML`, no Copy link / Forward |
 
 `tests/helpers/fakes.mjs` has the fake clock and fake WebSocket.
+`tests/helpers/fake-push.mjs` is a fake Notification permission and service
+worker registration with a `pushManager`.
 `tests/helpers/fake-sidecar.mjs` is an in-memory stand-in for the ircd-history
 API behind a fake `fetch()`, with bearer checks and per-test route overrides.
 The controller and the features layer take the socket factory, fetch, timers,
@@ -107,8 +112,10 @@ The flow, using two browser contexts (alice and bob):
 6. DM from the member list both ways; a DM to an offline nick shows "is not
    online".
 7. Away on and off, seen in bob's member list and DM list.
-8. Mobile at 390×844: no horizontal overflow; drawer (screenshot), member
-   overlay.
+8. Mobile at 390×844: no horizontal overflow; the conversation as a sheet
+   with back to the Home list and bottom nav (screenshots), DMs tab, member
+   sheet with back, browser back closes the conversation sheet, and the
+   manifest, `sw.js`, and icons are served.
 9. Reload: back to login, no password in `localStorage`; sign in again and see
    channel history.
 10. Scroll to the top to page older history: the first seed message appears,
@@ -172,7 +179,9 @@ Two browser contexts (A and B) work in a unique `#feat-<random>` channel:
   surviving a reload; pin, seen by the other side and in the Pins tab, and
   unpin; save for later, Later list, done toggle, jump, remove.
 - Finally, at 390×844: no horizontal overflow, Invite/Leave in the header
-  overflow menu, search reachable from the header.
+  overflow menu, a tap on a message opens the action sheet (react, reply,
+  pin, save, mark unread; no Copy link or Forward; screenshot), back to the
+  Home list and bottom nav, the search sheet and back, the Activity tab.
 
 Screenshots at 1280×800 and 390×844 of thread+reactions, Activity, search,
 Files, Pins, and Later. It prints `[e2e] slice N PASS` per slice and
@@ -197,4 +206,26 @@ only a DM target: do not sign in as C elsewhere during the run.
 (`apiEnabled: false`), and remotely the features layer avoids 4xx responses
 during the shell flow (it checks membership before channel calls and asks
 about DMs only for known people).
+
+## 6. Slice 10 mobile, PWA, and push end-to-end
+
+```bash
+IRCD_BIN=/path/to/ircd IRCD_HISTORY_BIN=/path/to/ircd-history \
+  python3 tools/e2e/slice10_e2e.py --shots e2e-shots
+```
+
+Local only. The stack is the same as section 5, plus sidecar `[push]` with
+`push_preview = false` and a loopback mock push service
+(`allow_insecure_endpoints = true`, test-only). Checks:
+
+- 390×844: Home, DMs, Activity, Later, and Search on the bottom bar; thread
+  sheet and message action sheet; composer visible; no horizontal overflow.
+  Screenshots at 390×844 and 1280×800.
+- `/manifest.webmanifest` is valid; `sw.js` is served; the service worker
+  registers (Chromium launched with `--ignore-certificate-errors` so the lab
+  self-signed cert does not block the worker script).
+- A DM and an @mention enqueue encrypted pushes to the mock; the decrypted
+  payload has no `body`; a mock `410` removes the dead subscription.
+
+Mute and do-not-disturb suppression is slice 14, not this run.
 

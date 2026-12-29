@@ -22,7 +22,9 @@ export const TAGS_CHUNK = 100;
 /** Retry delays for reads that race the sidecar's ingest of the event log. */
 export const INGEST_RETRY_MS = Object.freeze([150, 300, 600, 1200, 2400]);
 
+// File ids and push subscription ids: 32 lowercase hex characters.
 const FILE_ID_RE = /^[0-9a-f]{32}$/;
+const PUSH_ID_RE = FILE_ID_RE;
 
 const seg = (s) => encodeURIComponent(String(s));
 
@@ -70,9 +72,10 @@ export function createApi({
     return u;
   }
 
-  async function send(method, path, { query, json, body, auth = true, as = 'json', keepalive = false } = {}) {
+  async function send(method, path, { query, json, body, auth = true, as = 'json', keepalive = false, bearer = null } = {}) {
     const headers = {};
-    if (auth && token) headers.authorization = `Bearer ${token}`;
+    const t = bearer || token;
+    if (auth && t) headers.authorization = `Bearer ${t}`;
     let payload;
     if (json !== undefined) {
       headers['content-type'] = 'application/json';
@@ -165,6 +168,27 @@ export function createApi({
 
   const get = (path, query) => request('GET', path, { query });
 
+  function pushUnsubscribeWith(call, id) {
+    if (!PUSH_ID_RE.test(String(id))) return Promise.reject(new ApiError(400, 'bad subscription id'));
+    return call('DELETE', `/v1/push/subscribe/${id}`);
+  }
+
+  /**
+   * The few calls sign-out cleanup needs, bound to an already-forgotten
+   * token `t`: no re-login, and nothing leaks into a newer session.
+   */
+  function boundTo(t) {
+    const call = async (method, path) => {
+      const res = await send(method, path, { bearer: t });
+      if (res.ok === false) throw new ApiError(res.status, res.data?.error || `HTTP ${res.status}`, res.data);
+      return res.data;
+    };
+    return {
+      pushSubscriptions: () => call('GET', '/v1/push/subscriptions'),
+      pushUnsubscribe: (id) => pushUnsubscribeWith(call, id),
+    };
+  }
+
   return {
     ApiError,
     retrying,
@@ -188,11 +212,22 @@ export function createApi({
       loginPromise = null;
     },
 
-    /** Revoke the token (DELETE /v1/session) and forget everything. */
-    async logout({ keepalive = false } = {}) {
+    /**
+     * Revoke the token (DELETE /v1/session) and forget everything. The token
+     * is forgotten at once; `before(boundApi)` runs first with calls bound to
+     * it (sign-out cleanup such as dropping the push subscription).
+     */
+    async logout({ keepalive = false, before = null } = {}) {
       const t = token;
       this.clear();
       if (!t) return;
+      if (before) {
+        try {
+          await before(boundTo(t));
+        } catch {
+          // best effort: revoke the token regardless
+        }
+      }
       try {
         await doFetch(url('/v1/session'), {
           method: 'DELETE',
@@ -257,5 +292,14 @@ export function createApi({
       request('PUT', `/v1/saves/${seg(msgid)}`, done === undefined ? {} : { json: { done: Boolean(done) } }),
     unsave: (msgid) => request('DELETE', `/v1/saves/${seg(msgid)}`),
     saves: ({ before, limit } = {}) => get('/v1/saves', { before, limit }),
+
+    // ---------------------------------------------------------------- Web Push
+    /** {public_key}; 404 when the sidecar has no [push]. */
+    pushVapidKey: () => get('/v1/push/vapid-public-key'),
+    /** Register this browser's PushSubscription. Returns {id, endpoint, label, created}. */
+    pushSubscribe: ({ endpoint, p256dh, auth, label } = {}) =>
+      request('POST', '/v1/push/subscribe', { json: { endpoint, p256dh, auth, label } }),
+    pushUnsubscribe: (id) => pushUnsubscribeWith(request, id),
+    pushSubscriptions: () => get('/v1/push/subscriptions'),
   };
 }

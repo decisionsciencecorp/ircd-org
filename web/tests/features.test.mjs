@@ -15,10 +15,13 @@ import {
   UNREAD_POLL_MS,
 } from '../public/js/core/features.js';
 import { threadItems } from '../public/js/core/meta.js';
+import { messageActions, runMessageAction } from '../public/js/core/mobile.js';
+import { createPush } from '../public/js/core/push.js';
 import { getConversation } from '../public/js/core/state.js';
 import { memoryStorage } from '../public/js/core/storage.js';
 import { createFakeClock, socketFactory } from './helpers/fakes.mjs';
 import { apiMsg, createFakeSidecar, flush, settle } from './helpers/fake-sidecar.mjs';
+import { fakePushBrowser, VAPID_KEY } from './helpers/fake-push.mjs';
 
 const HTTPS = { protocol: 'https:', host: 'chat.test' };
 const LS = ':srv CAP * LS :message-tags server-time account-tag batch sasl=PLAIN draft/chathistory echo-message';
@@ -34,7 +37,7 @@ function historyBatch(s, target, ids, { author = 'bob' } = {}) {
   s.recv(':srv BATCH -h');
 }
 
-async function boot({ apiEnabled = true, history = [1, 2, 3], setup = null, visible = true } = {}) {
+async function boot({ apiEnabled = true, history = [1, 2, 3], setup = null, visible = true, push = null } = {}) {
   const clock = createFakeClock();
   const sc = createFakeSidecar();
   if (setup) setup(sc);
@@ -67,6 +70,7 @@ async function boot({ apiEnabled = true, history = [1, 2, 3], setup = null, visi
     },
     revokeObjectURL: (u) => blobs.revoked.push(u),
     logger: (...a) => logs.push(a),
+    push: push ? push(api, clock) : null,
   });
   assert.equal(features.signIn('alice', 'pw'), true);
   const s = sf.sockets[0];
@@ -903,4 +907,169 @@ test('presence is swept with WHO * on sign-in and on each visible poll', async (
   const n = s.sent.length;
   await settle(clock, UNREAD_POLL_MS + 10);
   assert.ok(sent(s, n).includes('WHO *'));
+});
+
+test('mobile action sheet: offers the right actions and runs them through the sidecar', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.on('PUT', '/v1/pins/([^/]+)', () => ({ status: 204 }));
+      sc.on('DELETE', '/v1/pins/([^/]+)', () => ({ status: 204 }));
+      sc.on('PUT', '/v1/saves/([^/]+)', (req) => ({ id: 1, conv: '#general', done: false, message: apiMsg(req.params[0], 'bob', 'saved') }));
+      sc.on('POST', '/v1/unread', (req) => ({ conv: req.body.conv, unread: 2, mentions: 0, last_read: 'dsc1' }));
+    },
+  });
+  const { features, sc, s } = t;
+  await t.recv('@msgid=dsc9;account=alice :alice!alice@dsc.local PRIVMSG #general :mine');
+  const g = t.conv('#general');
+  const theirs = g.log.byMsgid.get('dsc2');
+  const mine = g.log.byMsgid.get('dsc9');
+  // The same inputs app.js passes for a tap on a message.
+  const sheetFor = (msg, where) => messageActions({ own: features.isOwn(msg), where, pinned: msg.pinned, threads: features.threadsOn(), sheet: true });
+  const ids = (list) => list.map((a) => a.id);
+
+  assert.deepEqual(ids(sheetFor(theirs, 'main')), ['react', 'reply', 'pin', 'save', 'unread']);
+  assert.deepEqual(ids(sheetFor(mine, 'main')), ['react', 'reply', 'edit', 'pin', 'save', 'unread', 'delete']);
+  assert.deepEqual(ids(sheetFor(mine, 'thread')), ['react', 'edit', 'pin', 'save', 'delete']);
+  for (const a of [...sheetFor(mine, 'main'), ...sheetFor(theirs, 'thread')]) assert.doesNotMatch(a.id, /copy|forward/);
+
+  // React from the sheet's emoji row.
+  let n = s.sent.length;
+  assert.equal(features.toggleReaction('#general', theirs, '🎉'), true);
+  assert.deepEqual(sent(s, n), ['@+draft/react=🎉;+draft/reply=dsc2 TAGMSG #general']);
+
+  // Pin toggles by the message's current state; save and mark unread hit the sidecar.
+  const run = (id, msg, ui) => runMessageAction(id, { features, conv: '#general', msg, ui });
+  assert.equal(await run('pin', theirs), true);
+  assert.equal(theirs.pinned, true);
+  assert.equal(sheetFor(theirs, 'main').find((a) => a.id === 'pin').label, 'Unpin from conversation');
+  assert.equal(await run('pin', theirs), true);
+  assert.equal(theirs.pinned, false);
+  assert.equal(sc.callsTo('PUT', '/v1/pins/dsc2').length, 1);
+  assert.equal(sc.callsTo('DELETE', '/v1/pins/dsc2').length, 1);
+  assert.equal(await run('save', theirs), true);
+  assert.equal(sc.callsTo('PUT', '/v1/saves/dsc2').length, 1);
+  assert.equal(await run('unread', theirs), true);
+  assert.deepEqual(sc.callsTo('POST', '/v1/unread').at(-1).body, { conv: '#general', msgid: 'dsc2' });
+
+  // Reply, edit, and delete open screens; the ui hooks then use features.
+  let opened = null;
+  assert.equal(run('reply', theirs, { reply: () => (opened = theirs.msgid) }), 'dsc2');
+  assert.equal(opened, 'dsc2');
+  n = s.sent.length;
+  run('edit', mine, { edit: () => features.editMessage('#general', mine, 'mine, fixed') });
+  run('delete', mine, { remove: () => features.deleteMessage('#general', mine) });
+  assert.deepEqual(sent(s, n), ['@+dsc/edit=dsc9 PRIVMSG #general :mine, fixed', '@+dsc/delete=dsc9 TAGMSG #general']);
+});
+
+test('mobile action sheet: with the sidecar down there is no Reply in thread', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.on('GET', '/v1/people', () => ({ status: 503, body: { error: 'unavailable' } }));
+    },
+  });
+  const { features } = t;
+  assert.equal(features.threadsOn(), false);
+  const msg = t.conv('#general').log.byMsgid.get('dsc2');
+  const list = messageActions({ own: features.isOwn(msg), where: 'main', pinned: msg.pinned, threads: features.threadsOn(), sheet: true });
+  assert.deepEqual(list.map((a) => a.id), ['react', 'pin', 'save', 'unread']);
+});
+
+// ---------------------------------------------------------------- Web Push
+
+function pushFor(env) {
+  return (api, clock) =>
+    createPush({
+      api,
+      serviceWorker: env.serviceWorker,
+      Notification: env.Notification,
+      hasPushManager: true,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+    });
+}
+
+test('Web Push: subscribes after sign-in when already allowed; sign-out drops it with the old token', async () => {
+  const env = fakePushBrowser({ permission: 'granted' });
+  const t = await boot({ setup: (sc) => (sc.pushKey = VAPID_KEY), push: pushFor(env) });
+  const { sc, state, features, api } = t;
+  assert.equal(state.side.push, 'on');
+  assert.equal(features.pushStatus(), 'on');
+  assert.equal(env.calls.requestPermission, 0, 'never a prompt on sign-in');
+  assert.equal(sc.pushSubs.length, 1);
+  assert.equal(sc.pushSubs[0].account, 'alice');
+
+  // The browser replaced its subscription (service worker message).
+  assert.equal(await features.resyncPush(), 'on');
+  assert.equal(sc.pushSubs.length, 1, 'same browser, same subscription');
+
+  const id = sc.pushSubs[0].id;
+  const token = [...sc.tokens.keys()][0];
+  features.signOut();
+  assert.equal(api.hasToken(), false, 'the token is forgotten at once');
+  await flush();
+  assert.equal(sc.pushSubs.length, 0);
+  const del = sc.callsTo('DELETE', `/v1/push/subscribe/${id}`);
+  assert.equal(del.length, 1);
+  assert.equal(del[0].headers.authorization, `Bearer ${token}`);
+  assert.equal(sc.callsTo('DELETE', '/v1/session').length, 1);
+  assert.ok(sc.calls.indexOf(del[0]) < sc.calls.indexOf(sc.callsTo('DELETE', '/v1/session')[0]), 'unsubscribe, then revoke');
+  assert.equal(sc.callsTo('POST', '/v1/session').length, 1, 'no re-login for the cleanup');
+  assert.deepEqual(env.calls.unsubscribed, ['https://push.example.com/sub/1']);
+  assert.equal(features.pushStatus(), null);
+});
+
+test('Web Push: no prompt until Enable; a sidecar without push reports off', async () => {
+  const env = fakePushBrowser({ permission: 'default', answer: 'granted' });
+  const t = await boot({ setup: (sc) => (sc.pushKey = VAPID_KEY), push: pushFor(env) });
+  assert.equal(t.state.side.push, 'prompt');
+  assert.equal(env.calls.requestPermission, 0);
+  assert.equal(t.sc.callsTo('GET', '/v1/push/vapid-public-key').length, 0);
+  assert.equal(await t.features.enablePush(), 'on');
+  assert.equal(env.calls.requestPermission, 1);
+  assert.equal(t.state.side.push, 'on');
+
+  const off = fakePushBrowser({ permission: 'granted' });
+  const u = await boot({ push: pushFor(off) });
+  assert.equal(u.state.side.push, 'off');
+  // Sign-out with push not on goes straight to the revoke.
+  u.features.signOut();
+  await flush();
+  assert.equal(u.sc.callsTo('GET', '/v1/push/subscriptions').length, 0);
+  assert.equal(u.sc.callsTo('DELETE', '/v1/session').length, 1);
+});
+
+test('Web Push: without push, and a push helper that throws', async () => {
+  const t = await boot();
+  assert.equal(t.features.pushStatus(), null);
+  assert.equal(await t.features.enablePush(), null);
+  assert.equal(await t.features.resyncPush(), null);
+
+  const u = await boot({
+    push: () => ({
+      sync: async () => {
+        throw new Error('broken');
+      },
+      disable: async () => {},
+    }),
+  });
+  assert.equal(u.state.side.push, 'error');
+  assert.ok(u.logs.some((l) => l[0] === 'push sync failed'));
+
+  // Before the sidecar session is up, Enable does nothing yet.
+  const v = await boot({ setup: (sc) => (sc.down = true), push: pushFor(fakePushBrowser({ permission: 'default' })) });
+  assert.equal(v.state.side.status, 'down');
+  assert.equal(await v.features.enablePush(), null);
+});
+
+test('a notification click opens its conversation by label', async () => {
+  const t = await boot();
+  const { features, state } = t;
+  assert.equal(features.openConversation('@bob'), true);
+  assert.equal(state.activeKey, 'bob');
+  assert.equal(features.openConversation('#general'), true);
+  assert.equal(state.activeKey, '#general');
+  assert.equal(features.openConversation('#elsewhere'), false, 'not joined (yet)');
+  assert.equal(features.openConversation('general'), false);
+  assert.equal(features.openConversation(''), false);
+  assert.equal(features.openConversation('@bad nick!'), false);
 });

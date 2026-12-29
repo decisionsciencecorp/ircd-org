@@ -1,0 +1,201 @@
+# Android app
+
+A thin native wrapper around the web client (`web/public/`) for Android 8.0
+(API 26) and later. It adds what a browser tab cannot do on a phone:
+notifications for DMs and mentions while the app is closed, through
+[UnifiedPush](https://unifiedpush.org/), and a tap that opens the
+conversation.
+
+- One WebView on the operator's HTTPS origin, read at runtime from a file on
+  the device. Nothing about an org (URL, account, key) is compiled in.
+- Chat, history, threads, search, and uploads are the web client's own. File
+  inputs open the system picker, with the camera app as an extra choice; the
+  page uploads what is picked through its usual path (`POST /v1/files`).
+- Push is the sidecar's Web Push (`[push]`, sidecar `docs/API.md`). The
+  app's distributor endpoint is registered at `POST /v1/push/subscribe` by
+  the page itself, with the page's own bearer token.
+- No native iOS, no TWA. (A TWA could not hand pushes to the app.)
+
+## How push works
+
+Android WebView has no Push API and no Notification API, so the web client's
+`push.js` would report "unsupported". At document start, on the configured
+origin only, the app injects `app/src/main/assets/webpush-shim.js`. The shim
+provides the standard pieces `push.js` already uses
+(`Notification.permission`, `Notification.requestPermission()`,
+`registration.pushManager.subscribe/getSubscription`,
+`subscription.toJSON/unsubscribe`), backed by the app over an
+origin-restricted `addWebMessageListener` bridge:
+
+1. The user taps **Enable notifications** in the user menu. That is the only
+   place the page asks, as in a browser. The app asks for Android's
+   notification permission (API 33+).
+2. `push.js` fetches the sidecar's VAPID key and calls `subscribe()`. The app
+   registers with the UnifiedPush distributor using that key. The
+   distributor returns an endpoint (an `https://` URL on the push server),
+   and the UnifiedPush connector generates the P-256 key and auth secret.
+3. `push.js` posts `{endpoint, p256dh, auth, label}` to
+   `/v1/push/subscribe` with its bearer token, exactly as a browser does.
+   The label is the web client's own (`Chrome on Android` in a WebView).
+4. The sidecar encrypts each push (RFC 8291) and signs it (VAPID). The
+   distributor wakes the app and the connector decrypts the payload.
+   `ChatPushService` shows a native notification with the same title and
+   text as the web client's service worker. The message text is included
+   only when the operator set `push_preview = true`.
+5. Sign-out runs `push.js`'s usual cleanup: it deletes the subscription at the
+   sidecar and unregisters from the distributor.
+
+The bearer token never leaves the page. This build has no session tickets
+(`/v1/session/irc-ticket` is not in the sidecar yet), so the session is v1's
+in-memory one. To keep it alive, the activity is not recreated on rotation,
+and Back moves the app to the background instead of closing the page. When
+Android kills the process, the user signs in again. On that sign-in,
+`push.js` registers the stored endpoint again. When a distributor changes the
+endpoint while the page is open, the app posts the service worker's
+`push-resubscribe` message to the page.
+
+## Notification taps
+
+A tap starts `MainActivity` with action
+`chat.ircd.android.action.OPEN_CONVERSATION` and extra `conv` (`#channel` or
+`@peer`, from the push payload). `DeepLink.kt` validates the label. Anything
+else, including intents from other apps, opens the start page.
+
+- **Page already open:** the app gives the label to the page as the service
+  worker's `{type: "push-open", conv}` message, and the web client opens the
+  conversation once it can (after sign-in, after joining). Nothing reloads,
+  so the session stays.
+- **No page yet:** the app loads `<origin>/?conv=<label>`, the URL the
+  service worker opens. The web client has no permalink routes yet; when
+  they exist, `DeepLink.startUrl` is the one place to change.
+
+## Runtime config
+
+Java properties, UTF-8, at most 16 KiB. See
+[org-chat.properties.example](org-chat.properties.example).
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `origin` | yes | `https://host[:port]`, the origin that serves `web/public/` and `/config.json`. No path, query, or user name. Only this origin loads in the app; other links open in the browser. |
+| `unifiedpush_distributor` | no | Package name of the distributor to use when the user has not picked one, for example `io.heckel.ntfy`. |
+
+Unknown keys are ignored. Do not put passwords or tokens in this file. The
+app reads none, and the user signs in on the page.
+
+The app looks in two places, first match wins:
+
+1. `/sdcard/Android/data/<applicationId>/files/org-chat.properties`, which
+   is `Context.getExternalFilesDir(null)`. The default `applicationId` is
+   `chat.ircd.android`. Write it with adb (the directory exists after the
+   app's first start):
+
+   ```bash
+   adb shell am start -n chat.ircd.android/.MainActivity   # creates the directory
+   adb push org-chat.properties /sdcard/Android/data/chat.ircd.android/files/org-chat.properties
+   ```
+
+   Or have an MDM write it there.
+2. The app's private files directory, a copy the app makes when the user
+   taps **Choose config file** on the setup screen and picks the file (from
+   Downloads, a mail attachment, and so on).
+
+Without a usable file the app shows the setup screen with the exact path and
+the reason. Tap **Try again** after pushing the file.
+
+The origin needs a certificate the device trusts. The app accepts system CAs
+only, with no user CAs and no cleartext.
+
+## Push distributors
+
+The user installs one UnifiedPush distributor, for example ntfy. With
+exactly one installed, the app uses it. With several, the app uses
+`unifiedpush_distributor`, then the system default, then asks. With none, the
+app explains what to install, and **Enable notifications** stays in the
+menu.
+
+The sidecar accepts only public `https://` endpoints (sidecar `docs/API.md`).
+A self-hosted ntfy server therefore needs a public HTTPS name.
+
+### FCM (optional)
+
+For devices without a distributor app, build with `-PorgChat.fcm=true`.
+That adds UnifiedPush's embedded FCM distributor
+(`org.unifiedpush.android:embedded-fcm-distributor`). Because the sidecar
+signs with VAPID, the endpoint is Google's FCM Web Push endpoint
+(`https://fcm.googleapis.com/...`) and no gateway is involved. That library
+does not read `google-services.json`, so the build needs no Firebase project
+and no file from the operator. The flag is off by default. `.gitignore`
+blocks `google-services.json` anyway. Never commit one, or any key.
+
+## Build
+
+Requires JDK 17 or later and the Android SDK (platform 36, build-tools for AGP 8.13).
+Versions are pinned: AGP 8.13.2, Kotlin 2.2.21, Gradle 8.14.3.
+
+The Gradle wrapper is not committed. Generate it once with a local Gradle
+8.14.x:
+
+```bash
+cd android
+gradle wrapper --gradle-version 8.14.3 \
+  --gradle-distribution-sha256-sum bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531
+./gradlew :app:testDebugUnitTest :app:assembleDebug
+# APK: app/build/outputs/apk/debug/app-debug.apk
+```
+
+Flags (`-P...` or `gradle.properties`): `orgChat.fcm=true` (above), and
+`orgChat.applicationId=<id>` to rebrand the package. The config path follows
+the id. The debug APK is signed with the host's debug key. Release signing is
+the operator's, and no keystore lives here.
+
+## Tests
+
+- JVM unit tests (`app/src/test/java`, `./gradlew :app:testDebugUnitTest`):
+  - intent and deep-link parsing: conversation labels, and missing or
+    invalid intents and labels;
+  - start URLs and the `push-open` script escaping;
+  - config parsing and same-origin checks;
+  - bridge messages and push payloads.
+- Shim against the real `web/public/js/core/push.js`, no SDK needed:
+
+  ```bash
+  node --test android/app/src/test/js/*.test.mjs
+  ```
+
+Device and emulator checks are separate: install, config, sign-in,
+notifications, taps, camera upload.
+
+## Limits
+
+- Downloading a file attachment from the app shows a hint to use a browser.
+  The web client builds downloads from `blob:` URLs, which WebView cannot
+  hand to the download manager. Inline images display as usual.
+- WebView older than Chrome 84-class (`WEB_MESSAGE_LISTENER`) gets chat
+  without push.
+- Mute and do-not-disturb are the sidecar's to add. The app shows every push
+  it gets.
+
+## Layout
+
+```
+android/
+  settings.gradle.kts, build.gradle.kts, gradle.properties
+  org-chat.properties.example
+  app/build.gradle.kts
+  app/src/main/AndroidManifest.xml
+  app/src/main/assets/webpush-shim.js       Push API shim for push.js
+  app/src/main/java/chat/ircd/android/
+    MainActivity.kt     WebView, navigation policy, file inputs, taps
+    ChatConfig.kt       runtime config parsing (pure JVM)
+    ConfigFiles.kt      where the config file lives, import
+    DeepLink.kt         intent and URL handling (pure JVM)
+    PushBridge.kt       answers the shim: permission, subscribe, get, unsubscribe
+    BridgeMessage.kt    bridge message format (pure JVM)
+    PushHub.kt          endpoint events between the service and the page
+    PushStore.kt        endpoint and public keys
+    ChatPushService.kt  UnifiedPush events, background notifications
+    PushPayload.kt      sidecar push payload to notification text
+    Notifier.kt         notification channel and tap intent
+  app/src/test/java/...  JVM unit tests
+  app/src/test/js/...    shim test (node)
+```

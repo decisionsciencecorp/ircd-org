@@ -543,18 +543,111 @@ The caller's saves, most recently saved first. `before` is a save `id`
 }
 ```
 
+## Web Push
+
+Optional: only with a `[push]` section in the config. Without it every
+route here answers `404` `{"error": "push is not configured"}` (after the
+usual `401` check), and clients should hide their notification controls.
+
+The sidecar sends a push to every subscription of the recipient when ingest
+sees a new `PRIVMSG` that is
+
+- a DM to them (from someone else), or
+- a mention of them in the Activity feed: every Activity kind except `reply`
+  and `reaction`, so broadcast mentions push as soon as ingest records them.
+
+A DM that also mentions the recipient pushes once. Messages whose `ts` is
+more than 10 minutes from the sidecar's clock are not pushed, so a replay
+of the event log (a fresh database, a log rotation) does not push old
+history. Mute and do-not-disturb are not in this build; nothing is
+suppressed yet.
+
+Delivery runs in the background, oldest first: payloads are encrypted with
+`aes128gcm` (RFC 8291) and the request is signed with VAPID (RFC 8292,
+`Authorization: vapid t=..., k=...`). A `404` or `410` from the push service
+deletes the subscription; `408`, `429`, `5xx`, and network errors are
+retried with backoff (5 attempts); any other answer drops that one push. A
+push not delivered within an hour, or whose message was deleted first, is
+dropped. Endpoints are capability URLs and are never logged.
+
+Push payload (the JSON the service worker receives):
+
+```json
+{"v": 1, "kind": "dm", "conv": "@bob", "from": "bob",
+ "msgid": "dsc-0f3a", "ts": "2026-12-28T15:04:09.870Z"}
+```
+
+`kind` is `dm` or `mention`. `conv` is the conversation address as the
+recipient uses it (`#channel` or `@peer`). `body` (the message text without
+control characters, at most 200 characters) is added only when the
+operator sets `push_preview = true`: by default no message text passes
+through the browser vendors' push relays.
+
+### `GET /v1/push/vapid-public-key`
+
+```json
+{"public_key": "BNc...base64url, 65-byte uncompressed P-256 point"}
+```
+
+Pass it, decoded, as `applicationServerKey` to `pushManager.subscribe()`.
+
+### `POST /v1/push/subscribe`
+
+Body (from `PushSubscription.toJSON()`; `label` optional, at most 64
+characters, shown in the subscription list):
+
+```json
+{"endpoint": "https://fcm.googleapis.com/fcm/send/...",
+ "p256dh": "BOr...", "auth": "Xk...", "label": "Firefox on Android"}
+```
+
+The endpoint must be an `https://` URL on a public host without
+credentials (no `localhost`, single-label, `.local`, `.internal`, or
+loopback, private, link-local, or CGNAT addresses). Host names are not
+resolved when checking. `p256dh` must decode to a 65-byte uncompressed
+P-256 key and `auth` to 16 bytes (base64url, padding optional).
+
+`201` with the subscription:
+
+```json
+{"id": "9f2c...32 hex", "endpoint": "https://...", "label": "Firefox on Android",
+ "created": "2026-12-28T15:04:09.870Z"}
+```
+
+Subscribing an endpoint that is already stored (the same browser) updates
+its keys and label and keeps its `id`; if it belonged to another account it
+moves to the caller and anything queued for the old account is dropped.
+`400` for a bad endpoint, key, secret, label, or body. `409`
+`{"error": "too many push subscriptions"}` when the caller already has 10.
+
+### `DELETE /v1/push/subscribe/{id}`
+
+`204`. `404` if the caller has no subscription with that id; `400` for an
+id that is not 32 lowercase hex characters. Queued pushes for it are
+dropped. Clients call this on sign-out.
+
+### `GET /v1/push/subscriptions`
+
+The caller's subscriptions, oldest first. Keys are never returned.
+
+```json
+{"subscriptions": [{"id": "9f2c...", "endpoint": "https://...",
+                    "label": "laptop", "created": "2026-12-28T15:04:09.870Z"}]}
+```
+
 ## Status codes
 
 | Code | When |
 |---|---|
 | 200 | OK |
-| 201 | File uploaded |
-| 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete |
+| 201 | File uploaded, push subscription saved |
+| 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete, push unsubscribe |
 | 400 | Bad body, bad `limit`/`offset`/`before`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload |
 | 401 | Missing or invalid token, wrong login |
 | 403 | Channel tags for a non-member; deleting someone else's file |
-| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor |
+| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; unknown push subscription |
 | 405 | Known route, wrong method |
+| 409 | Too many push subscriptions |
 | 413 | Upload over `max_upload_bytes` |
 | 429 | Login rate limit |
 | 500 | Database error (details only in the service log) |

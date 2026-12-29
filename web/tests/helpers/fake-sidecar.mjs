@@ -27,6 +27,10 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
     tokens,
     down: false,
     channels: ['#general'],
+    /** Web Push: set to a base64url key to turn push on (off, like a sidecar without [push]). */
+    pushKey: null,
+    /** Stored push subscriptions: {id, account, endpoint, p256dh, auth, label, created}. */
+    pushSubs: [],
     /** Override or add a route. `pattern` is a regex source matched against the path. */
     on(method, pattern, fn) {
       routes.unshift({ method, re: new RegExp(`^${pattern}$`), fn });
@@ -91,6 +95,40 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
   sc.on('GET', '/v1/channels/([^/]+)/tags', () => ({ channel: '#general', messages: [] }));
   sc.on('GET', '/v1/dms/([^/]+)/messages', (req) => ({ peer: req.params[0], messages: [], has_more: false }));
   sc.on('GET', '/v1/files', (req) => ({ conv: req.query.get('conv'), files: [], has_more: false }));
+
+  // Web Push (sidecar docs/API.md): 404 for everything until pushKey is set.
+  const pushOff = { status: 404, body: { error: 'push is not configured' } };
+  let pushSeq = 0;
+  const pushView = ({ id, endpoint, label, created }) => ({ id, endpoint, label, created });
+  sc.on('GET', '/v1/push/vapid-public-key', () => (sc.pushKey ? { public_key: sc.pushKey } : pushOff));
+  sc.on('POST', '/v1/push/subscribe', (req) => {
+    if (!sc.pushKey) return pushOff;
+    const b = req.body || {};
+    if (typeof b.endpoint !== 'string' || !/^https:\/\//.test(b.endpoint)) return { status: 400, body: { error: 'bad push endpoint' } };
+    if (typeof b.p256dh !== 'string' || !b.p256dh) return { status: 400, body: { error: 'bad p256dh key' } };
+    if (typeof b.auth !== 'string' || !b.auth) return { status: 400, body: { error: 'bad auth secret' } };
+    let sub = sc.pushSubs.find((x) => x.endpoint === b.endpoint);
+    if (!sub) {
+      if (sc.pushSubs.filter((x) => x.account === req.account).length >= 10) {
+        return { status: 409, body: { error: 'too many push subscriptions' } };
+      }
+      pushSeq += 1;
+      sub = { id: pushSeq.toString(16).padStart(32, '0'), endpoint: b.endpoint, created: '2026-12-28T12:00:00.000Z' };
+      sc.pushSubs.push(sub);
+    }
+    Object.assign(sub, { account: req.account, p256dh: b.p256dh, auth: b.auth, label: String(b.label || '').trim() });
+    return { status: 201, body: pushView(sub) };
+  });
+  sc.on('DELETE', '/v1/push/subscribe/([^/]+)', (req) => {
+    if (!sc.pushKey) return pushOff;
+    const at = sc.pushSubs.findIndex((x) => x.id === req.params[0] && x.account === req.account);
+    if (at < 0) return { status: 404, body: { error: 'not found' } };
+    sc.pushSubs.splice(at, 1);
+    return { status: 204 };
+  });
+  sc.on('GET', '/v1/push/subscriptions', (req) =>
+    sc.pushKey ? { subscriptions: sc.pushSubs.filter((x) => x.account === req.account).map(pushView) } : pushOff,
+  );
   return sc;
 }
 

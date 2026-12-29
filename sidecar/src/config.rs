@@ -34,6 +34,27 @@ pub struct Config {
     /// Largest accepted upload, in bytes.
     #[serde(default = "default_max_upload")]
     pub max_upload_bytes: u64,
+    /// Optional Web Push (`[push]`). Unset means push is off and its routes 404.
+    #[serde(default)]
+    pub push: Option<PushConfig>,
+}
+
+/// `[push]`: Web Push with VAPID. See `config.example.toml`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PushConfig {
+    /// PEM PKCS#8 P-256 private key. Created `0600` on first start when
+    /// missing; an existing file readable by group or others is refused.
+    pub vapid_key_file: PathBuf,
+    /// VAPID contact: a `mailto:` or `https:` URL for push service operators.
+    pub subject: String,
+    /// Put the message text in the notification. Off by default so message
+    /// bodies never pass through the browser vendors' push relays.
+    #[serde(default)]
+    pub push_preview: bool,
+    /// Testing only: allow `http://` and loopback or private-address push
+    /// endpoints, and ignore proxy environment variables.
+    #[serde(default)]
+    pub allow_insecure_endpoints: bool,
 }
 
 /// Default upload cap: 20 MiB.
@@ -96,6 +117,26 @@ impl Config {
                 bail!("cors_origin must be one exact origin, not empty or \"*\"");
             }
         }
+        if let Some(push) = &self.push {
+            push.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl PushConfig {
+    fn validate(&self) -> Result<()> {
+        if self.vapid_key_file.as_os_str().is_empty() {
+            bail!("push.vapid_key_file must be set");
+        }
+        let subject = self.subject.trim();
+        let rest = subject
+            .strip_prefix("mailto:")
+            .or_else(|| subject.strip_prefix("https://"))
+            .unwrap_or("");
+        if rest.is_empty() || subject.chars().any(|c| c.is_control() || c == '"') {
+            bail!("push.subject must be a mailto: or https:// contact URL");
+        }
         Ok(())
     }
 }
@@ -116,6 +157,37 @@ mod tests {
         assert_eq!(cfg.event_log, PathBuf::from("e"));
         assert_eq!(cfg.max_upload_bytes, DEFAULT_MAX_UPLOAD);
         assert_eq!(cfg.files_dir(), PathBuf::from("files"));
+        assert!(cfg.push.is_none(), "push is off unless configured");
+    }
+
+    #[test]
+    fn push_section() {
+        let cfg = Config::from_toml(&format!(
+            "{MIN}[push]\nvapid_key_file = \"/etc/h/vapid.pem\"\nsubject = \"mailto:ops@example.com\"\n"
+        ))
+        .unwrap();
+        let push = cfg.push.unwrap();
+        assert_eq!(push.vapid_key_file, PathBuf::from("/etc/h/vapid.pem"));
+        assert_eq!(push.subject, "mailto:ops@example.com");
+        assert!(!push.push_preview, "previews are opt-in");
+        assert!(!push.allow_insecure_endpoints);
+
+        let cfg = Config::from_toml(&format!(
+            "{MIN}[push]\nvapid_key_file = \"k\"\nsubject = \"https://chat.example\"\npush_preview = true\n"
+        ))
+        .unwrap();
+        assert!(cfg.push.unwrap().push_preview);
+
+        for bad in [
+            "[push]\nsubject = \"mailto:a@b\"\n",
+            "[push]\nvapid_key_file = \"k\"\n",
+            "[push]\nvapid_key_file = \"\"\nsubject = \"mailto:a@b\"\n",
+            "[push]\nvapid_key_file = \"k\"\nsubject = \"ops@example.com\"\n",
+            "[push]\nvapid_key_file = \"k\"\nsubject = \"mailto:\"\n",
+            "[push]\nvapid_key_file = \"k\"\nsubject = \"http://chat.example\"\n",
+        ] {
+            assert!(Config::from_toml(&format!("{MIN}{bad}")).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -24,6 +24,30 @@ browser ──https/wss──▶ gateway (Python stdlib) ──wss──▶ dsc-
   browse channels (LIST), create channel (with Private = `+i`, shown with a lock),
   invite and accept, edit topic (a 482 reply is shown as a readable error), leave.
   Default channels and channels you joined before are joined on sign-in.
+- **Mobile (≤ 768 px)**: a Slack-shaped shell. A bottom nav (Home, DMs,
+  Activity with its badge, Later, Search) replaces the rail; Home and DMs show
+  the conversation list full screen. Conversations, threads, the member list,
+  and search open as full-screen sheets with a back button, and the browser
+  back button (or swipe) closes the top sheet. Tapping a message opens an
+  action sheet: react, reply in thread, edit / delete (your own), pin, save,
+  mark unread. The shell follows `visualViewport`, so the composer stays above
+  the soft keyboard. On touch screens without hover the action sheet replaces
+  the hover toolbar at any width.
+- **Installable (PWA)**: `manifest.webmanifest` (standalone, icons in
+  `public/icons/`, drawn by `tools/make-icons.mjs`) and `sw.js`, a service
+  worker that caches only the app shell, network first, so the installed app
+  opens offline. It never touches `/api`, `/irc`, or `/config.json`. An offline
+  banner shows at the top of the shell and the client
+  reconnects as soon as the network returns. Serve `sw.js` from the site root
+  (it controls `/`); service workers need HTTPS (or `localhost`).
+- **Notifications (Web Push)**: when the sidecar has `[push]`, DMs and
+  @mentions arrive as system notifications, also with the app closed. The
+  page never asks for permission on load: after sign-in it subscribes only if
+  notifications are already allowed, otherwise the user menu offers **Enable
+  notifications**. A click opens the conversation (focusing an open window, or
+  opening `/?conv=<conversation>`). Notifications name the sender and
+  conversation; message text is included only if the operator turns on
+  `push_preview`. Sign-out removes this browser's subscription.
 - **Messages**: Enter sends and Shift+Enter adds a newline. Each line is sent as
   its own PRIVMSG with control characters stripped, and long lines are split by
   bytes. URLs are linkified safely. Consecutive messages are grouped, with
@@ -54,7 +78,7 @@ working. The client retries every 30 s.
   dropped from the sidebar when you leave it. DM history loads and pages from
   the sidecar. Channels you belong to are rejoined from `/v1/channels`.
   Channel history is decorated with sidecar tag info (fetched in chunks of up
-  to 100 msgids per page). Messages have a hover/focus/tap toolbar: react,
+  to 100 msgids per page). Messages have a hover/focus toolbar (a tap opens the action sheet on touch screens): react,
   reply in thread, more. Threads (`+draft/reply`) stay out of the main
   timeline, show "N replies", and open in a right panel (full screen on
   mobile) with their own composer and live updates. Reactions are
@@ -103,10 +127,13 @@ as a separate message after a reload.
 | `public/js/core/features.js` | Slices 5–9 on top of the IRC controller: DMs, threads, unread, Activity, search, files, pins, saves |
 | `public/js/core/meta.js` | Message metadata: reply/react tags, reactions, edits, deletes, sidecar merges, timeline selectors |
 | `public/js/core/files.js`, `search.js` | File helpers and blob-URL cache; search hints and safe highlighting |
-| `public/js/ui/` | Thin DOM rendering and event wiring (`app.js`, `messages-view.js`, `panels.js`, `icons.js`) |
+| `public/js/core/mobile.js` | Mobile shell decisions: bottom nav, sheet stack, message actions, viewport box, connection banner |
+| `public/js/ui/` | Thin DOM rendering and event wiring (`app.js`, `messages-view.js`, `panels.js`, `icons.js`, `mobile-shell.js`) |
+| `public/manifest.webmanifest`, `public/sw.js`, `public/icons/` | PWA install: manifest, shell-only service worker, icons |
 | `gateway/gateway.py` | Static files, `/config.json`, `/irc` WebSocket proxy, `/api/` proxy |
 | `tests/*.test.mjs` | `node:test` unit and integration tests |
 | `tests/test_gateway.py` | Gateway tests (`unittest`) |
+| `tools/make-icons.mjs` | Redraws the PWA icon PNGs (no dependencies) |
 | `tools/coverage.mjs` | Runs the JS tests with coverage and fails below 90% on `public/js/core/` |
 | `tools/e2e/shell_e2e.py` | Playwright end-to-end run against a real ircd |
 | `tools/e2e/features_e2e.py` | Playwright end-to-end run of slices 5–9 against ircd (org mode) + ircd-history |

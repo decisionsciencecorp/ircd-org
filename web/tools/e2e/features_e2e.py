@@ -90,6 +90,8 @@ class FeatureStack(Stack):
         super().__init__(ircd_bin, keep=keep)
         self.history_bin = history_bin
         self.accounts = {name: secrets.token_urlsafe(18) for name in ("alice", "bob", "carol")}
+        # Slice 10 turns this on so the local stack can talk to a mock push service.
+        self.enable_push = False
 
     def start(self):
         os.umask(0o077)
@@ -177,6 +179,15 @@ poll_ms = 50
 session_ttl_secs = 3600
 max_upload_bytes = {MAX_UPLOAD}
 """
+        if self.enable_push:
+            vapid = os.path.join(side, "vapid.pem")
+            sidecar_cfg += (
+                "\n[push]\n"
+                f"vapid_key_file = {q(vapid)}\n"
+                'subject = "mailto:e2e@chat.example"\n'
+                "push_preview = false\n"
+                "allow_insecure_endpoints = true\n"
+            )
         path = os.path.join(self.tmp, "ircd-history.toml")
         with open(path, "w") as f:
             f.write(sidecar_cfg)
@@ -946,14 +957,14 @@ def slice9(c):
 
 
 def mobile_layout(c):
-    """390px: title readable, actions in the overflow menu, no overflow."""
+    """390px: conversation sheet, overflow menu, action sheet, bottom nav, search sheet, no overflow."""
     a = c.a
     to_home(a)
     open_channel(a, c.chan)
     a.set_viewport_size(MOBILE)
     try:
-        if tid(a, "app-shell").is_visible() and tid(a, "conversation-title").is_hidden():
-            tid(a, "drawer-toggle").click()
+        expect(tid(a, "conversation-title")).to_be_visible()
+        expect(tid(a, "bottom-nav")).to_be_hidden()
         assert_no_horizontal_overflow(a, "conversation 390")
         expect(tid(a, "invite-button")).to_be_hidden()
         expect(tid(a, "leave-channel")).to_be_hidden()
@@ -961,11 +972,41 @@ def mobile_layout(c):
         expect(tid(a, "header-menu")).to_be_visible()
         expect(tid(a, "header-menu-leave")).to_be_visible()
         a.keyboard.press("Escape")
-        tid(a, "header-search").click()
+        # Tapping a message opens the action sheet; Copy link and Forward are not there yet.
+        msgs = a.locator(
+            '[data-testid="message-list"] [data-testid="message"][data-kind="privmsg"]:not([data-msgid=""])'
+        ).filter(has=a.get_by_test_id("message-text"))
+        msgs.last.locator('[data-testid="message-text"]').click()
+        sheet = tid(a, "action-sheet")
+        expect(sheet).to_be_visible()
+        expect(sheet.get_by_test_id("sheet-reaction").first).to_be_visible()
+        for item in ("sheet-reply", "sheet-pin", "sheet-save", "sheet-unread"):
+            expect(sheet.get_by_test_id(item)).to_be_visible()
+        for item in ("sheet-copy-link", "sheet-forward"):
+            expect(sheet.get_by_test_id(item)).to_have_count(0)
+        expect(sheet).not_to_contain_text("Copy link")
+        expect(sheet).not_to_contain_text("Forward")
+        assert_no_horizontal_overflow(a, "action sheet 390")
+        shot(a, c.shots, "action-sheet-390x844.png")
+        tid(a, "sheet-cancel").click()
+        expect(sheet).to_be_hidden()
+        # Back to the Home list: bottom nav with Activity, Later, Search.
+        tid(a, "conv-back").click()
+        expect(tid(a, "bottom-nav")).to_be_visible()
+        for item in ("bnav-home", "bnav-dms", "bnav-activity", "bnav-later", "bnav-search"):
+            expect(tid(a, item)).to_be_visible()
+        assert_no_horizontal_overflow(a, "home 390")
+        tid(a, "bnav-search").click()
         expect(tid(a, "search-input")).to_be_visible()
+        expect(tid(a, "bottom-nav")).to_be_hidden()
         tid(a, "search-close").click()
+        expect(tid(a, "bottom-nav")).to_be_visible()
+        tid(a, "bnav-activity").click()
+        expect(tid(a, "view-title")).to_have_text("Activity")
+        tid(a, "bnav-home").click()
     finally:
         a.set_viewport_size(DESKTOP)
+        to_home(a)
 
 
 SLICES = {5: slice5, 6: slice6, 7: slice7, 8: slice8, 9: slice9}

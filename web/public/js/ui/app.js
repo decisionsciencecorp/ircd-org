@@ -8,6 +8,17 @@ import { normalizeConfig } from '../core/config.js';
 import { createFeatures, NOTICES } from '../core/features.js';
 import { casefold } from '../core/irc.js';
 import { COMMON_REACTIONS, convLabel, dividerBefore, threadItems } from '../core/meta.js';
+import {
+  bottomNavItems,
+  connectionBanner,
+  conversationBackView,
+  conversationOnScreen,
+  messageActions,
+  navTab,
+  runMessageAction as runAction,
+  sheetStack,
+} from '../core/mobile.js';
+import { createPush } from '../core/push.js';
 import { highlightTerms, SEARCH_HINTS } from '../core/search.js';
 import { isValidNick } from '../core/text.js';
 import {
@@ -23,9 +34,19 @@ import { createComposer } from './composer.js';
 import { $, clear, h, setText } from './dom.js';
 import { hydrateIcons, icon } from './icons.js';
 import { renderMessages } from './messages-view.js';
+import {
+  createHistorySync,
+  openActionSheet,
+  registerServiceWorker,
+  renderBottomNav,
+  trackViewport,
+  wireActionSheet,
+} from './mobile-shell.js';
 import { renderActivity, renderFiles, renderPins, renderSaves, renderSearch } from './panels.js';
 
 const NARROW = window.matchMedia('(max-width: 768px)');
+// Touch screens without hover get the action sheet instead of the toolbar.
+const TOUCH = window.matchMedia('(hover: none)');
 
 function safeStorage() {
   try {
@@ -59,9 +80,12 @@ async function main() {
     storage: safeStorage(),
   });
   const api = config.apiEnabled ? createApi({ baseUrl: config.apiUrl }) : null;
+  // Web Push needs the sidecar and a secure context; createPush checks the rest.
+  const push = api && window.isSecureContext ? createPush({ api }) : null;
   const features = createFeatures({
     client,
     api,
+    push,
     location: window.location,
     isVisible: () => !document.hidden, // the conversation view is the first view
   });
@@ -75,7 +99,11 @@ async function main() {
     tab: 'messages', // 'messages' | 'files' | 'pins'
     tabKey: null,
     membersOpen: !NARROW.matches,
-    drawerOpen: false,
+    // Narrow screens: the conversation is a sheet over the Home / DMs list.
+    convOpen: false,
+    convFrom: null, // 'list' | 'activity' | 'later' | 'search'
+    searchFrom: null, // view search was opened from
+    stack: [],
     renderedSig: null,
     renderedKey: null,
     threadSig: null,
@@ -111,30 +139,64 @@ async function main() {
 
   // ---------------------------------------------------------------- shell controls
   const app = $('app');
-  function setDrawer(open) {
-    ui.drawerOpen = open;
-    app.classList.toggle('drawer-open', open);
-    $('scrim').hidden = !(open && NARROW.matches);
-    $('drawer-toggle').setAttribute('aria-expanded', String(open));
-  }
-  $('drawer-toggle').addEventListener('click', () => setDrawer(!ui.drawerOpen));
-  $('view-drawer-toggle').addEventListener('click', () => setDrawer(!ui.drawerOpen));
-  $('scrim').addEventListener('click', () => setDrawer(false));
   NARROW.addEventListener('change', () => {
-    setDrawer(false);
     ui.membersOpen = !NARROW.matches;
     app.classList.remove('search-open');
+    if (ui.view === 'search' && NARROW.matches) app.classList.add('search-open');
+    // Keep showing the conversation that was on screen.
+    ui.convOpen = ui.view === 'conversation' && Boolean(state.activeKey);
+    ui.convFrom = 'list';
+    features.setVisible(conversationSeen());
     schedule();
   });
+
+  /** Close the top sheet (narrow screens): thread / members, conversation, search. */
+  function closeTopSheet() {
+    const top = ui.stack[ui.stack.length - 1];
+    if (top === 'thread') features.closeThread();
+    else if (top === 'members') ui.membersOpen = false;
+    else if (top === 'conversation') {
+      const back = conversationBackView(ui.convFrom);
+      ui.convOpen = false;
+      ui.convFrom = null;
+      if (back === 'search') {
+        ui.view = 'search';
+        searchInput.value = side().search.query || '';
+        app.classList.add('search-open');
+        features.setVisible(conversationSeen());
+      } else {
+        setView(back);
+      }
+    } else if (top === 'search') {
+      setView(ui.searchFrom || 'conversation');
+    }
+    stopEdit();
+    features.setVisible(conversationSeen());
+    ui.stack = currentStack();
+    schedule();
+  }
+
+  const historySync = createHistorySync({
+    onBack(depth) {
+      if (!NARROW.matches) return;
+      // Close sheets until no more than `depth` are open (bounded: each step closes one).
+      for (let i = 0; i < 4 && ui.stack.length > depth; i++) closeTopSheet();
+    },
+  });
+  const goBack = () => historySync.back(closeTopSheet);
+  $('conv-back').addEventListener('click', goBack);
+  $('thread-back').addEventListener('click', goBack);
+  $('members-back').addEventListener('click', goBack);
 
   function setMode(mode) {
     ui.sidebarMode = mode;
     app.classList.toggle('mode-dms', mode === 'dms');
   }
 
-  function setView(view, { keepDrawer = false } = {}) {
+  function setView(view) {
     if (ui.view === 'activity' && view !== 'activity') features.closeActivity();
     const changed = ui.view !== view;
+    if (changed && view === 'search') ui.searchFrom = ui.view;
     ui.view = view;
     if (changed && view === 'activity') features.openActivity();
     if (changed && view === 'later') features.loadSaves();
@@ -146,26 +208,110 @@ async function main() {
     // conversation are not read yet.
     if (changed) features.setVisible(conversationSeen());
     closePopover();
-    if (NARROW.matches && !keepDrawer) setDrawer(false);
     schedule();
   }
 
   $('rail-home').addEventListener('click', () => {
     setMode('home');
-    setView('conversation', { keepDrawer: true });
+    setView('conversation');
   });
   $('rail-dms').addEventListener('click', () => {
     setMode('dms');
-    setView('conversation', { keepDrawer: true });
+    setView('conversation');
   });
   $('rail-activity').addEventListener('click', () => setView('activity'));
   $('rail-later').addEventListener('click', () => setView('later'));
 
+  /** Bottom nav (narrow screens): each tab is a top level; sheets close. */
+  function selectTab(id) {
+    stopEdit();
+    ui.convOpen = false;
+    ui.convFrom = null;
+    if (id === 'search') {
+      openSearch();
+      return;
+    }
+    if (id === 'home' || id === 'dms') {
+      setMode(id);
+      setView('conversation');
+    } else {
+      setView(id);
+    }
+    features.setVisible(conversationSeen());
+  }
+
+  /** After a conversation becomes active: on narrow screens, show its sheet. */
+  function showConversation(from = 'list') {
+    ui.convOpen = true;
+    ui.convFrom = from;
+    setView('conversation');
+    features.setVisible(conversationSeen());
+  }
+
   function selectConversation(name) {
     client.setActive(name);
-    setView('conversation');
-    if (NARROW.matches) setDrawer(false);
-    composer.focus();
+    showConversation('list');
+    // A tap on a phone should not pop the keyboard over the messages.
+    if (!NARROW.matches && !TOUCH.matches) composer.focus();
+  }
+
+  // ---------------------------------------------------------------- notifications
+  // A notification click opens its conversation: in this window (message from
+  // the service worker), or in a new one at /?conv=<label>. Until the
+  // conversation can be opened (signing in, channel not joined yet) it waits.
+  let pendingOpen = null;
+  const startUrl = new URL(window.location.href);
+  if (startUrl.searchParams.has('conv')) {
+    pendingOpen = startUrl.searchParams.get('conv') || null;
+    startUrl.searchParams.delete('conv');
+    window.history.replaceState(window.history.state, '', `${startUrl.pathname}${startUrl.search}${startUrl.hash}`);
+  }
+  function openFromNotification(label) {
+    if (!features.isOk() || !features.openConversation(label)) return false;
+    ui.tab = 'messages';
+    showConversation('list');
+    return true;
+  }
+  function tryPendingOpen() {
+    if (pendingOpen && openFromNotification(pendingOpen)) pendingOpen = null;
+  }
+  client.subscribe((_s, ev) => {
+    if (ev.type === 'change' && pendingOpen) Promise.resolve().then(tryPendingOpen);
+  });
+  if (push && 'serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', (e) => {
+      const msg = e.data || {};
+      if (msg.type === 'push-open' && typeof msg.conv === 'string') {
+        pendingOpen = msg.conv;
+        tryPendingOpen();
+      } else if (msg.type === 'push-resubscribe') {
+        features.resyncPush();
+      }
+    });
+  }
+  // "Enable notifications" in the user menu: the only place permission is asked.
+  const pushButton = h(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn-quiet',
+      hidden: true,
+      dataset: { testid: 'push-enable' },
+      onclick: () => {
+        $('user-menu').hidden = true;
+        features.enablePush().then((status) => {
+          if (status === 'denied') client.toast('Notifications are blocked for this site in your browser settings.');
+          else if (status === 'full') client.toast('Too many devices get notifications. Sign out on one you no longer use.');
+          else if (status === 'error') client.toast('Notifications could not be turned on. Try again later.');
+        });
+      },
+    },
+    'Enable notifications',
+  );
+  $('sign-out').before(pushButton);
+  function renderPushControl() {
+    const status = features.pushStatus();
+    pushButton.hidden = !(status === 'prompt' || status === 'error');
   }
 
   // User menu / away
@@ -191,6 +337,8 @@ async function main() {
     stopEdit();
     closePopover();
     ui.view = 'conversation';
+    ui.convOpen = false;
+    ui.convFrom = null;
     features.setVisible(conversationSeen());
     features.signOut();
   });
@@ -236,8 +384,7 @@ async function main() {
     const name = client.createChannel($('create-name').value, { isPrivate: $('create-private').checked });
     if (name) {
       $('create-dialog').close();
-      setView('conversation');
-      if (NARROW.matches) setDrawer(false);
+      showConversation('list');
     }
   });
 
@@ -288,8 +435,7 @@ async function main() {
     }
     if (client.openDm(nick)) {
       $('dm-dialog').close();
-      setView('conversation');
-      if (NARROW.matches) setDrawer(false);
+      showConversation('list');
       composer.focus();
     }
   }
@@ -338,7 +484,15 @@ async function main() {
 
   function leaveActive() {
     const conv = activeConversation(state);
-    if (conv) client.leave(conv.name);
+    if (!conv) return;
+    client.leave(conv.name);
+    // On a phone, leaving goes back to the list rather than into another conversation.
+    if (NARROW.matches) {
+      ui.convOpen = false;
+      ui.convFrom = null;
+      features.setVisible(conversationSeen());
+      schedule();
+    }
   }
   $('leave-channel').addEventListener('click', leaveActive);
 
@@ -433,20 +587,43 @@ async function main() {
     openPopover(anchor, box);
   }
 
+  /** Run a message action by id (from the More menu or the action sheet). */
+  function runMessageAction(id, conv, msg, where) {
+    runAction(id, {
+      features,
+      conv: conv.name,
+      msg,
+      ui: {
+        reply: () => openThread(conv, msg.msgid),
+        edit: () => startEdit(conv, msg, where),
+        remove: () => confirmDelete(conv, msg),
+      },
+    });
+  }
+
+  function actionsFor(msg, where, { sheet = false } = {}) {
+    return messageActions({ own: features.isOwn(msg), where, pinned: msg.pinned, threads: features.threadsOn(), sheet });
+  }
+
   function openMessageMenu(conv, msg, anchor, where) {
-    const own = features.isOwn(msg);
-    const items = [];
-    if (where === 'main') items.push(menuItem('msg-menu-reply', 'thread', 'Reply in thread', () => openThread(conv, msg.msgid)));
-    if (own) items.push(menuItem('msg-menu-edit', 'edit', 'Edit message', () => startEdit(conv, msg, where)));
-    items.push(
-      menuItem('msg-menu-pin', 'pin', msg.pinned ? 'Unpin from conversation' : 'Pin to conversation', () =>
-        features.setPinned(conv.name, msg, !msg.pinned),
-      ),
+    const items = actionsFor(msg, where).map((it) =>
+      menuItem(`msg-menu-${it.id}`, it.icon, it.label, () => runMessageAction(it.id, conv, msg, where), Boolean(it.danger)),
     );
-    items.push(menuItem('msg-menu-save', 'bookmark', 'Save for later', () => features.saveForLater(msg)));
-    if (where === 'main') items.push(menuItem('msg-menu-unread', 'unread', 'Mark unread', () => features.markUnread(conv.name, msg)));
-    if (own) items.push(menuItem('msg-menu-delete', 'trash', 'Delete message', () => confirmDelete(conv, msg), true));
     openPopover(anchor, h('div', { class: 'menu-list', role: 'menu', dataset: { testid: 'message-menu' } }, items));
+  }
+
+  // Touch action sheet: a tap on a message on a phone or tablet.
+  const actionSheet = $('action-sheet');
+  wireActionSheet(actionSheet);
+  function openMessageSheet(conv, msg, where) {
+    closePopover();
+    openActionSheet(actionSheet, {
+      msg,
+      items: actionsFor(msg, where, { sheet: true }),
+      reactions: COMMON_REACTIONS,
+      onReact: (emoji) => features.toggleReaction(conv.name, msg, emoji),
+      onAction: (id) => runMessageAction(id, conv, msg, where),
+    });
   }
 
   async function confirmDelete(conv, msg) {
@@ -620,12 +797,17 @@ async function main() {
   });
   function openSearch() {
     app.classList.add('search-open');
-    if (NARROW.matches) setDrawer(false);
+    // Narrow screens: search is a full-screen sheet over where you were.
+    if (NARROW.matches && ui.view !== 'search') setView('search');
     searchInput.focus();
   }
   function closeSearch() {
-    app.classList.remove('search-open');
     searchInput.blur();
+    if (NARROW.matches && ui.stack[ui.stack.length - 1] === 'search') {
+      goBack();
+      return;
+    }
+    app.classList.remove('search-open');
     if (ui.view === 'search') setView('conversation');
   }
   $('header-search').addEventListener('click', openSearch);
@@ -636,7 +818,8 @@ async function main() {
   /** Open a message from a list (search, Activity, Later, Pins). */
   function jump(label, msgid) {
     ui.tab = 'messages';
-    setView('conversation');
+    const from = ui.view;
+    showConversation(from);
     features.jumpTo(label, msgid);
   }
 
@@ -715,7 +898,7 @@ async function main() {
     }
   });
   function conversationSeen() {
-    return !document.hidden && ui.view === 'conversation';
+    return conversationOnScreen({ hidden: document.hidden, view: ui.view, narrow: NARROW.matches, convOpen: ui.convOpen });
   }
   document.addEventListener('visibilitychange', () => {
     features.setVisible(conversationSeen());
@@ -754,7 +937,11 @@ async function main() {
       download: (file) => downloadFile(file),
       blobUrl: (file) => features.blobUrl(file),
       blobFailed: (file) => features.blobFailed(file),
-      toggleTools: (msg) => {
+      tap: (msg) => {
+        if (NARROW.matches || TOUCH.matches) {
+          openMessageSheet(conv, msg, where);
+          return;
+        }
         ui.toolsFor = ui.toolsFor === msg.id ? null : msg.id;
         schedule();
       },
@@ -862,6 +1049,12 @@ async function main() {
     const notice = $('api-notice');
     notice.hidden = !(features.enabled && side().status === 'down');
     setText(notice, NOTICES.down);
+    renderBottomNav($('bottom-nav'), {
+      items: bottomNavItems({ featuresOn: features.enabled }),
+      active: navTab({ view: ui.view, mode: ui.sidebarMode }),
+      activityCount: n,
+      onSelect: selectTab,
+    });
   }
 
   function renderHeader(conv) {
@@ -904,7 +1097,7 @@ async function main() {
 
   function renderMembers(conv, threadShown) {
     const panel = $('member-panel');
-    panel.hidden = !(conv && ui.membersOpen && !threadShown && ui.view === 'conversation');
+    panel.hidden = !(conv && ui.membersOpen && !threadShown && ui.view === 'conversation' && convVisible());
     if (panel.hidden) return;
     const ul = $('member-list');
     clear(ul);
@@ -1110,7 +1303,7 @@ async function main() {
 
   function renderThread(conv) {
     const t = side().thread;
-    const show = Boolean(t && conv && t.key === conv.key && ui.view === 'conversation');
+    const show = Boolean(t && conv && t.key === conv.key && ui.view === 'conversation' && convVisible());
     const panel = $('thread-panel');
     panel.hidden = !show;
     app.classList.toggle('thread-open', show);
@@ -1249,17 +1442,48 @@ async function main() {
 
   function renderStatus() {
     const bar = $('status-bar');
-    const s = state.connection.status;
-    if (s === 'reconnecting') {
-      const secs = state.connection.retryInMs ? Math.ceil(state.connection.retryInMs / 1000) : null;
-      setText(bar, secs ? `Connection lost. Reconnecting in about ${secs}s…` : 'Connection lost. Reconnecting…');
-      bar.hidden = false;
-    } else if (s === 'authenticating' || s === 'registering' || s === 'connecting') {
-      setText(bar, 'Reconnecting…');
-      bar.hidden = false;
-    } else {
-      bar.hidden = true;
-    }
+    const banner = connectionBanner({
+      online: navigator.onLine !== false,
+      status: state.connection.status,
+      retryInMs: state.connection.retryInMs,
+    });
+    bar.hidden = !banner;
+    bar.dataset.kind = banner ? banner.kind : '';
+    setText(bar, banner ? banner.text : '');
+  }
+
+  /** On a phone the conversation shows only once its sheet is open. */
+  function convVisible() {
+    return !NARROW.matches || (ui.convOpen && Boolean(state.activeKey));
+  }
+
+  function currentStack() {
+    return sheetStack({
+      narrow: NARROW.matches,
+      signedIn: state.registeredOnce,
+      view: ui.view,
+      convOpen: ui.convOpen && Boolean(activeConversation(state)),
+      convFrom: ui.convFrom,
+      searchFrom: ui.searchFrom,
+      threadOpen: Boolean(side().thread && side().thread.key === state.activeKey),
+      membersOpen: ui.membersOpen,
+    });
+  }
+
+  /** Classes the CSS uses to lay out the narrow shell, plus browser-back sync. */
+  function renderShell(conv) {
+    const narrow = NARROW.matches;
+    ui.stack = currentStack();
+    const top = ui.stack[ui.stack.length - 1] || null;
+    // A just-joined channel has no conversation until the server answers:
+    // keep the list up until it exists, then slide the sheet in.
+    const open = ui.convOpen && Boolean(conv);
+    app.classList.toggle('is-narrow', narrow);
+    app.classList.toggle('m-list', narrow && ui.view === 'conversation' && !open);
+    app.classList.toggle('m-top', narrow && !top);
+    app.dataset.sheet = top || '';
+    $('bottom-nav').hidden = !(narrow && !top);
+    if (narrow) historySync.sync(ui.stack.length);
   }
 
   function renderToasts() {
@@ -1317,8 +1541,7 @@ async function main() {
               onclick: () => {
                 client.join(item.channel, { focus: true });
                 browseDialog.close();
-                setView('conversation');
-                if (NARROW.matches) setDrawer(false);
+                showConversation('list');
               },
             },
             joined ? 'View' : 'Join',
@@ -1356,24 +1579,45 @@ async function main() {
         ui.editorInput = null;
       }
     }
+    renderShell(conv);
     renderRail();
     renderSidebar();
+    renderPushControl();
     renderView();
     renderHeader(conv);
     const threadShown = renderThread(conv);
     renderMembers(conv, threadShown);
     renderInvites();
     renderStatus();
-    if (ui.view === 'conversation') renderConversation(conv);
+    if (ui.view === 'conversation' && convVisible()) renderConversation(conv);
+    else if (!convVisible()) {
+      // Hidden behind the list: draw (and scroll) afresh when the sheet opens.
+      ui.renderedKey = null;
+      ui.renderedSig = null;
+    }
     renderToasts();
     renderDirectory();
     if (!$('dm-dialog').open) return;
     renderPeople();
   }
 
+  // Offline banner and reconnect: retry at once when the network returns.
+  window.addEventListener('offline', schedule);
+  window.addEventListener('online', () => {
+    client.reconnectNow();
+    schedule();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && navigator.onLine !== false) client.reconnectNow();
+  });
+
+  // Keep the composer above the soft keyboard.
+  trackViewport(app, { panes: [list, $('thread-list')] });
+
   setMode('home');
   render();
   accountInput.focus();
+  registerServiceWorker();
   window.__chat = { ready: true }; // e2e probe: app booted (no state or secrets exposed)
 }
 

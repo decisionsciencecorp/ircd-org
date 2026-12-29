@@ -1,0 +1,176 @@
+// Service worker: caches the app shell (HTML, CSS, JS, icons) so the
+// installed app opens offline and shows its reconnect banner, and shows Web
+// Push notifications for DMs and mentions.
+//
+// - Network first: a deploy shows up on the next load; the cache is only the
+//   offline fallback.
+// - Only the paths in SHELL are handled. /api, /irc, /config.json, files,
+//   and every other request go straight to the network, never to the cache.
+// - push: the sidecar's payload (sidecar docs/API.md, "Web Push") becomes a
+//   notification; a click focuses an open window and opens the conversation
+//   there, or opens a new window at /?conv=<conversation>. No permalinks yet.
+// - Dead endpoints (404/410 from the push service) are dropped by the
+//   sidecar. When the browser replaces a subscription, open windows are told
+//   to register the new one (the bearer token lives only in the page).
+//
+// Classic script (not a module) so every browser that installs PWAs runs it.
+
+const CACHE_PREFIX = 'chat-shell-';
+const CACHE = `${CACHE_PREFIX}v1`;
+
+// Keep in step with public/: tests/pwa.test.mjs fails when a shell file is missing.
+const SHELL = [
+  '/',
+  '/index.html',
+  '/css/app.css',
+  '/favicon.svg',
+  '/manifest.webmanifest',
+  '/icons/icon-192.png',
+  '/icons/icon-512.png',
+  '/icons/icon-maskable-512.png',
+  '/icons/apple-touch-icon.png',
+  '/js/core/api.js',
+  '/js/core/caps.js',
+  '/js/core/client.js',
+  '/js/core/config.js',
+  '/js/core/features.js',
+  '/js/core/files.js',
+  '/js/core/format.js',
+  '/js/core/history.js',
+  '/js/core/irc.js',
+  '/js/core/messages.js',
+  '/js/core/meta.js',
+  '/js/core/mobile.js',
+  '/js/core/pacer.js',
+  '/js/core/push.js',
+  '/js/core/sasl.js',
+  '/js/core/search.js',
+  '/js/core/state.js',
+  '/js/core/storage.js',
+  '/js/core/text.js',
+  '/js/ui/app.js',
+  '/js/ui/composer.js',
+  '/js/ui/dom.js',
+  '/js/ui/icons.js',
+  '/js/ui/messages-view.js',
+  '/js/ui/mobile-shell.js',
+  '/js/ui/panels.js',
+];
+const SHELL_SET = new Set(SHELL);
+
+/** The cache key for a request this worker handles, or null to leave it alone. */
+function shellKey(request) {
+  if (request.method !== 'GET') return null;
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return null;
+  if (url.search) return null;
+  if (request.mode === 'navigate') return url.pathname === '/' || url.pathname === '/index.html' ? '/index.html' : null;
+  return SHELL_SET.has(url.pathname) ? url.pathname : null;
+}
+
+async function networkFirst(request, key) {
+  const cache = await caches.open(CACHE);
+  try {
+    const res = await fetch(request);
+    if (res && res.ok && res.type === 'basic') await cache.put(key, res.clone());
+    return res;
+  } catch (err) {
+    const hit = (await cache.match(key)) || (key === '/index.html' ? await cache.match('/') : undefined);
+    if (hit) return hit;
+    throw err;
+  }
+}
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches
+      .open(CACHE)
+      .then((cache) => cache.addAll(SHELL))
+      .then(() => self.skipWaiting()),
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim()),
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  const key = shellKey(event.request);
+  if (!key) return;
+  event.respondWith(networkFirst(event.request, key));
+});
+
+// ---------------------------------------------------------------- Web Push
+
+/** Title and showNotification() options for a push payload (may be null). */
+function notificationFor(payload) {
+  const d = payload && typeof payload === 'object' ? payload : {};
+  const conv = typeof d.conv === 'string' ? d.conv : '';
+  const from = typeof d.from === 'string' && d.from ? d.from : 'Someone';
+  const dm = d.kind === 'dm';
+  const title = dm || !conv ? from : `${from} in ${conv}`;
+  // Message text is only there when the operator turned previews on.
+  const body = typeof d.body === 'string' && d.body ? d.body : dm ? 'Sent you a message' : 'Mentioned you';
+  return {
+    title,
+    options: {
+      body,
+      tag: conv ? `conv:${conv}` : 'chat',
+      renotify: true,
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      data: { conv, msgid: typeof d.msgid === 'string' ? d.msgid : '' },
+    },
+  };
+}
+
+/** Where a click lands when no window is open: the conversation, else the app. */
+function openUrl(conv) {
+  return conv ? `/?conv=${encodeURIComponent(conv)}` : '/';
+}
+
+function readPayload(event) {
+  if (!event.data) return null;
+  try {
+    return event.data.json();
+  } catch {
+    return null;
+  }
+}
+
+async function windows() {
+  const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  return all.filter((c) => new URL(c.url).origin === self.location.origin);
+}
+
+async function focusOrOpen(conv) {
+  const wins = await windows();
+  const win = wins.find((c) => c.focused) || wins[0];
+  if (!win) return self.clients.openWindow(openUrl(conv));
+  if (conv) win.postMessage({ type: 'push-open', conv });
+  return win.focus();
+}
+
+self.addEventListener('push', (event) => {
+  const n = notificationFor(readPayload(event));
+  event.waitUntil(self.registration.showNotification(n.title, n.options));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const conv = (event.notification.data && event.notification.data.conv) || '';
+  event.waitUntil(focusOrOpen(conv));
+});
+
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(
+    windows().then((wins) => {
+      for (const w of wins) w.postMessage({ type: 'push-resubscribe' });
+    }),
+  );
+});

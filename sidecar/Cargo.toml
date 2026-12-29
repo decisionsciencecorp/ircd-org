@@ -26,6 +26,10 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 getrandom = "0.3"
 subtle = "2"
+# Web Push: ECDH P-256, HKDF, AES-128-GCM (RFC 8291) and ES256 (VAPID, RFC 8292).
+ring = "0.17"
+# Web Push delivery to the browser vendors' push services over HTTPS.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 [dev-dependencies]
 tempfile = "3"

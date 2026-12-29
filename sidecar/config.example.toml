@@ -33,3 +33,21 @@ session_ttl_secs = 3600
 
 # Largest accepted upload, in bytes. Default 20 MiB.
 max_upload_bytes = 20971520
+
+# Web Push (optional). Without this section push is off and the
+# /v1/push routes answer 404. Keep this table last: TOML keys after it
+# would belong to it.
+#
+# [push]
+# VAPID signing key (PEM PKCS#8, P-256). Created 0600 on first start if it
+# does not exist; an existing file readable by group or others is refused.
+# Keep it: a new key invalidates every browser subscription. Never commit it.
+# vapid_key_file = "/var/lib/ircd-history/vapid.pem"
+#
+# Contact for push service operators: a mailto: or https:// URL.
+# subject = "mailto:ops@chat.example.com"
+#
+# Put message text in notifications. Off by default: payloads are encrypted
+# end to end, but they still pass through the browser vendors' push relays
+# (Google, Mozilla, Apple), so only the sender and conversation are sent.
+# push_preview = false

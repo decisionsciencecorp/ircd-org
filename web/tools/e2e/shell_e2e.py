@@ -291,6 +291,12 @@ class ErrorWatch:
         page.on("console", lambda m: m.type == "error" and self.record(label, f"console: {m.text}"))
 
     def record(self, label, text):
+        # Playwright ignore_https_errors covers page loads, not the service
+        # worker script fetch. Local lab certs are self-signed, so Chromium
+        # logs this even though registration is caught and non-fatal.
+        if "SSL certificate error occurred when fetching the script" in text:
+            log(f"(lab SW cert) {label} {text}")
+            return
         if self.suppressed:
             log(f"(expected) {label} {text}")
             return
@@ -584,26 +590,46 @@ def run_flow(pw, args, stack, watch):
         # ---- mobile layout
         open_channel(a, main)
         a.set_viewport_size({"width": 390, "height": 844})
-        expect(tid(a, "drawer-toggle")).to_be_visible()
+        # The open conversation stays on screen as a full-screen sheet.
+        expect(tid(a, "conv-back")).to_be_visible()
+        expect(tid(a, "bottom-nav")).to_be_hidden()
         expect(tid(a, "member-panel")).to_be_hidden()
         assert_no_horizontal_overflow(a, "channel 390")
-        a.wait_for_timeout(400)  # let the drawer finish sliding away
+        a.wait_for_timeout(300)  # sheet slide-in
         shot(a, shots, "channel-390x844.png")
-        tid(a, "drawer-toggle").click()
-        expect(tid(a, "scrim")).to_be_visible()
-        a.wait_for_timeout(350)  # drawer slide-in
-        box_nav = tid(a, "nav-drawer").bounding_box()
-        if not box_nav or box_nav["x"] < -1:
-            raise AssertionError(f"drawer did not open: {box_nav}")
-        assert_no_horizontal_overflow(a, "drawer 390")
-        shot(a, shots, "drawer-390x844.png")
+        # Back: the Home list with the bottom nav.
+        tid(a, "conv-back").click()
+        expect(tid(a, "bottom-nav")).to_be_visible()
+        expect(tid(a, "nav-drawer")).to_be_visible()
+        expect(tid(a, "bnav-home")).to_have_attribute("aria-current", "page")
+        assert_no_horizontal_overflow(a, "home list 390")
+        shot(a, shots, "home-390x844.png")
+        tid(a, "bnav-dms").click()
+        expect(tid(a, "dm-list")).to_be_visible()
+        expect(tid(a, "channel-list")).to_be_hidden()
+        tid(a, "bnav-home").click()
         channel_item(a, main).click()
-        expect(tid(a, "scrim")).to_be_hidden()
+        expect(tid(a, "conversation-title")).to_have_text(main)
+        expect(tid(a, "bottom-nav")).to_be_hidden()
+        # Members: a sheet over the conversation, with back.
         tid(a, "member-count").click()
         expect(tid(a, "member-panel")).to_be_visible()
         assert_no_horizontal_overflow(a, "members 390")
-        tid(a, "members-close").click()
+        tid(a, "members-back").click()
         expect(tid(a, "member-panel")).to_be_hidden()
+        expect(tid(a, "conversation-title")).to_be_visible()
+        # The browser back button closes the conversation sheet too.
+        a.go_back()
+        expect(tid(a, "bottom-nav")).to_be_visible()
+        channel_item(a, main).click()
+        expect(tid(a, "conversation-title")).to_have_text(main)
+        # PWA: manifest linked, service worker registered (shell cache only).
+        expect(a.locator('link[rel="manifest"]')).to_have_attribute("href", "/manifest.webmanifest")
+        # (Registration itself can be refused under a self-signed lab cert, so check the files.)
+        for path in ("/manifest.webmanifest", "/sw.js", "/icons/icon-192.png"):
+            status = a.evaluate("(p) => fetch(p).then((r) => r.status)", path)
+            if status != 200:
+                raise AssertionError(f"{path}: HTTP {status}")
         a.set_viewport_size(desktop)
         log("mobile layout ok")
 

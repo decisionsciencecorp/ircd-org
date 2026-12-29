@@ -151,8 +151,58 @@ curl -s https://chat.example.com/config.json
 
 Open the page, sign in with an `[[accounts]]` name, and confirm the channel list loads. With `apiEnabled` true, a direct message, a search, and a file drop should work after the sidecar has caught up with the event log.
 
+## 6. Android app (optional)
+
+`android/` is a thin native wrapper around the same web client. It adds
+background notifications through UnifiedPush and opens the conversation when
+a notification is tapped. Details: [android/README.md](../android/README.md).
+
+Server side, nothing new is needed beyond a working install with `apiEnabled`
+true and a `[push]` section in the sidecar config (sidecar `docs/API.md`,
+"Web Push"). The app registers its push endpoint at `/v1/push/subscribe`
+through the page, with the page's bearer token, the same way a browser does.
+The page origin needs a certificate from a CA the phone trusts. The app does
+not accept user-installed CAs or cleartext.
+
+Build on a host with JDK 17 or later and the Android SDK (platform 36):
+
+```bash
+cd android
+gradle wrapper --gradle-version 8.14.3 \
+  --gradle-distribution-sha256-sum bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531
+./gradlew :app:testDebugUnitTest :app:assembleDebug
+adb install app/build/outputs/apk/debug/app-debug.apk
+```
+
+Add `-PorgChat.fcm=true` to bundle the embedded FCM distributor for phones
+without a UnifiedPush app. It needs no `google-services.json`. Never commit
+one, or any key.
+
+Each device needs a runtime config file. No URL is compiled in. Start from
+[android/org-chat.properties.example](../android/org-chat.properties.example):
+
+```properties
+origin=https://chat.example.com
+```
+
+Write it to the device after the app's first start:
+
+```bash
+adb push org-chat.properties \
+  /sdcard/Android/data/chat.ircd.android/files/org-chat.properties
+```
+
+Alternatively, the user can pick the file on the app's setup screen. The file
+holds no passwords; users sign in on the page.
+
+For notifications, each user installs a UnifiedPush distributor such as ntfy,
+unless the build used `-PorgChat.fcm=true`. They then tap **Enable
+notifications** in the user menu. The sidecar accepts only public `https://`
+push endpoints, so a self-hosted ntfy server needs a public HTTPS name.
+
 ## Related
 
 - Daemon sidecar contract: [ircd SIDECARS.md](https://github.com/decisionsciencecorp/ircd/blob/org-chat/docs/SIDECARS.md)
 - Sidecar process notes: [sidecar/README.md](../sidecar/README.md)
 - Gateway flags: [web/docs/DEPLOY.md](../web/docs/DEPLOY.md)
+- Android app: [android/README.md](../android/README.md)

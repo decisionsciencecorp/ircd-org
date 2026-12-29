@@ -43,6 +43,8 @@ pub struct AppState {
     pub files_dir: PathBuf,
     /// Largest accepted upload body.
     pub max_upload_bytes: u64,
+    /// Web Push key and settings; `None` when `[push]` is not configured.
+    pub push: Option<Arc<crate::push::Push>>,
 }
 
 /// A JSON error response: `{"error": "..."}`.
@@ -109,6 +111,7 @@ pub fn router(state: Shared) -> Router {
         .merge(crate::files::routes())
         .merge(crate::pins::routes())
         .merge(crate::saves::routes())
+        .merge(crate::push::routes())
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(Arc::clone(&state), cors))
         .with_state(state)
@@ -509,6 +512,7 @@ mod tests {
             cors_origin: cors_origin.map(String::from),
             files_dir: dir.path().join("files"),
             max_upload_bytes: 1024,
+            push: None,
         });
         Fx {
             _dir: dir,

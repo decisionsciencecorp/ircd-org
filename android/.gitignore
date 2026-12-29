@@ -1,0 +1,19 @@
+# Gradle and IDE state
+.gradle/
+build/
+app/build/
+.idea/
+*.iml
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Never commit device config, signing keys, or Google service files.
+org-chat.properties
+!org-chat.properties.example
+google-services.json
+**/google-services.json
+*.jks
+*.keystore
+keystore.properties

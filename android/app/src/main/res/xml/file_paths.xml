@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Camera captures only, before the page uploads them. -->
+    <cache-path name="camera" path="camera/" />
+</paths>

@@ -1,17 +1,21 @@
 //! End to end for slices 5-9 over real TCP HTTP: unread markers, activity,
 //! search, files, edits and deletes, pins, saves, and persistence across a
-//! restart.
+//! restart. Plus Web Push against a fake push service on loopback.
 
 use std::io::Write;
 use std::net::SocketAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ircd_history::{start, Config};
+use ircd_history::push::{b64url, b64url_decode, decrypt, now_ms};
+use ircd_history::{clock, start, Config};
+use ring::agreement::{EphemeralPrivateKey, ECDH_P256};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 const ACCOUNTS: &str = "\
 [[accounts]]
@@ -682,4 +686,318 @@ async fn org_chat_features_survive_restart() {
     let files = dir.path().join("history").join("files");
     assert_eq!(mode(&files), 0o700);
     assert_eq!(std::fs::read_dir(&files).unwrap().count(), 0);
+}
+
+// ---------------------------------------------------------------- Web Push
+
+/// One request the fake push service received.
+struct Pushed {
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Pushed {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+type Inbox = Arc<Mutex<Vec<Pushed>>>;
+
+/// A push service on loopback: records every request; paths under `/gone/`
+/// answer 410 (the browser unsubscribed), everything else 201.
+async fn fake_push_service() -> (SocketAddr, Inbox) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let inbox: Inbox = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&inbox);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let sink = Arc::clone(&sink);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let mut lines = head.split("\r\n");
+                let path = lines
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                let headers: Vec<(String, String)> = lines
+                    .filter_map(|l| l.split_once(':'))
+                    .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                    .collect();
+                let len: usize = headers
+                    .iter()
+                    .find(|(k, _)| k == "content-length")
+                    .and_then(|(_, v)| v.parse().ok())
+                    .unwrap_or(0);
+                let mut body = buf[head_end + 4..].to_vec();
+                while body.len() < len {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&chunk[..n]);
+                }
+                let status = if path.starts_with("/gone/") {
+                    "410 Gone"
+                } else {
+                    "201 Created"
+                };
+                sink.lock().unwrap().push(Pushed {
+                    path,
+                    headers,
+                    body,
+                });
+                let reply =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (addr, inbox)
+}
+
+/// Wait until a push to `path` arrived; return its index in the inbox.
+async fn pushed_to(inbox: &Inbox, path: &str) -> usize {
+    for _ in 0..250 {
+        if let Some(i) = inbox.lock().unwrap().iter().position(|p| p.path == path) {
+            return i;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no push to {path}");
+}
+
+/// A browser's subscription: its private key, and base64url p256dh and auth.
+fn browser_keys() -> (EphemeralPrivateKey, String, Vec<u8>) {
+    let rng = SystemRandom::new();
+    let private = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
+    let public = b64url(private.compute_public_key().unwrap().as_ref());
+    let mut auth = vec![0u8; 16];
+    rng.fill(&mut auth).unwrap();
+    (private, public, auth)
+}
+
+fn fresh(mut v: Value) -> Value {
+    v["ts"] = Value::from(clock::format_ts(now_ms()));
+    v
+}
+
+/// Check the VAPID header of `p` and return the decrypted JSON payload.
+fn open_push(
+    p: &Pushed,
+    vapid_key: &[u8],
+    push_addr: SocketAddr,
+    browser: EphemeralPrivateKey,
+    auth: &[u8],
+) -> Value {
+    assert_eq!(p.header("content-encoding"), Some("aes128gcm"));
+    assert_eq!(p.header("content-type"), Some("application/octet-stream"));
+    assert!(p.header("ttl").unwrap().parse::<u64>().unwrap() > 0);
+    let vapid = p.header("authorization").unwrap();
+    let (jwt, k) = vapid
+        .strip_prefix("vapid t=")
+        .and_then(|r| r.split_once(", k="))
+        .expect("vapid t=..., k=...");
+    assert_eq!(b64url_decode(k).unwrap(), vapid_key);
+    let (input, sig) = jwt.rsplit_once('.').unwrap();
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, vapid_key)
+        .verify(input.as_bytes(), &b64url_decode(sig).unwrap())
+        .expect("VAPID signature");
+    let claims: Value =
+        serde_json::from_slice(&b64url_decode(input.split('.').nth(1).unwrap()).unwrap()).unwrap();
+    assert_eq!(claims["aud"], format!("http://{push_addr}"));
+    assert_eq!(claims["sub"], "mailto:ops@example.test");
+    assert!(claims["exp"].as_i64().unwrap() > now_ms() / 1000);
+    let plain = decrypt(browser, auth, &p.body).expect("decrypts for the subscriber");
+    serde_json::from_slice(&plain).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_push_for_dms_and_mentions() {
+    let (push_addr, inbox) = fake_push_service().await;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let accounts = dir.path().join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    let key = dir.path().join("push-keys").join("vapid.pem");
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\n\n[push]\nvapid_key_file = \"{}\"\nsubject = \"mailto:ops@example.test\"\n\
+         allow_insecure_endpoints = true\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+        key.display(),
+    ))
+    .unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&key), 0o600, "the generated VAPID key is private");
+
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    let (status, k) = get(addr, "/v1/push/vapid-public-key", &alice).await;
+    assert_eq!(status, 200);
+    let vapid_key = b64url_decode(k["public_key"].as_str().unwrap()).unwrap();
+    assert_eq!(vapid_key.len(), 65);
+
+    append(
+        &log,
+        &[
+            record("j1", "JOIN", "alice", "#lab", "", json!({})),
+            record("j2", "JOIN", "bob", "#lab", "", json!({})),
+        ],
+    );
+
+    // Alice's laptop, and an old browser the push service has forgotten.
+    let (laptop, laptop_key, laptop_auth) = browser_keys();
+    let (status, laptop_sub) = send(
+        addr,
+        "POST",
+        "/v1/push/subscribe",
+        &alice,
+        Some(json!({
+            "endpoint": format!("http://{push_addr}/ok/laptop"),
+            "p256dh": laptop_key,
+            "auth": b64url(&laptop_auth),
+            "label": "laptop",
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{laptop_sub}");
+    let (_, old_key, old_auth) = browser_keys();
+    let (status, _) = send(
+        addr,
+        "POST",
+        "/v1/push/subscribe",
+        &alice,
+        Some(json!({
+            "endpoint": format!("http://{push_addr}/gone/old"),
+            "p256dh": old_key,
+            "auth": b64url(&old_auth),
+        })),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (_, subs) = get(addr, "/v1/push/subscriptions", &alice).await;
+    assert_eq!(subs["subscriptions"].as_array().unwrap().len(), 2);
+    let (_, subs) = get(addr, "/v1/push/subscriptions", &bob).await;
+    assert!(subs["subscriptions"].as_array().unwrap().is_empty());
+
+    // An old DM (a replay) does not push; a new one does.
+    let mut old_dm = record("pd0", "PRIVMSG", "bob", "alice", "old news", json!({}));
+    old_dm["ts"] = Value::from("2020-01-01T00:00:00.000Z");
+    append(
+        &log,
+        &[
+            old_dm,
+            fresh(record(
+                "pd1",
+                "PRIVMSG",
+                "bob",
+                "alice",
+                "secret launch codes",
+                json!({}),
+            )),
+        ],
+    );
+    let at = pushed_to(&inbox, "/ok/laptop").await;
+    // The 410 removes the forgotten browser.
+    eventually(addr, "/v1/push/subscriptions", &alice, |b| {
+        b["subscriptions"].as_array().map(Vec::len) == Some(1)
+    })
+    .await;
+    let dm = {
+        let got = inbox.lock().unwrap();
+        assert!(
+            !got[at].body.windows(6).any(|w| w == b"secret"),
+            "encrypted on the wire"
+        );
+        open_push(&got[at], &vapid_key, push_addr, laptop, &laptop_auth)
+    };
+    assert_eq!(dm["kind"], "dm");
+    assert_eq!(dm["conv"], "@bob");
+    assert_eq!(dm["from"], "bob");
+    assert_eq!(dm["msgid"], "pd1");
+    assert!(dm.get("body").is_none(), "no message text without push_preview");
+
+    // The laptop's key pair is spent (the test decrypts once per key), so
+    // alice swaps it for her phone.
+    let laptop_path = format!(
+        "/v1/push/subscribe/{}",
+        laptop_sub["id"].as_str().unwrap()
+    );
+    assert_eq!(send(addr, "DELETE", &laptop_path, &bob, None).await.0, 404);
+    assert_eq!(send(addr, "DELETE", &laptop_path, &alice, None).await.0, 204);
+    assert_eq!(send(addr, "DELETE", &laptop_path, &alice, None).await.0, 404);
+    let (phone, phone_key, phone_auth) = browser_keys();
+    let (status, _) = send(
+        addr,
+        "POST",
+        "/v1/push/subscribe",
+        &alice,
+        Some(json!({
+            "endpoint": format!("http://{push_addr}/ok/phone"),
+            "p256dh": phone_key,
+            "auth": b64url(&phone_auth),
+            "label": "phone",
+        })),
+    )
+    .await;
+    assert_eq!(status, 201);
+
+    // A plain channel message does not push; an @mention does.
+    append(
+        &log,
+        &[
+            fresh(record("pm0", "PRIVMSG", "bob", "#lab", "nothing to see", json!({}))),
+            fresh(record(
+                "pm1",
+                "PRIVMSG",
+                "bob",
+                "#lab",
+                "@alice please review",
+                json!({}),
+            )),
+        ],
+    );
+    let at = pushed_to(&inbox, "/ok/phone").await;
+    let mention = {
+        let got = inbox.lock().unwrap();
+        open_push(&got[at], &vapid_key, push_addr, phone, &phone_auth)
+    };
+    assert_eq!(mention["kind"], "mention");
+    assert_eq!(mention["conv"], "#lab");
+    assert_eq!(mention["msgid"], "pm1");
+
+    // Exactly three pushes: the DM to the laptop and the forgotten browser,
+    // and the mention to the phone.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let paths: Vec<String> = inbox.lock().unwrap().iter().map(|p| p.path.clone()).collect();
+    assert_eq!(paths.len(), 3, "{paths:?}");
+    assert!(paths.contains(&"/gone/old".to_string()));
+
+    running.stop().await.unwrap();
 }

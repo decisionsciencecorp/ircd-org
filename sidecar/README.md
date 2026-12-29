@@ -36,8 +36,9 @@ lines and records with an unknown `v` are skipped.
 
 During ingest the sidecar also keeps read markers (a sender's own message
 marks the conversation read up to it), fills the activity feed (mentions,
-thread replies, reactions), and keeps an FTS5 search index in step with
-edits and deletes.
+thread replies, reactions), keeps an FTS5 search index in step with
+edits and deletes, and (with `[push]`) queues Web Push notifications for new
+DMs and mentions.
 
 dsc-ircd still serves live channel scrollback (`CHATHISTORY`). The sidecar
 also serves pages of any conversation the caller can see, channel **tags**
@@ -73,8 +74,9 @@ exists and picks it up when it appears.
 See `config.example.toml`. Keys: `bind` (default `127.0.0.1:7680`),
 `event_log`, `db`, `accounts_file`, `poll_ms` (default 250),
 `session_ttl_secs` (default 3600), optional `cors_origin`, `files_dir`
-(default: a `files` directory beside `db`), and `max_upload_bytes` (default
-20 MiB).
+(default: a `files` directory beside `db`), `max_upload_bytes` (default
+20 MiB), and an optional `[push]` table: `vapid_key_file`, `subject`, and
+`push_preview` (default `false`).
 
 Upgrading an existing database is automatic and idempotent: new tables and
 columns are added on start, and the search index, read markers, and activity
@@ -96,6 +98,14 @@ read at startup; restart the sidecar after changing accounts.
   for PNG, JPEG, GIF, and WebP (detected from magic bytes).
 - Tokens are random 32-byte values held only in memory with a TTL. Failed
   logins are rate limited. Passwords and tokens are never logged.
+- Web Push is off unless `[push]` is set. The VAPID private key is created
+  `0600` on first start (an existing key readable by group or others is
+  refused) and must never be committed; replacing it invalidates every
+  browser subscription. Payloads are encrypted end to end (`aes128gcm`) but
+  pass through the browser vendors' push relays, so by default they carry
+  only the sender, conversation, and message id; `push_preview = true` adds
+  the message text. Endpoints must be `https://` on public hosts; redirects
+  are not followed; endpoint URLs are never logged.
 - A DM is visible only to its two accounts. Channel messages, tags, threads,
   search hits, files, pins, saves, and activity are visible only to current
   members. Search applies visibility inside the SQL query.

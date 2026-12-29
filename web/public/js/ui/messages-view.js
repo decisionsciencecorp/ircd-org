@@ -248,11 +248,13 @@ export function messageNode(msg, header, opts) {
     body,
     tools,
   );
-  if (actionable && actions.toggleTools) {
-    // Touch screens have no hover: a tap on the message shows its toolbar.
+  if (actionable && actions.tap) {
+    // Touch screens have no hover: a tap on the message opens its action
+    // sheet (or, with a mouse, toggles the toolbar).
     el.addEventListener('click', (e) => {
-      if (e.target.closest('a, button, textarea, input, img, form')) return;
-      actions.toggleTools(msg);
+      if (e.target.closest('a, button, textarea, input, form')) return;
+      if (window.getSelection && String(window.getSelection()).length) return; // selecting text
+      actions.tap(msg, el);
     });
   }
   return el;

@@ -58,6 +58,15 @@ pub struct Fx {
 
 impl Fx {
     pub fn new() -> Self {
+        Self::build(None)
+    }
+
+    /// Like [`Fx::new`], with Web Push configured.
+    pub fn with_push(push: Arc<crate::push::Push>) -> Self {
+        Self::build(Some(push))
+    }
+
+    fn build(push: Option<Arc<crate::push::Push>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let conn = store::open(&dir.path().join("db").join("h.sqlite3")).unwrap();
         let files_dir = dir.path().join("db").join("files");
@@ -69,6 +78,7 @@ impl Fx {
             cors_origin: None,
             files_dir,
             max_upload_bytes: TEST_MAX_UPLOAD,
+            push,
         });
         Self {
             _dir: dir,
