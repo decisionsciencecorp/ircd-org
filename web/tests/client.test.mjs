@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { backoffDelay, createClient, joinLines, MESSAGES, RECONNECT_MAX_MS, REGISTRATION_TIMEOUT_MS } from '../public/js/core/client.js';
 import { getConversation, memberList, userAway } from '../public/js/core/state.js';
 import { memoryStorage } from '../public/js/core/storage.js';
+import { typersFor } from '../public/js/core/typing.js';
 import { createFakeClock, socketFactory } from './helpers/fakes.mjs';
 
 const LS = ':srv CAP * LS :cap-notify message-tags server-time account-tag batch away-notify sasl=PLAIN draft/chathistory';
@@ -762,4 +763,96 @@ test('sendLimit from config paces traffic and hasUnsent reports queued messages'
   assert.equal(client.hasUnsent(), true);
   clock.advance(30_000);
   assert.equal(client.hasUnsent(), false);
+});
+
+test('typing: sendTyping emits +typing TAGMSGs (thread adds +draft/reply), best effort only', () => {
+  const { sf, client, state } = makeClient();
+  assert.equal(client.sendTyping('#general', 'active'), false, 'not connected: silent no-op');
+  assert.equal(state.toasts.length, 0);
+  client.signIn('alice', 'pw');
+  const s = sf.sockets[0];
+  register(s);
+  s.recv(':alice!alice@dsc.local JOIN #general');
+  const n = s.sent.length;
+  assert.equal(client.sendTyping('#general', 'active'), true);
+  assert.equal(client.sendTyping('#general', 'paused'), true);
+  assert.equal(client.sendTyping('#general', 'done', { replyTo: 'dsc1' }), true);
+  assert.equal(client.sendTyping('bob', 'active'), true);
+  assert.equal(client.sendTyping('#general', 'typing'), false);
+  assert.equal(client.sendTyping('', 'active'), false);
+  assert.equal(client.sendTyping('ALICE', 'active'), false, 'never to ourselves');
+  const sent = s.since(n).filter((l) => l.includes('TAGMSG'));
+  assert.deepEqual(sent, [
+    '@+typing=active TAGMSG #general',
+    '@+typing=paused TAGMSG #general',
+    '@+typing=done;+draft/reply=dsc1 TAGMSG #general',
+    '@+typing=active TAGMSG bob',
+  ]);
+  assert.equal(state.toasts.length, 0);
+});
+
+test('typing: no message-tags, no typing sends and no toast', () => {
+  const { sf, client, state } = makeClient();
+  client.signIn('alice', 'pw');
+  const s = sf.sockets[0];
+  register(s, { ls: ':srv CAP * LS :server-time batch sasl=PLAIN', ack: 'sasl server-time batch' });
+  const n = s.sent.length;
+  assert.equal(client.sendTyping('#general', 'active'), false);
+  assert.deepEqual(s.since(n), []);
+  assert.equal(state.toasts.length, 0);
+});
+
+test('typing: inbound typers per conversation and thread, 7s expiry, self ignored', () => {
+  const { clock, sf, client, state } = makeClient();
+  client.signIn('alice', 'pw');
+  const s = sf.sockets[0];
+  register(s);
+  s.recv(':alice!alice@dsc.local JOIN #general');
+  s.recv('@msgid=dsc1;account=bob :bob!bob@dsc.local PRIVMSG #general :root');
+  const now = () => clock.now();
+  const main = () => typersFor(state.typing, '#general', null, now());
+
+  s.recv('@account=bob;+typing=active :bob!bob@dsc.local TAGMSG #general');
+  assert.deepEqual(main(), ['bob']);
+  s.recv('@+typing=active :alice!alice@dsc.local TAGMSG #general');
+  assert.deepEqual(main(), ['bob'], 'our own echo is ignored');
+  s.recv('@+typing=bogus :carol!carol@dsc.local TAGMSG #general');
+  assert.deepEqual(main(), ['bob'], 'unknown status ignored');
+
+  // Thread typing: tracked under the root, not the channel.
+  s.recv('@+typing=active;+draft/reply=dsc1 :carol!carol@dsc.local TAGMSG #general');
+  assert.deepEqual(typersFor(state.typing, '#general', 'dsc1', now()), ['carol']);
+  assert.deepEqual(main(), ['bob']);
+  assert.equal(getConversation(state, '#general').log.byMsgid.get('dsc1').reactions.length, 0, 'not a reaction');
+
+  // DM typing lands on the sender's conversation.
+  s.recv('@+typing=active :dan!dan@dsc.local TAGMSG alice');
+  assert.deepEqual(typersFor(state.typing, 'dan', null, now()), ['dan']);
+
+  // Bob keeps typing: his window moves out while the others expire at 7s.
+  clock.advance(4000);
+  s.recv('@+typing=active :bob!bob@dsc.local TAGMSG #general');
+  clock.advance(3000);
+  assert.deepEqual(typersFor(state.typing, '#general', 'dsc1', now()), [], 'carol expired');
+  assert.deepEqual(typersFor(state.typing, 'dan', null, now()), []);
+  assert.ok(![...state.typing.keys()].includes('dan'), 'expiry timer pruned the state');
+  assert.deepEqual(main(), ['bob']);
+  clock.advance(4000);
+  assert.equal(state.typing.size, 0, 'bob expired 7s after his last active');
+
+  // done / paused clear at once.
+  s.recv('@+typing=active :bob!bob@dsc.local TAGMSG #general');
+  s.recv('@+typing=done :bob!bob@dsc.local TAGMSG #general');
+  assert.deepEqual(main(), []);
+  s.recv('@+typing=active :bob!bob@dsc.local TAGMSG #general');
+  s.recv('@+typing=paused :bob!bob@dsc.local TAGMSG #general');
+  assert.deepEqual(main(), []);
+
+  // Sending a message ends typing; a drop clears everything and the timer.
+  s.recv('@+typing=active :bob!bob@dsc.local TAGMSG #general');
+  s.recv('@msgid=dsc2 :bob!bob@dsc.local PRIVMSG #general :done typing');
+  assert.deepEqual(main(), []);
+  s.recv('@+typing=active :erin!erin@dsc.local TAGMSG #general');
+  s.serverClose();
+  assert.equal(state.typing.size, 0);
 });

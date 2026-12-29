@@ -130,6 +130,60 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
     sc.pushKey ? { subscriptions: sc.pushSubs.filter((x) => x.account === req.account).map(pushView) } : pushOff,
   );
 
+  // Custom emoji (sidecar docs/API.md "Custom emoji"): multipart `name` +
+  // `image`, names [a-z0-9_-]{2,32}, 256 KiB, magic bytes checked.
+  /** Stored emoji: {name, mime, size, uploader, ts, bytes}. */
+  sc.emoji = [];
+  const EMOJI_NAME = /^[a-z0-9_-]{2,32}$/;
+  let emojiSeq = 0;
+  const emojiView = ({ bytes, ...e }) => ({ ...e, url: `/v1/emoji/${e.name}/image` });
+  const startsWith = (b, sig) => sig.every((x, i) => b[i] === x);
+  const ascii = (s) => [...s].map((c) => c.charCodeAt(0));
+  sc.detectImage = (b) => {
+    if (startsWith(b, [0x89, ...ascii('PNG\r\n'), 0x1a, 0x0a])) return 'image/png';
+    if (startsWith(b, [0xff, 0xd8, 0xff])) return 'image/jpeg';
+    if (startsWith(b, ascii('GIF87a')) || startsWith(b, ascii('GIF89a'))) return 'image/gif';
+    if (b.length >= 12 && startsWith(b, ascii('RIFF')) && startsWith(b.subarray(8), ascii('WEBP'))) return 'image/webp';
+    return null;
+  };
+  /** Add an emoji directly. */
+  sc.addEmoji = (name, uploader = 'alice', bytes = new Uint8Array([0x89, ...ascii('PNG\r\n'), 0x1a, 0x0a, 1])) => {
+    const e = { name, mime: sc.detectImage(bytes) || 'image/png', size: bytes.length, uploader, ts: `2026-12-28T12:00:${String(emojiSeq++ % 60).padStart(2, '0')}.000Z`, bytes };
+    sc.emoji.push(e);
+    return e;
+  };
+  sc.on('GET', '/v1/emoji', () => ({ emoji: [...sc.emoji].sort((a, b) => (a.name < b.name ? -1 : 1)).map(emojiView) }));
+  sc.on('POST', '/v1/emoji', async (req) => {
+    // The browser sets multipart/form-data with its boundary; a client that
+    // sets its own content-type breaks the upload.
+    if (!(req.body instanceof FormData) || req.headers['content-type']) {
+      return { status: 415, body: { error: 'expected multipart/form-data' } };
+    }
+    const name = req.body.get('name');
+    const image = req.body.get('image');
+    if (typeof name !== 'string' || !EMOJI_NAME.test(name)) return { status: 400, body: { error: 'name must match [a-z0-9_-]{2,32}' } };
+    if (!image || typeof image.arrayBuffer !== 'function') return { status: 400, body: { error: 'missing image field' } };
+    const bytes = new Uint8Array(await image.arrayBuffer());
+    if (!bytes.length) return { status: 400, body: { error: 'empty image' } };
+    if (bytes.length > 256 * 1024) return { status: 413, body: { error: 'emoji image too large' } };
+    const mime = sc.detectImage(bytes);
+    if (!mime) return { status: 415, body: { error: 'image must be PNG, JPEG, GIF, or WebP' } };
+    if (sc.emoji.some((e) => e.name === name)) return { status: 409, body: { error: 'emoji name already taken' } };
+    const e = sc.addEmoji(name, req.account, bytes);
+    return { status: 201, body: emojiView(e) };
+  });
+  sc.on('GET', '/v1/emoji/([^/]+)/image', (req) => {
+    const e = sc.emoji.find((x) => x.name === req.params[0]);
+    return e ? { status: 200, body: new Blob([e.bytes], { type: e.mime }) } : { status: 404, body: { error: 'not found' } };
+  });
+  sc.on('DELETE', '/v1/emoji/([^/]+)', (req) => {
+    const at = sc.emoji.findIndex((x) => x.name === req.params[0]);
+    if (at < 0) return { status: 404, body: { error: 'not found' } };
+    if (sc.emoji[at].uploader !== req.account) return { status: 403, body: { error: 'only the uploader can delete an emoji' } };
+    sc.emoji.splice(at, 1);
+    return { status: 204 };
+  });
+
   // Group DMs (sidecar docs/API.md "Group DMs"). `joined` stands in for the
   // event-log membership table: visible to joined accounts, and to the
   // creator while nobody is joined.

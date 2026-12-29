@@ -469,6 +469,71 @@ During ingest the link is recorded only if the file exists, was uploaded to
 the same conversation, and was uploaded by the sender. The message object
 and channel tag info then carry the file object in `file`.
 
+## Custom emoji
+
+Workspace-wide small images used as `:name:` in message text and as
+reactions. Every signed-in account can list and fetch them; only the
+uploader can delete one. Images are stored in `emoji_dir` (default `emoji`
+beside the database, forced to `0700`) under a random 32-hex-character id,
+each file `0600`. The name is never used as a path.
+
+The client renders `:name:` as the image only when an emoji with that name
+exists; otherwise the text stays as typed. A custom emoji reaction is the
+string `:name:`, so it is limited by the 32-byte reaction cap (names of up
+to 30 characters fit).
+
+### Emoji object
+
+```json
+{
+  "name": "party_parrot",
+  "mime": "image/gif",
+  "size": 18234,
+  "uploader": "alice",
+  "ts": "2026-12-28T15:04:09.870Z",
+  "url": "/v1/emoji/party_parrot/image"
+}
+```
+
+### `GET /v1/emoji`
+
+```json
+{"emoji": [ ...emoji object..., sorted by name ]}
+```
+
+### `POST /v1/emoji`
+
+`multipart/form-data` with two fields:
+
+- `name`: matches `[a-z0-9_-]{2,32}` (lowercase; not changed for you)
+- `image`: the file, at most 256 KiB, PNG, JPEG, GIF, or WebP by magic
+  bytes. The part's declared `Content-Type` and filename are ignored. SVG
+  is refused.
+
+| Status | Meaning |
+|---|---|
+| 201 | The emoji object |
+| 400 | Malformed form, missing or duplicate field, bad name, empty image |
+| 409 | The name is taken |
+| 413 | Image over 256 KiB (or form body over 264 KiB) |
+| 415 | Not `multipart/form-data`, or the image is not PNG/JPEG/GIF/WebP |
+
+### `GET /v1/emoji/{name}/image`
+
+The bytes, with a bearer token (`401` without, `404` for unknown or
+malformed names). Headers:
+
+- `Content-Type`: detected from the stored bytes
+- `X-Content-Type-Options: nosniff`
+- `Content-Security-Policy: sandbox`
+- `Cache-Control: private, no-store`
+- `Content-Disposition: inline`
+
+### `DELETE /v1/emoji/{name}`
+
+Uploader only. `204`; `403` for another account; `404` for an unknown name.
+Removes the row and the bytes.
+
 ## Edits and deletes
 
 These come from the event log, not from HTTP:
@@ -726,15 +791,16 @@ The caller's subscriptions, oldest first. Keys are never returned.
 | Code | When |
 |---|---|
 | 200 | OK (also: an existing unnamed group DM reused) |
-| 201 | File uploaded, push subscription saved, group DM created |
-| 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete, push unsubscribe |
-| 400 | Bad body, bad `limit`/`offset`/`before`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name |
+| 201 | File or custom emoji uploaded, push subscription saved, group DM created |
+| 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete, custom emoji delete, push unsubscribe |
+| 400 | Bad body, bad `limit`/`offset`/`before`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name, bad emoji form or name |
 | 401 | Missing or invalid token, wrong login |
-| 403 | Channel tags for a non-member; deleting someone else's file |
-| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; unknown push subscription; unknown or invisible group DM |
+| 403 | Channel tags for a non-member; deleting someone else's file or custom emoji |
+| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji |
 | 405 | Known route, wrong method |
-| 409 | Too many push subscriptions |
-| 413 | Upload over `max_upload_bytes` |
+| 409 | Too many push subscriptions; custom emoji name taken |
+| 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB |
+| 415 | Custom emoji upload not multipart, or the image is not PNG/JPEG/GIF/WebP |
 | 429 | Login rate limit |
 | 500 | Database error (details only in the service log) |
 | 503 | Session table full |

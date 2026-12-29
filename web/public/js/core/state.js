@@ -25,6 +25,7 @@ import {
   failPending,
   reconcileEcho,
 } from './messages.js';
+import { applyTyping, clearTyper, createTypers, pruneTypers } from './typing.js';
 
 export function createState() {
   return {
@@ -42,6 +43,7 @@ export function createState() {
     registeredOnce: false, // true after the first 001 of this sign-in
     seq: 0,
     side: createSide(),
+    typing: createTypers(), // who is typing where (see typing.js); never persisted
   };
 }
 
@@ -173,6 +175,7 @@ export function reduce(state, action) {
     case 'connection':
       state.connection = { status: a.status, error: a.error || null, retryInMs: a.retryInMs ?? null };
       if (a.status === 'failed' || a.status === 'idle') state.registeredOnce = false;
+      if (a.status !== 'ready') state.typing.clear();
       if (a.status === 'disconnected' || a.status === 'reconnecting') {
         for (const c of state.conversations.values()) {
           c.joined = false;
@@ -252,6 +255,7 @@ export function reduce(state, action) {
     }
 
     case 'quit': {
+      clearTyper(state.typing, a.nick);
       forEachChannelWith(state, a.nick, (c) => removeMember(c, a.nick));
       const u = state.users.get(casefold(a.nick));
       if (u) {
@@ -405,6 +409,7 @@ export function reduce(state, action) {
         const u = ensureUser(state, a.author);
         u.offline = false;
         if (a.account) u.account = a.account;
+        clearTyper(state.typing, a.author, conv.key);
       }
       a.result = addThreadAware(conv, {
         msgid: a.msgid,
@@ -677,6 +682,20 @@ export function reduce(state, action) {
 
     case 'toast':
       toast(state, a.text, a.level || 'error');
+      break;
+
+    case 'typing': {
+      // Inbound `+typing`; our own (from another session) is ignored.
+      if (isSelf(state, a.nick)) break;
+      const conv = getConversation(state, a.target);
+      const key = conv ? conv.key : casefold(a.target);
+      const root = a.root && conv ? resolveRoot(conv.log, a.root) : a.root || null;
+      a.result = applyTyping(state.typing, { convKey: key, root, nick: a.nick, status: a.status, now: a.now });
+      break;
+    }
+
+    case 'typingPrune':
+      a.result = pruneTypers(state.typing, a.now);
       break;
 
     case 'dismissToast':

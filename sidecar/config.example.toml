@@ -31,6 +31,12 @@ session_ttl_secs = 3600
 # random id. Default: a "files" directory beside the database.
 # files_dir = "/var/lib/ircd-history/files"
 
+# Where custom emoji images are stored. Forced to 0700; each image is 0600
+# under a random id (never its name). Images are capped at 256 KiB and must
+# be PNG, JPEG, GIF, or WebP. Default: an "emoji" directory beside the
+# database.
+# emoji_dir = "/var/lib/ircd-history/emoji"
+
 # Largest accepted upload, in bytes. Default 20 MiB.
 max_upload_bytes = 20971520
 

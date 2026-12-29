@@ -5,7 +5,7 @@
 //! membership in its own SQLite database, and serves them over a small
 //! authenticated JSON API. On top of that it keeps read markers, an
 //! activity feed, a full-text index, uploaded files, edits and deletes,
-//! pins, saved messages, group-DM metadata, and Web Push notifications for
+//! pins, saved messages, group-DM metadata, custom emoji, and Web Push notifications for
 //! DMs and mentions.
 //! It never writes to the event log and never reads dsc-ircd's own history
 //! database.
@@ -16,6 +16,7 @@ pub mod auth;
 pub mod clock;
 pub mod config;
 pub mod edits;
+pub mod emoji;
 pub mod files;
 pub mod group_dms;
 pub mod ingest;
@@ -84,6 +85,8 @@ pub async fn start(cfg: &Config) -> Result<Running> {
     let ingest_conn = store::open(&cfg.db)?;
     let files_dir = cfg.files_dir();
     files::prepare_dir(&files_dir)?;
+    let emoji_dir = cfg.emoji_dir();
+    emoji::prepare_dir(&emoji_dir)?;
     let push = match &cfg.push {
         Some(p) => Some(Arc::new(push::Push::from_config(p)?)),
         None => {
@@ -120,6 +123,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         accounts,
         cors_origin: cfg.cors_origin.clone(),
         files_dir,
+        emoji_dir,
         max_upload_bytes: cfg.max_upload_bytes,
         push,
     });
@@ -176,6 +180,9 @@ mod tests {
         let files = dir.path().join("db").join("files");
         let mode = std::fs::metadata(files).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "files directory is private");
+        let emoji = dir.path().join("db").join("emoji");
+        let mode = std::fs::metadata(emoji).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "emoji directory is private");
     }
 
     #[tokio::test(flavor = "multi_thread")]

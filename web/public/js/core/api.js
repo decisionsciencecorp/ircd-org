@@ -25,6 +25,8 @@ export const INGEST_RETRY_MS = Object.freeze([150, 300, 600, 1200, 2400]);
 // File ids and push subscription ids: 32 lowercase hex characters.
 const FILE_ID_RE = /^[0-9a-f]{32}$/;
 const PUSH_ID_RE = FILE_ID_RE;
+// Custom emoji names (sidecar docs/API.md, "Custom emoji").
+const EMOJI_NAME_RE = /^[a-z0-9_-]{2,32}$/;
 
 const seg = (s) => encodeURIComponent(String(s));
 
@@ -40,6 +42,7 @@ export function errorText(e) {
   if (!e) return 'Something went wrong.';
   if (e.status === 0) return 'The history service could not be reached.';
   if (e.status === 413) return 'That file is too large to upload.';
+  if (e.status === 415) return e.message || 'That file type is not supported.';
   if (e.status === 429) return 'Too many sign-in attempts. Try again in a minute.';
   if (e.status >= 500) return 'The history service had a problem. Try again in a moment.';
   return e.message || `Request failed (${e.status}).`;
@@ -72,7 +75,7 @@ export function createApi({
     return u;
   }
 
-  async function send(method, path, { query, json, body, auth = true, as = 'json', keepalive = false, bearer = null } = {}) {
+  async function send(method, path, { query, json, body, form, auth = true, as = 'json', keepalive = false, bearer = null } = {}) {
     const headers = {};
     const t = bearer || token;
     if (auth && t) headers.authorization = `Bearer ${t}`;
@@ -83,6 +86,9 @@ export function createApi({
     } else if (body !== undefined) {
       headers['content-type'] = 'application/octet-stream';
       payload = body;
+    } else if (form !== undefined) {
+      // fetch sets multipart/form-data with its boundary.
+      payload = form;
     }
     let res;
     try {
@@ -282,6 +288,27 @@ export function createApi({
     fileBlob(id) {
       if (!FILE_ID_RE.test(String(id))) return Promise.reject(new ApiError(400, 'bad file id'));
       return request('GET', `/v1/files/${id}`, { as: 'blob' });
+    },
+
+    // ---------------------------------------------------------------- custom emoji
+    /** {emoji: [{name, mime, size, uploader, ts, url}]} */
+    emojiList: () => get('/v1/emoji'),
+    /** Upload `file` (a Blob) as `:name:`; multipart `name` + `image`. */
+    uploadEmoji(name, file, { FormData: FD = globalThis.FormData } = {}) {
+      if (!EMOJI_NAME_RE.test(String(name))) return Promise.reject(new ApiError(400, 'Emoji names use 2-32 of a-z, 0-9, _ and -.'));
+      const form = new FD();
+      form.append('name', String(name));
+      form.append('image', file, String(file?.name || 'emoji'));
+      return request('POST', '/v1/emoji', { form });
+    },
+    deleteEmoji(name) {
+      if (!EMOJI_NAME_RE.test(String(name))) return Promise.reject(new ApiError(400, 'bad emoji name'));
+      return request('DELETE', `/v1/emoji/${name}`);
+    },
+    /** The emoji image as a Blob (fetched with the bearer token, never via URL). */
+    emojiImage(name) {
+      if (!EMOJI_NAME_RE.test(String(name))) return Promise.reject(new ApiError(400, 'bad emoji name'));
+      return request('GET', `/v1/emoji/${name}/image`, { as: 'blob' });
     },
 
     // ---------------------------------------------------------------- pins and saves

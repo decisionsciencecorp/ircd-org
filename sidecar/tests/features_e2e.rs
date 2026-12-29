@@ -689,6 +689,119 @@ async fn org_chat_features_survive_restart() {
     assert_eq!(std::fs::read_dir(&files).unwrap().count(), 0);
 }
 
+// ---------------------------------------------------------------- Custom emoji
+
+const EMOJI_BOUNDARY: &str = "e2eEmojiBoundary";
+
+fn emoji_form(name: &str, image: &[u8]) -> Vec<u8> {
+    let b = EMOJI_BOUNDARY;
+    let mut out = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{name}\r\n\
+         --{b}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"e.png\"\r\n\
+         Content-Type: image/png\r\n\r\n"
+    )
+    .into_bytes();
+    out.extend_from_slice(image);
+    out.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+    out
+}
+
+async fn post_emoji(addr: SocketAddr, token: &str, name: &str, image: &[u8]) -> (u16, Value) {
+    let ct = format!("multipart/form-data; boundary={EMOJI_BOUNDARY}");
+    let r = request(
+        addr,
+        "POST",
+        "/v1/emoji",
+        Some(token),
+        Some(&ct),
+        &emoji_form(name, image),
+    )
+    .await;
+    (r.status, r.json())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_emoji_over_http_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let accounts = dir.path().join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    let emoji_dir = dir.path().join("emoji-store");
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\nemoji_dir = \"{}\"\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+        emoji_dir.display(),
+    ))
+    .unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    assert_eq!(mode(&emoji_dir), 0o700, "emoji dir is never world-readable");
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+
+    let (s, e) = post_emoji(addr, &alice, "shipit", PNG).await;
+    assert_eq!(s, 201, "{e}");
+    assert_eq!(e["url"], "/v1/emoji/shipit/image");
+    // Magic bytes decide, not the declared type: SVG and HTML are refused.
+    let (s, _) = post_emoji(addr, &bob, "svg", b"<svg onload=\"alert(1)\"/>").await;
+    assert_eq!(s, 415);
+    let (s, _) = post_emoji(addr, &bob, "page", b"<!doctype html>").await;
+    assert_eq!(s, 415);
+    let (s, _) = post_emoji(addr, &bob, "shipit", PNG).await;
+    assert_eq!(s, 409);
+    let (s, _) = post_emoji(addr, &bob, "Ship It", PNG).await;
+    assert_eq!(s, 400);
+    let mut big = PNG.to_vec();
+    big.resize(256 * 1024 + 1, 0);
+    let (s, _) = post_emoji(addr, &bob, "big", &big).await;
+    assert_eq!(s, 413);
+    let r = request(addr, "POST", "/v1/emoji", Some(&bob), Some("image/png"), PNG).await;
+    assert_eq!(r.status, 415);
+
+    let stored: Vec<_> = std::fs::read_dir(&emoji_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(mode(&stored[0]), 0o600);
+    let stored_name = stored[0].file_name().unwrap().to_str().unwrap().to_string();
+    assert_ne!(stored_name, "shipit", "stored under a random id");
+    assert_eq!(stored_name.len(), 32);
+
+    running.stop().await.unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    assert_eq!(mode(&emoji_dir), 0o700);
+
+    let (s, list) = get(addr, "/v1/emoji", &bob).await;
+    assert_eq!(s, 200);
+    assert_eq!(list["emoji"][0]["name"], "shipit");
+    assert_eq!(list["emoji"][0]["uploader"], "alice");
+    let img = request(addr, "GET", "/v1/emoji/shipit/image", Some(&bob), None, b"").await;
+    assert_eq!(img.status, 200);
+    assert_eq!(img.body, PNG);
+    assert_eq!(img.header("x-content-type-options").as_deref(), Some("nosniff"));
+    assert_eq!(img.header("content-type").as_deref(), Some("image/png"));
+    let anon = request(addr, "GET", "/v1/emoji/shipit/image", None, None, b"").await;
+    assert_eq!(anon.status, 401);
+
+    assert_eq!(send(addr, "DELETE", "/v1/emoji/shipit", &bob, None).await.0, 403);
+    assert_eq!(send(addr, "DELETE", "/v1/emoji/shipit", &alice, None).await.0, 204);
+    assert_eq!(get(addr, "/v1/emoji/shipit/image", &bob).await.0, 404);
+    assert_eq!(std::fs::read_dir(&emoji_dir).unwrap().count(), 0);
+
+    running.stop().await.unwrap();
+}
+
 // ---------------------------------------------------------------- Group DMs
 
 #[tokio::test(flavor = "multi_thread")]

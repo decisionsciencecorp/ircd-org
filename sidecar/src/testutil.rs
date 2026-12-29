@@ -77,12 +77,15 @@ impl Fx {
         let conn = store::open(&dir.path().join("db").join("h.sqlite3")).unwrap();
         let files_dir = dir.path().join("db").join("files");
         crate::files::prepare_dir(&files_dir).unwrap();
+        let emoji_dir = dir.path().join("db").join("emoji");
+        crate::emoji::prepare_dir(&emoji_dir).unwrap();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             sessions: Sessions::new(Duration::from_secs(60)),
             accounts: Accounts::from_toml(accounts).unwrap(),
             cors_origin: None,
             files_dir,
+            emoji_dir,
             max_upload_bytes: TEST_MAX_UPLOAD,
             push,
         });

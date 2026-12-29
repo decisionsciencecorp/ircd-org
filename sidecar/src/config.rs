@@ -31,6 +31,9 @@ pub struct Config {
     /// Upload directory. Default: `files` beside the database.
     #[serde(default)]
     pub files_dir: Option<PathBuf>,
+    /// Custom emoji directory. Default: `emoji` beside the database.
+    #[serde(default)]
+    pub emoji_dir: Option<PathBuf>,
     /// Largest accepted upload, in bytes.
     #[serde(default = "default_max_upload")]
     pub max_upload_bytes: u64,
@@ -102,6 +105,17 @@ impl Config {
         }
     }
 
+    /// Where custom emoji live: `emoji_dir`, or `emoji` beside the database.
+    pub fn emoji_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.emoji_dir {
+            return dir.clone();
+        }
+        match self.db.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join("emoji"),
+            _ => PathBuf::from("emoji"),
+        }
+    }
+
     fn validate(&mut self) -> Result<()> {
         if self.max_upload_bytes == 0 {
             bail!("max_upload_bytes must be greater than 0");
@@ -157,6 +171,7 @@ mod tests {
         assert_eq!(cfg.event_log, PathBuf::from("e"));
         assert_eq!(cfg.max_upload_bytes, DEFAULT_MAX_UPLOAD);
         assert_eq!(cfg.files_dir(), PathBuf::from("files"));
+        assert_eq!(cfg.emoji_dir(), PathBuf::from("emoji"));
         assert!(cfg.push.is_none(), "push is off unless configured");
     }
 
@@ -197,12 +212,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.files_dir(), PathBuf::from("/var/h/files"));
+        assert_eq!(cfg.emoji_dir(), PathBuf::from("/var/h/emoji"));
         let cfg = Config::from_toml(&format!(
             "{MIN}files_dir = \"/srv/up\"\nmax_upload_bytes = 10\n"
         ))
         .unwrap();
         assert_eq!(cfg.files_dir(), PathBuf::from("/srv/up"));
         assert_eq!(cfg.max_upload_bytes, 10);
+        let cfg = Config::from_toml(&format!("{MIN}emoji_dir = \"/srv/emoji\"\n")).unwrap();
+        assert_eq!(cfg.emoji_dir(), PathBuf::from("/srv/emoji"));
         assert!(Config::from_toml(&format!("{MIN}max_upload_bytes = 0\n")).is_err());
     }
 

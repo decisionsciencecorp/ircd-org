@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -295,7 +295,12 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.busy_timeout(Duration::from_secs(5))?;
     let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
     conn.execute_batch(SCHEMA).context("create schema")?;
-    let tx = conn.transaction()?;
+    // IMMEDIATE: migrate writes. A deferred transaction that starts as a
+    // reader can fail with SQLITE_BUSY_SNAPSHOT when another connection
+    // (ingest) commits between the first read and the write.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("begin migrate")?;
     migrate(&tx).context("migrate schema")?;
     tx.commit()?;
     for extra in sidecar_paths(path) {
@@ -323,6 +328,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     crate::search::migrate(conn)?;
     crate::push::migrate(conn)?;
     crate::group_dms::migrate(conn)?;
+    crate::emoji::migrate(conn)?;
     Ok(())
 }
 

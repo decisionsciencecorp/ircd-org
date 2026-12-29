@@ -1,14 +1,58 @@
 // Composer: Enter sends, Shift+Enter inserts a newline, '@' opens member
 // suggestions (arrow keys move, Enter/Tab pick, Escape closes).
+// onInput(text) sees every edit (and '' after a send) so the caller can
+// drive typing notifications.
+// Formatting: toolbar buttons and Ctrl/Cmd shortcuts wrap the selection.
+// Emoji: ':' plus two characters opens shortcode suggestions in the same
+// list (built-in and custom); insert(value) puts a picked emoji at the caret.
+// Slash commands: '/' as the first character opens the command palette in the
+// same list. Text that parses as a command goes to onCommand(parsed), never to
+// onSend; its error (if any) shows inline in `errorEl`. '//' sends a literal '/'.
 
+import { activeShortcodeQuery, applyShortcode, insertAt, itemValue } from '../core/emoji.js';
+import { activeSlashQuery, completeCommand, filterCommands, parseSlash } from '../core/slash.js';
 import { activeMentionQuery, applyMention, filterMentionCandidates } from '../core/text.js';
 import { clear, h } from './dom.js';
 
-export function createComposer({ form, input, list, getCandidates, onSend }) {
+const FORMAT = {
+  bold: { before: '*', after: '*' },
+  italic: { before: '_', after: '_' },
+  strike: { before: '~', after: '~' },
+  code: { before: '`', after: '`' },
+};
+
+/**
+ * `emoji` (optional): {search(query) -> items, imageFor(name) -> url|null,
+ * used(value)} for `:shortcode:` suggestions.
+ * `onCommand(parsed)` (optional): runs a slash command (see core/slash.js) and
+ * returns {ok, error}. Without it every command is refused inline.
+ * `errorEl` (optional): element for inline command errors.
+ */
+export function createComposer({
+  form,
+  input,
+  list,
+  getCandidates,
+  onSend,
+  onInput = null,
+  toolbar = null,
+  emoji = null,
+  onCommand = null,
+  errorEl = null,
+}) {
   let open = false;
-  let options = [];
+  let options = []; // {kind: 'mention', nick} | {kind: 'emoji', item} | {kind: 'command', cmd}
   let selected = 0;
-  let query = null;
+  let query = null; // {kind, start, query}
+
+  function setError(text) {
+    if (!errorEl) return;
+    const msg = text || '';
+    if (errorEl.textContent !== msg) errorEl.textContent = msg;
+    errorEl.hidden = !msg;
+    if (msg) input.setAttribute('aria-invalid', 'true');
+    else input.removeAttribute('aria-invalid');
+  }
 
   function autosize() {
     input.style.setProperty('height', 'auto');
@@ -24,20 +68,70 @@ export function createComposer({ form, input, list, getCandidates, onSend }) {
     input.removeAttribute('aria-activedescendant');
   }
 
+  function emojiOption(item, i) {
+    let glyph;
+    if (item.type === 'custom') {
+      const url = emoji?.imageFor?.(item.name) || null;
+      glyph = url
+        ? h('img', { class: 'custom-emoji', src: url, alt: '', draggable: 'false' })
+        : h('span', { class: 'custom-emoji pending', 'aria-hidden': 'true' });
+    } else {
+      glyph = h('span', { class: 'emoji-char', 'aria-hidden': 'true' }, item.char);
+    }
+    return h(
+      'li',
+      {
+        id: `mention-opt-${i}`,
+        class: i === selected ? 'mention-option emoji-suggestion selected' : 'mention-option emoji-suggestion',
+        role: 'option',
+        'aria-selected': String(i === selected),
+        'aria-label': `:${item.code}:`,
+        dataset: { testid: 'emoji-suggestion', code: item.code, value: itemValue(item) },
+      },
+      glyph,
+      h('span', { class: 'emoji-code' }, `:${item.code}:`),
+    );
+  }
+
+  function commandOption(cmd, i) {
+    return h(
+      'li',
+      {
+        id: `mention-opt-${i}`,
+        class: [
+          'mention-option slash-option',
+          i === selected ? 'selected' : '',
+          cmd.pending ? 'pending' : '',
+        ].filter(Boolean).join(' '),
+        role: 'option',
+        'aria-selected': String(i === selected),
+        dataset: { testid: 'slash-option', command: cmd.name },
+      },
+      h('span', { class: 'slash-name' }, `/${cmd.name}`),
+      cmd.args ? h('span', { class: 'slash-args' }, cmd.args) : null,
+      h('span', { class: 'slash-desc' }, cmd.description),
+    );
+  }
+
   function renderOptions() {
     clear(list);
-    options.forEach((nick, i) => {
-      const li = h(
-        'li',
-        {
-          id: `mention-opt-${i}`,
-          class: i === selected ? 'mention-option selected' : 'mention-option',
-          role: 'option',
-          'aria-selected': String(i === selected),
-          dataset: { testid: 'mention-option', nick },
-        },
-        `@${nick}`,
-      );
+    options.forEach((opt, i) => {
+      const li =
+        opt.kind === 'command'
+          ? commandOption(opt.cmd, i)
+          : opt.kind === 'emoji'
+          ? emojiOption(opt.item, i)
+          : h(
+              'li',
+              {
+                id: `mention-opt-${i}`,
+                class: i === selected ? 'mention-option selected' : 'mention-option',
+                role: 'option',
+                'aria-selected': String(i === selected),
+                dataset: { testid: 'mention-option', nick: opt.nick },
+              },
+              `@${opt.nick}`,
+            );
       // mousedown keeps focus in the textarea.
       li.addEventListener('mousedown', (e) => {
         e.preventDefault();
@@ -50,42 +144,183 @@ export function createComposer({ form, input, list, getCandidates, onSend }) {
     if (open) input.setAttribute('aria-activedescendant', `mention-opt-${selected}`);
   }
 
+  const optionKey = (o) =>
+    o.kind === 'command' ? `/${o.cmd.name}` : o.kind === 'emoji' ? `:${itemValue(o.item)}` : `@${o.nick}`;
+
   function update() {
-    const q = activeMentionQuery(input.value, input.selectionStart ?? input.value.length);
-    if (!q) {
-      close();
-      return;
+    const caret = input.selectionStart ?? input.value.length;
+    const sq = activeSlashQuery(input.value, caret);
+    const mq = sq ? null : activeMentionQuery(input.value, caret);
+    let next = [];
+    if (sq) {
+      query = { kind: 'command', ...sq };
+      next = filterCommands(sq.query).map((cmd) => ({ kind: 'command', cmd }));
+    } else if (mq) {
+      query = { kind: 'mention', ...mq };
+      next = filterMentionCandidates(getCandidates(), mq.query).map((nick) => ({ kind: 'mention', nick }));
+    } else {
+      const eq = emoji ? activeShortcodeQuery(input.value, caret) : null;
+      if (!eq) {
+        close();
+        return;
+      }
+      query = { kind: 'emoji', ...eq };
+      next = emoji.search(eq.query).map((item) => ({ kind: 'emoji', item }));
     }
-    query = q;
-    const next = filterMentionCandidates(getCandidates(), q.query);
-    if (next.join('\n') !== options.join('\n')) selected = 0;
+    if (next.map(optionKey).join('\n') !== options.map(optionKey).join('\n')) selected = 0;
     options = next;
     renderOptions();
   }
 
   function pick(i) {
-    if (!query || !options[i]) return;
+    const opt = options[i];
+    if (!query || !opt) return;
     const caret = input.selectionStart ?? input.value.length;
-    const r = applyMention(input.value, caret, query.start, options[i]);
+    let r;
+    if (opt.kind === 'command') {
+      // Replace the command word, keep anything typed after it.
+      const rest = input.value.slice(caret).replace(/^\s+/, '');
+      const head = completeCommand(opt.cmd);
+      const text = rest ? `${head.trimEnd()} ${rest}` : head;
+      r = { text, caret: rest ? head.trimEnd().length + 1 : head.length };
+    } else if (opt.kind === 'emoji') {
+      const value = itemValue(opt.item);
+      r = applyShortcode(input.value, caret, query.start, value);
+      emoji?.used?.(value);
+    } else {
+      r = applyMention(input.value, caret, query.start, opt.nick);
+    }
     input.value = r.text;
     input.setSelectionRange(r.caret, r.caret);
     close();
     autosize();
+    onInput?.(input.value);
     input.focus();
+  }
+
+  /** Insert `value` (an emoji) over the current selection and keep focus. */
+  function insert(value) {
+    const r = insertAt(input.value, input.selectionStart, input.selectionEnd, value);
+    input.value = r.text;
+    input.setSelectionRange(r.caret, r.caret);
+    close();
+    autosize();
+    onInput?.(input.value);
+    input.focus();
+  }
+
+  function cleared() {
+    input.value = '';
+    autosize();
+    onInput?.('');
   }
 
   function submit() {
     const text = input.value;
     if (!text.trim()) return;
-    if (onSend(text) !== false) {
-      input.value = '';
-      autosize();
-    }
+    const parsed = parseSlash(text);
     close();
+    if (parsed && parsed.escaped === undefined) {
+      // A command: never falls through to onSend, whatever happens.
+      const r = onCommand ? onCommand(parsed) : { ok: false, error: 'Commands are not available here.' };
+      if (r && r.ok) {
+        setError('');
+        cleared();
+      } else {
+        setError((r && r.error) || 'That command could not be run.');
+      }
+      return;
+    }
+    setError('');
+    if (onSend(parsed ? parsed.escaped : text) !== false) cleared();
+  }
+
+  function applyWrap(before, after) {
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? start;
+    const value = input.value;
+    const selected = value.slice(start, end);
+    const inner = selected || 'text';
+    input.value = value.slice(0, start) + before + inner + after + value.slice(end);
+    const innerStart = start + before.length;
+    if (selected) input.setSelectionRange(innerStart + inner.length + after.length, innerStart + inner.length + after.length);
+    else input.setSelectionRange(innerStart, innerStart + inner.length);
+    autosize();
+    onInput?.(input.value);
+    input.focus();
+  }
+
+  function applyQuote() {
+    const start = input.selectionStart ?? 0;
+    const end = input.selectionEnd ?? start;
+    const value = input.value;
+    const lineStart = value.lastIndexOf('\n', start - 1) + 1;
+    const lineEnd = value.indexOf('\n', end);
+    const stop = lineEnd < 0 ? value.length : lineEnd;
+    const block = value.slice(lineStart, stop);
+    const next = block
+      .split('\n')
+      .map((line) => (line.startsWith('> ') ? line : `> ${line}`))
+      .join('\n');
+    input.value = value.slice(0, lineStart) + next + value.slice(stop);
+    autosize();
+    onInput?.(input.value);
+    input.focus();
+  }
+
+  function applyCode() {
+    const start = input.selectionStart ?? 0;
+    const end = input.selectionEnd ?? start;
+    const selected = input.value.slice(start, end);
+    if (selected.includes('\n')) applyWrap('```\n', '\n```');
+    else applyWrap('`', '`');
+  }
+
+  if (toolbar) {
+    toolbar.addEventListener('mousedown', (e) => {
+      if (e.target.closest('button')) e.preventDefault();
+    });
+    toolbar.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-format]');
+      if (!btn) return;
+      const kind = btn.dataset.format;
+      if (kind === 'quote') applyQuote();
+      else if (kind === 'code') applyCode();
+      else if (FORMAT[kind]) applyWrap(FORMAT[kind].before, FORMAT[kind].after);
+    });
   }
 
   input.addEventListener('keydown', (e) => {
     if (e.isComposing) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey) {
+      const key = e.key.toLowerCase();
+      if (key === 'b' && !e.shiftKey) {
+        e.preventDefault();
+        applyWrap('*', '*');
+        return;
+      }
+      if (key === 'i' && !e.shiftKey) {
+        e.preventDefault();
+        applyWrap('_', '_');
+        return;
+      }
+      if (e.shiftKey && key === 'x') {
+        e.preventDefault();
+        applyWrap('~', '~');
+        return;
+      }
+      if (key === 'e' && !e.shiftKey) {
+        e.preventDefault();
+        applyCode();
+        return;
+      }
+      if (e.shiftKey && (e.key === '9' || e.code === 'Digit9')) {
+        e.preventDefault();
+        applyQuote();
+        return;
+      }
+    }
     if (open) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -101,6 +336,13 @@ export function createComposer({ form, input, list, getCandidates, onSend }) {
       }
       if (e.key === 'Enter' || e.key === 'Tab') {
         e.preventDefault();
+        const opt = options[selected];
+        // Enter on a fully typed command runs it rather than completing it again.
+        if (e.key === 'Enter' && !e.shiftKey && opt?.kind === 'command' && query?.kind === 'command' &&
+            query.query.toLowerCase() === opt.cmd.name) {
+          submit();
+          return;
+        }
         pick(selected);
         return;
       }
@@ -117,7 +359,9 @@ export function createComposer({ form, input, list, getCandidates, onSend }) {
   });
   input.addEventListener('input', () => {
     autosize();
+    if (errorEl && !errorEl.hidden) setError('');
     update();
+    onInput?.(input.value);
   });
   input.addEventListener('click', update);
   input.addEventListener('blur', () => setTimeout(close, 150));
@@ -128,6 +372,13 @@ export function createComposer({ form, input, list, getCandidates, onSend }) {
 
   return {
     close,
+    insert,
+    /** Show (or with '' clear) the inline command error. */
+    setError,
+    /** Re-render open suggestions (custom emoji images arrived). */
+    refresh() {
+      if (open) renderOptions();
+    },
     focus: () => input.focus(),
     setEnabled(on) {
       input.disabled = !on;

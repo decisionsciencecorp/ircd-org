@@ -149,7 +149,17 @@
         </div>
         <div id="drop-hint" class="drop-hint" data-testid="drop-hint" hidden>Drop files to upload</div>
         <ul id="uploads" class="uploads" data-testid="uploads"></ul>
+        <div id="typing-status" class="typing-status muted" data-testid="typing-status" aria-live="polite"></div>
+        <div id="composer-error" class="composer-error" data-testid="composer-error" role="alert" hidden></div>
         <form id="composer" class="composer" data-testid="composer" autocomplete="off">
+          <div id="composer-toolbar" class="composer-toolbar" data-testid="composer-toolbar" role="toolbar" aria-label="Formatting">
+            <button type="button" data-format="bold" data-testid="format-bold" title="Bold" aria-label="Bold">B</button>
+            <button type="button" data-format="italic" data-testid="format-italic" title="Italic" aria-label="Italic">I</button>
+            <button type="button" data-format="strike" data-testid="format-strike" title="Strikethrough" aria-label="Strikethrough">S</button>
+            <button type="button" data-format="code" data-testid="format-code" title="Code" aria-label="Code">&lt;/&gt;</button>
+            <button type="button" data-format="quote" data-testid="format-quote" title="Quote" aria-label="Quote">&gt;</button>
+            <button type="button" id="composer-emoji" class="emoji-btn" data-testid="composer-emoji" title="Emoji" aria-label="Insert emoji" aria-haspopup="dialog">😊</button>
+          </div>
           <ul id="mention-suggestions" class="mention-suggestions" data-testid="mention-suggestions" role="listbox" hidden></ul>
           <button id="composer-attach" type="button" class="icon-btn composer-attach" data-testid="composer-attach"
                   title="Attach a file" aria-label="Attach a file" data-icon="attach" hidden></button>
@@ -177,7 +187,17 @@
           <button id="thread-close" class="icon-btn wide-only" data-testid="thread-close" aria-label="Close thread" data-icon="close"></button>
         </header>
         <div id="thread-list" class="messages thread-list" data-testid="thread-list" role="log" aria-live="polite"></div>
+        <div id="thread-typing" class="typing-status muted" data-testid="thread-typing" aria-live="polite"></div>
+        <div id="thread-composer-error" class="composer-error" data-testid="thread-composer-error" role="alert" hidden></div>
         <form id="thread-composer" class="composer thread-composer" data-testid="thread-composer" autocomplete="off">
+          <div id="thread-toolbar" class="composer-toolbar" data-testid="thread-toolbar" role="toolbar" aria-label="Formatting">
+            <button type="button" data-format="bold" data-testid="thread-format-bold" title="Bold" aria-label="Bold">B</button>
+            <button type="button" data-format="italic" data-testid="thread-format-italic" title="Italic" aria-label="Italic">I</button>
+            <button type="button" data-format="strike" data-testid="thread-format-strike" title="Strikethrough" aria-label="Strikethrough">S</button>
+            <button type="button" data-format="code" data-testid="thread-format-code" title="Code" aria-label="Code">&lt;/&gt;</button>
+            <button type="button" data-format="quote" data-testid="thread-format-quote" title="Quote" aria-label="Quote">&gt;</button>
+            <button type="button" id="thread-emoji" class="emoji-btn" data-testid="thread-emoji" title="Emoji" aria-label="Insert emoji" aria-haspopup="dialog">😊</button>
+          </div>
           <ul id="thread-mentions" class="mention-suggestions" data-testid="thread-mentions" role="listbox" hidden></ul>
           <textarea id="thread-input" data-testid="thread-input" rows="1" placeholder="Reply…" aria-label="Reply in thread"></textarea>
           <button id="thread-send" type="submit" class="btn btn-primary" data-testid="thread-send">Send</button>

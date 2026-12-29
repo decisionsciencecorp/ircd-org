@@ -1,24 +1,49 @@
 // Message list rendering. Builds nodes with textContent only.
+// Custom emoji: `:name:` in text and reactions renders as the sidecar image
+// (a bearer-fetched blob: URL) when `customEmoji` knows the name; unknown
+// names stay as typed. Code spans and blocks are never touched.
 
+import { customReactionName, splitCustomEmoji } from '../core/emoji.js';
 import { formatSize, isInlineImage } from '../core/files.js';
 import { buildRows, formatFull, formatTime, initials, nickHue } from '../core/format.js';
+import { parseFormatted, parseInlines } from '../core/format_text.js';
 import { casefold } from '../core/irc.js';
 import { tokenize } from '../core/text.js';
 import { h } from './dom.js';
 import { icon } from './icons.js';
 
-/** Render tokenized text: links get rel="noopener noreferrer", mentions a highlight. */
-export function renderText(text, selfNick) {
-  const frag = document.createDocumentFragment();
-  let mentionsSelf = false;
+/** `:name:` as an image, a sized placeholder while it loads, or text if it failed. */
+export function customEmojiNode(name, customEmoji, { testid = 'custom-emoji' } = {}) {
+  const label = `:${name}:`;
+  const url = customEmoji.url(name);
+  if (url) {
+    return h('img', { class: 'custom-emoji', src: url, alt: label, title: label, draggable: 'false', dataset: { testid, name } });
+  }
+  if (customEmoji.failed && customEmoji.failed(name)) return document.createTextNode(label);
+  return h('span', { class: 'custom-emoji pending', role: 'img', 'aria-label': label, title: label, dataset: { testid: `${testid}-pending`, name } });
+}
+
+function appendPlain(parent, text, state) {
+  const custom = state.customEmoji;
+  if (!custom || !text.includes(':')) {
+    parent.appendChild(document.createTextNode(text));
+    return;
+  }
+  for (const part of splitCustomEmoji(text, (name) => custom.has(name))) {
+    if (part.type === 'emoji') parent.appendChild(customEmojiNode(part.name, custom));
+    else parent.appendChild(document.createTextNode(part.text));
+  }
+}
+
+function appendTokenized(parent, text, selfNick, state) {
   for (const seg of tokenize(text, selfNick)) {
     if (seg.type === 'link') {
-      frag.appendChild(
+      parent.appendChild(
         h('a', { href: seg.href, target: '_blank', rel: 'noopener noreferrer', dataset: { testid: 'message-link' } }, seg.text),
       );
     } else if (seg.type === 'mention') {
-      if (seg.self) mentionsSelf = true;
-      frag.appendChild(
+      if (seg.self) state.mentionsSelf = true;
+      parent.appendChild(
         h(
           'span',
           {
@@ -29,10 +54,67 @@ export function renderText(text, selfNick) {
         ),
       );
     } else {
-      frag.appendChild(document.createTextNode(seg.text));
+      appendPlain(parent, seg.text, state);
     }
   }
-  return { frag, mentionsSelf };
+}
+
+function appendInlines(parent, nodes, selfNick, state) {
+  for (const node of nodes) {
+    if (node.type === 'code') {
+      parent.appendChild(h('code', { class: 'msg-code', dataset: { testid: 'message-code' } }, node.text));
+    } else if (node.type === 'bold') {
+      const el = h('strong', { dataset: { testid: 'message-bold' } });
+      appendInlines(el, node.children, selfNick, state);
+      parent.appendChild(el);
+    } else if (node.type === 'italic') {
+      const el = h('em', { dataset: { testid: 'message-italic' } });
+      appendInlines(el, node.children, selfNick, state);
+      parent.appendChild(el);
+    } else if (node.type === 'strike') {
+      const el = h('del', { dataset: { testid: 'message-strike' } });
+      appendInlines(el, node.children, selfNick, state);
+      parent.appendChild(el);
+    } else {
+      appendTokenized(parent, node.text, selfNick, state);
+    }
+  }
+}
+
+/**
+ * Render formatted message text with DOM nodes only. Links, mentions, and
+ * custom emoji (`customEmoji`: {has(name), url(name), failed(name)}) stay in
+ * non-code text.
+ */
+export function renderText(text, selfNick, customEmoji = null) {
+  const frag = document.createDocumentFragment();
+  const state = { mentionsSelf: false, customEmoji };
+  const blocks = parseFormatted(text);
+  if (!blocks.length) return { frag, mentionsSelf: false };
+  for (const block of blocks) {
+    if (block.type === 'pre') {
+      frag.appendChild(
+        h('pre', { class: 'msg-pre', dataset: { testid: 'message-pre' } }, h('code', {}, block.text)),
+      );
+    } else if (block.type === 'quote') {
+      const el = h('blockquote', { class: 'msg-quote', dataset: { testid: 'message-quote' } });
+      appendInlines(el, parseInlines(block.text), selfNick, state);
+      frag.appendChild(el);
+    } else if (block.type === 'ul' || block.type === 'ol') {
+      const el = h(block.type, { class: 'msg-list', dataset: { testid: 'message-list' } });
+      for (const item of block.items) {
+        const li = h('li', {});
+        appendInlines(li, parseInlines(item), selfNick, state);
+        el.appendChild(li);
+      }
+      frag.appendChild(el);
+    } else {
+      const el = h('div', { class: 'msg-para' });
+      appendInlines(el, parseInlines(block.text), selfNick, state);
+      frag.appendChild(el);
+    }
+  }
+  return { frag, mentionsSelf: state.mentionsSelf };
 }
 
 function toolButton(name, label, testid, onclick) {
@@ -90,8 +172,16 @@ export function fileNode(file, actions) {
   );
 }
 
+function reactionGlyph(reaction, customEmoji) {
+  const name = customReactionName(reaction);
+  if (name && customEmoji && customEmoji.has(name)) {
+    return h('span', { class: 'reaction-emoji' }, customEmojiNode(name, customEmoji, { testid: 'reaction-custom-emoji' }));
+  }
+  return h('span', { class: 'reaction-emoji' }, reaction);
+}
+
 function reactionsNode(msg, opts) {
-  const { actions, selfAccount, toolsOn } = opts;
+  const { actions, selfAccount, toolsOn, customEmoji = null } = opts;
   if (!msg.reactions.length) return null;
   const me = selfAccount ? casefold(selfAccount) : null;
   const chips = msg.reactions.map((r) => {
@@ -107,7 +197,7 @@ function reactionsNode(msg, opts) {
         dataset: { testid: 'reaction-chip', emoji: r.reaction, count: String(r.count), mine: String(mine) },
         onclick: () => actions.toggleReaction(msg, r.reaction),
       },
-      h('span', { class: 'reaction-emoji' }, r.reaction),
+      reactionGlyph(r.reaction, customEmoji),
       h('span', { class: 'reaction-count' }, String(r.count)),
     );
   });
@@ -158,7 +248,7 @@ export function messageNode(msg, header, opts) {
   } else if (editing) {
     textNode = opts.editor;
   } else if (!(textIsFileUrl(msg) && (msg.file || msg.pending))) {
-    const r = renderText(kind === 'action' ? `${msg.author} ${msg.text}` : msg.text, selfNick);
+    const r = renderText(kind === 'action' ? `${msg.author} ${msg.text}` : msg.text, selfNick, opts.customEmoji || null);
     mentionsSelf = r.mentionsSelf && msg.author !== selfNick;
     textNode = h(
       'div',

@@ -1,6 +1,7 @@
 // Text handling: outgoing sanitizing and splitting, incoming tokenizing
 // (links and @mentions). Pure functions; rendering happens in ui/.
 
+import { encodeBlocksForIrc, hasBlockMarkup } from './format_text.js';
 import { byteLength, casefold } from './irc.js';
 
 // ---------------------------------------------------------------- outgoing
@@ -66,8 +67,14 @@ export function splitByBytes(line, maxBytes) {
   return out;
 }
 
-/** Composer text -> PRIVMSG payloads (one per line, split to fit). */
+/** Composer text -> PRIVMSG payloads (one per line, split to fit).
+ *  Fences, quotes, and lists stay one payload so block markup survives IRC. */
 export function outgoingMessages(text, maxBytes) {
+  if (hasBlockMarkup(text)) {
+    const encoded = encodeBlocksForIrc(text);
+    if (!encoded.trim()) return [];
+    return splitByBytes(encoded, maxBytes);
+  }
   const out = [];
   for (const line of composerLines(text)) out.push(...splitByBytes(line, maxBytes));
   return out;

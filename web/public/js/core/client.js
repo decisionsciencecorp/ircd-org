@@ -46,6 +46,7 @@ import {
   splitByBytes,
   stripControls,
 } from './text.js';
+import { nextTypingExpiry, TYPING_TAG, typingTag } from './typing.js';
 
 export const REGISTRATION_TIMEOUT_MS = 30_000;
 /** Longest reaction value the sidecar keeps, in bytes. */
@@ -207,6 +208,7 @@ export function createClient({
     const s = socket;
     socket = null;
     open = false;
+    clearTypingTimer();
     pacer.reset();
     history.reset();
     if (s) {
@@ -308,6 +310,7 @@ export function createClient({
 
   function onClosed() {
     const wasReady = phase === 'ready';
+    clearTypingTimer();
     socket = null;
     open = false;
     pacer.reset();
@@ -530,7 +533,13 @@ export function createClient({
       return;
     }
     const parent = replyTag(msg.tags);
-    if (!parent) return; // typing and other tag-only events
+    const typing = typingTag(msg.tags);
+    if (typing) {
+      const action = { type: 'typing', target: convName, root: parent, nick: msg.nick, status: typing, now: now() };
+      dispatch(action);
+      if (action.result) scheduleTypingPrune();
+    }
+    if (!parent) return; // other tag-only events
     const who = sender.account || msg.nick;
     const un = unreactTag(msg.tags);
     if (un) dispatch({ type: 'reaction', target: convName, msgid: parent, reaction: un, account: who, remove: true });
@@ -542,6 +551,24 @@ export function createClient({
         emit({ type: 'reacted', target: convName, msg: action.result.msg, actor: msg.nick, reaction: r });
       }
     }
+  }
+
+  // One timer for the soonest typing expiry, so the status line clears itself.
+  let typingTimer = null;
+  function clearTypingTimer() {
+    if (typingTimer !== null) timers.clearTimeout(typingTimer);
+    typingTimer = null;
+  }
+  function scheduleTypingPrune() {
+    clearTypingTimer();
+    const at = nextTypingExpiry(state.typing);
+    if (at === null) return;
+    typingTimer = timers.setTimeout(() => {
+      typingTimer = null;
+      const action = { type: 'typingPrune', now: now() };
+      dispatch(action);
+      scheduleTypingPrune();
+    }, Math.max(0, at - now()));
   }
 
   function onJoin(msg) {
@@ -589,7 +616,9 @@ export function createClient({
           ? `Only channel operators can invite people to ${channel}.`
           : what === 'mode'
             ? `Only channel operators can change the settings of ${channel}.`
-            : `You need to be a channel operator in ${channel} to do that.`;
+            : what === 'kick'
+              ? `Only channel operators can remove people from ${channel}.`
+              : `You need to be a channel operator in ${channel} to do that.`;
     dispatch({ type: 'toast', text });
   }
 
@@ -932,6 +961,62 @@ export function createClient({
       return parts.length;
     },
 
+    /**
+     * Send `/me` text as a CTCP ACTION. The local copy is an action line (its
+     * text is the unwrapped action), so it renders like an incoming one and the
+     * echo-message copy reconciles with it. Returns the number of lines queued.
+     */
+    sendAction(target, text, { replyTo = null } = {}) {
+      if (!target) return 0;
+      const body = composerLines(text).join(' ').trim();
+      if (!body) return 0;
+      if (!requireReady()) return 0;
+      if (replyTo && !requireTags()) return 0;
+      const nick = selfNick();
+      // "\x01ACTION " + "\x01" wraps every line.
+      const room = Math.max(1, maxMessageBytes({ nick, user: nick, target }) - 9);
+      const echo = hasCap('echo-message');
+      const tags = replyTo ? { [TAGS.reply]: replyTo } : null;
+      const parts = splitByBytes(body, room);
+      for (const part of parts) {
+        localSeq += 1;
+        const action = { type: 'localEcho', id: `local-${localSeq}`, target, text: part, time: now(), pending: echo, replyTo };
+        reduce(state, action);
+        if (action.result && action.result.msg) action.result.msg.kind = 'action';
+        emit();
+        sendLine(serializeLine('PRIVMSG', [target, `\u0001ACTION ${part}\u0001`], tags, { trailing: true }));
+      }
+      return parts.length;
+    },
+
+    /** Remove `nick` from `channel` (KICK), with an optional reason. */
+    kick(channel, nick, reason = '') {
+      const n = String(nick || '').trim().replace(/^@/, '');
+      if (!channel || !isValidNick(n, Number(isupport.NICKLEN) || 50)) {
+        dispatch({ type: 'toast', text: 'Enter a valid nickname to remove.' });
+        return false;
+      }
+      if (!requireReady()) return false;
+      const why = stripControls(String(reason || '').replace(/[\r\n]+/g, ' ')).trim();
+      opAction.set(casefold(channel), 'kick');
+      sendLine(why ? serializeLine('KICK', [channel, n, why], null, { trailing: true }) : serializeLine('KICK', [channel, n]));
+      return true;
+    },
+
+    /**
+     * Send a `+typing` notification (active | paused | done). Silent no-op when
+     * not connected or the server lacks message-tags: typing is best effort.
+     */
+    sendTyping(target, status, { replyTo = null } = {}) {
+      if (!target || !['active', 'paused', 'done'].includes(status)) return false;
+      if (!ready() || !hasCap('message-tags')) return false;
+      if (isSelf(state, target)) return false;
+      const tags = { [TYPING_TAG]: status };
+      if (replyTo) tags[TAGS.reply] = replyTo;
+      sendBackground(serializeLine('TAGMSG', [target], tags));
+      return true;
+    },
+
     /** Post an uploaded file: a PRIVMSG whose text is `url`, tagged with the file id. */
     sendFile(target, file, url, { replyTo = null } = {}) {
       if (!target || !file || !file.id) return false;
@@ -1066,13 +1151,13 @@ export function createClient({
       dispatch({ type: 'dismissInvite', id });
     },
 
-    openDm(nick) {
+    openDm(nick, { focus = true } = {}) {
       const n = String(nick || '').trim().replace(/^@/, '');
       if (!isValidNick(n, Number(isupport.NICKLEN) || 50)) {
         dispatch({ type: 'toast', text: 'Enter a valid nickname.' });
         return null;
       }
-      dispatch({ type: 'openDm', nick: n });
+      dispatch({ type: 'openDm', nick: n, focus });
       if (ready()) sendBackground(serializeLine('WHO', [n]));
       return n;
     },

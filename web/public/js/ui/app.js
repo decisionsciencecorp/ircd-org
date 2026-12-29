@@ -5,6 +5,7 @@
 import { createApi } from '../core/api.js';
 import { createClient } from '../core/client.js';
 import { normalizeConfig } from '../core/config.js';
+import { createCustomEmoji, createRecents, searchEmoji } from '../core/emoji.js';
 import { createFeatures, NOTICES } from '../core/features.js';
 import { casefold } from '../core/irc.js';
 import { COMMON_REACTIONS, convLabel, dividerBefore, GROUP_DM_MAX_OTHERS, isGroupDmName, threadItems } from '../core/meta.js';
@@ -20,7 +21,9 @@ import {
 } from '../core/mobile.js';
 import { createPush } from '../core/push.js';
 import { highlightTerms, SEARCH_HINTS } from '../core/search.js';
+import { runSlash } from '../core/slash.js';
 import { isValidNick } from '../core/text.js';
+import { createTypingNotifier, typersFor, typingText } from '../core/typing.js';
 import {
   activeConversation,
   canEditTopic,
@@ -32,6 +35,7 @@ import {
 } from '../core/state.js';
 import { createComposer } from './composer.js';
 import { $, clear, h, setText } from './dom.js';
+import { createEmojiPicker } from './emoji-picker.js';
 import { hydrateIcons, icon } from './icons.js';
 import { renderMessages } from './messages-view.js';
 import {
@@ -91,6 +95,33 @@ async function main() {
   });
   const { state } = client;
   const side = () => state.side;
+
+  // ---------------------------------------------------------------- emoji
+  // Recently used emoji (values only) in localStorage; custom emoji images
+  // as bearer-fetched blob: URLs, revoked on sign-out.
+  const emojiRecents = createRecents({ storage: safeStorage() });
+  let openPicker = null;
+  const customEmoji = api
+    ? createCustomEmoji({
+        api,
+        createObjectURL: (blob) => URL.createObjectURL(blob),
+        revokeObjectURL: (u) => URL.revokeObjectURL(u),
+        onChange: () => {
+          openPicker?.refresh();
+          composer?.refresh();
+          threadComposer?.refresh();
+          schedule();
+        },
+      })
+    : null;
+  const emojiOn = () => Boolean(customEmoji && features.enabled && side().status === 'ok');
+  /** The registry for rendering, once its list is known. */
+  const emojiView = () => (customEmoji && customEmoji.loaded ? customEmoji : null);
+  const composerEmoji = {
+    search: (q) => searchEmoji(q, { custom: emojiView() ? customEmoji.names() : [], limit: 8 }),
+    imageFor: (name) => (emojiView() ? customEmoji.url(name) : null),
+    used: (value) => emojiRecents.add(value),
+  };
 
   // ---------------------------------------------------------------- view state
   const ui = {
@@ -341,6 +372,7 @@ async function main() {
     ui.convFrom = null;
     features.setVisible(conversationSeen());
     features.signOut();
+    customEmoji?.reset();
   });
   // Revoke the sidecar token when the page goes away (reload, close).
   window.addEventListener('pagehide', () => features.pageHide());
@@ -707,6 +739,7 @@ async function main() {
     pop.hidden = true;
     clear(pop);
     popAnchor = null;
+    openPicker = null;
   }
   function openPopover(anchor, content) {
     pop.replaceChildren(content);
@@ -751,30 +784,72 @@ async function main() {
     );
   }
 
+  /**
+   * Open the emoji picker in the popover. `quick` (optional) goes above it
+   * (the reaction picker's common reactions).
+   */
+  function openEmojiPicker(anchor, onPick, { forReaction = false, label = 'Emoji', quick = null } = {}) {
+    if (emojiOn()) customEmoji.refresh().catch(() => {}); // pick up others' new emoji
+    const picker = createEmojiPicker({
+      onPick,
+      recents: emojiRecents,
+      custom: emojiOn() ? customEmoji : null,
+      forReaction,
+      selfAccount: state.self.account,
+      label,
+    });
+    const content = quick
+      ? h('div', { class: 'reaction-picker with-emoji', dataset: { testid: 'reaction-picker' } }, quick, picker.el)
+      : picker.el;
+    openPopover(anchor, content);
+    openPicker = picker;
+    picker.focus();
+  }
+
   function openReactionPicker(conv, msg, anchor) {
-    const box = h(
+    const react = (value) => {
+      closePopover();
+      features.toggleReaction(conv.name, msg, value);
+    };
+    const quick = h(
       'div',
-      { class: 'reaction-picker', role: 'menu', 'aria-label': 'Add reaction', dataset: { testid: 'reaction-picker' } },
+      { class: 'reaction-quick', role: 'group', 'aria-label': 'Common reactions' },
       COMMON_REACTIONS.map((emoji) =>
         h(
           'button',
           {
             type: 'button',
-            role: 'menuitem',
             class: 'reaction-option',
             title: `React with ${emoji}`,
             'aria-label': `React with ${emoji}`,
             dataset: { testid: 'reaction-option', emoji },
             onclick: () => {
-              closePopover();
-              features.toggleReaction(conv.name, msg, emoji);
+              emojiRecents.add(emoji);
+              react(emoji);
             },
           },
           emoji,
         ),
       ),
     );
-    openPopover(anchor, box);
+    openEmojiPicker(anchor, react, { forReaction: true, label: 'Add reaction', quick });
+  }
+
+  function composerEmojiButton(button, target) {
+    button.addEventListener('click', () => {
+      if (!pop.hidden && popAnchor === button) {
+        closePopover();
+        return;
+      }
+      openEmojiPicker(
+        button,
+        (value) => {
+          closePopover();
+          target().insert(value);
+        },
+        { label: 'Insert emoji' },
+      );
+    });
   }
 
   /** Run a message action by id (from the More menu or the action sheet). */
@@ -1062,6 +1137,16 @@ async function main() {
       .filter((n) => casefold(n) !== self);
   }
 
+  // Outbound `+typing`: one notifier per composer, best effort (no toasts).
+  const typingTimers = {
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (id) => clearTimeout(id),
+  };
+  const sendTyping = (target, status, opts) => client.sendTyping(target, status, opts);
+  const mainTyping = createTypingNotifier({ send: sendTyping, timers: typingTimers, now: () => Date.now() });
+  const threadTyping = createTypingNotifier({ send: sendTyping, timers: typingTimers, now: () => Date.now() });
+  let threadTypingRoot = null;
+
   const composer = createComposer({
     form: $('composer'),
     input: $('composer-input'),
@@ -1072,6 +1157,16 @@ async function main() {
       if (!conv) return false;
       return client.sendMessage(conv.name, text) > 0;
     },
+    onInput: (text) => mainTyping.update(activeConversation(state)?.name || null, null, text),
+    toolbar: $('composer-toolbar'),
+    emoji: composerEmoji,
+    onCommand: (parsed) =>
+      runSlash(parsed, {
+        client,
+        conversation: activeConversation(state),
+        leave: () => leaveActive(),
+      }),
+    errorEl: $('composer-error'),
   });
 
   const threadComposer = createComposer({
@@ -1080,7 +1175,27 @@ async function main() {
     list: $('thread-mentions'),
     getCandidates: candidates,
     onSend: (text) => features.replyInThread(text) > 0,
+    onInput: (text) => {
+      const t = side().thread;
+      const conv = t && state.conversations.get(t.key);
+      threadTyping.update(conv ? conv.name : null, t ? t.root : null, text);
+    },
+    toolbar: $('thread-toolbar'),
+    emoji: composerEmoji,
+    onCommand: (parsed) => {
+      const t = side().thread;
+      const conv = t ? state.conversations.get(t.key) || null : null;
+      return runSlash(parsed, {
+        client,
+        conversation: conv,
+        replyTo: t ? t.root : null,
+        leave: (c) => (c === activeConversation(state) ? leaveActive() : client.leave(c.name)),
+      });
+    },
+    errorEl: $('thread-composer-error'),
   });
+  composerEmojiButton($('composer-emoji'), () => composer);
+  composerEmojiButton($('thread-emoji'), () => threadComposer);
 
   // Mentions: flag the tab title when hidden.
   client.subscribe((_s, ev) => {
@@ -1467,7 +1582,7 @@ async function main() {
     const sig = [
       conv.key, conv.log.rev, state.self.nick, conv.log.loadingOlder, canOlder, hl?.seq, editingId,
       JSON.stringify(conv.divider), side().blobRev, features.threadsOn(), ctx?.anchor, ui.toolsFor, side().status,
-      client.isReady(), features.title(conv),
+      client.isReady(), features.title(conv), customEmoji?.rev,
     ].join('|');
     if (sig === ui.renderedSig) return;
     const same = ui.renderedKey === conv.key;
@@ -1494,6 +1609,7 @@ async function main() {
       editingId,
       editor: editingId ? ui.editor : null,
       toolsFor: ui.toolsFor,
+      customEmoji: emojiView(),
     });
     if ((editorFocused || ui.focusEditor) && editingId && ui.editorInput) {
       ui.focusEditor = false;
@@ -1535,6 +1651,13 @@ async function main() {
     const panel = $('thread-panel');
     panel.hidden = !show;
     app.classList.toggle('thread-open', show);
+    const typingRoot = show ? `${t.key}|${t.root}` : null;
+    if (typingRoot !== threadTypingRoot) {
+      // Thread closed or switched: tell the old thread we stopped typing.
+      threadTypingRoot = typingRoot;
+      threadTyping.stop();
+    }
+    setText($('thread-typing'), show ? typingText(typersFor(state.typing, conv.key, t.root, Date.now())) : '');
     if (!show) {
       ui.threadSig = null;
       return false;
@@ -1547,7 +1670,7 @@ async function main() {
     const editingId = editorFor(conv, 'thread');
     const sig = [
       t.root, conv.log.rev, t.loading, t.error, hl?.seq, editingId, side().blobRev, ui.toolsFor, state.self.nick,
-      client.isReady(), side().status,
+      client.isReady(), side().status, customEmoji?.rev,
     ].join('|');
     threadComposer.setEnabled(client.isReady() && Boolean(root) && !root.deleted);
     if (sig === ui.threadSig) return true;
@@ -1573,6 +1696,7 @@ async function main() {
       editingId,
       editor: editingId ? ui.editor : null,
       toolsFor: ui.toolsFor,
+      customEmoji: emojiView(),
     });
     if (root) {
       const rootEl = tlist.querySelector(`[data-msgid="${CSS.escape(root.msgid)}"]`);
@@ -1791,6 +1915,8 @@ async function main() {
     $('login').hidden = signedIn;
     app.hidden = !signedIn;
     if (!signedIn) {
+      // Signed out by any path: drop custom emoji and revoke their blob URLs.
+      if (customEmoji && (customEmoji.loaded || customEmoji.size)) customEmoji.reset();
       ui.renderedKey = null;
       ui.renderedSig = null;
       ui.threadSig = null;
@@ -1802,11 +1928,13 @@ async function main() {
       renderToasts();
       return;
     }
+    if (emojiOn()) customEmoji.ensureLoaded();
     const conv = activeConversation(state);
     if (state.activeKey !== lastActiveKey) {
       // Switching conversations ends an edit and any open toolbar.
       lastActiveKey = state.activeKey;
       ui.toolsFor = null;
+      mainTyping.stop();
       if (ui.editing && ui.editing.key !== state.activeKey) {
         ui.editing = null;
         ui.editor = null;
@@ -1823,6 +1951,7 @@ async function main() {
     renderMembers(conv, threadShown);
     renderInvites();
     renderStatus();
+    setText($('typing-status'), conv ? typingText(typersFor(state.typing, conv.key, null, Date.now())) : '');
     if (ui.view === 'conversation' && convVisible()) renderConversation(conv);
     else if (!convVisible()) {
       // Hidden behind the list: draw (and scroll) afresh when the sheet opens.
