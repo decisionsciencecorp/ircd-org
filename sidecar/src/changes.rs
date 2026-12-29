@@ -13,7 +13,7 @@
 //!   conversation *when the hint is read* ([`Conv::visible_to`]).
 //! - Writers do not call [`publish`] themselves: [`hook`] is a route layer
 //!   that publishes after every successful mutating route listed in
-//!   [`RULES`]; ingest publishes membership, operator, and archive changes;
+//!   [`RULES`]; ingest publishes membership, operator, archive, and rename changes;
 //!   the scheduled-send worker publishes delivery outcomes, and the reminder
 //!   worker publishes firings, and the link preview worker publishes
 //!   `previews` when a message's previews are ready. [`publish`] is the
@@ -22,13 +22,13 @@
 //!   answer; [`Hub::close`] ends every wait so shutdown is not held up.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{MatchedPath, Query, Request, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, Method};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -36,7 +36,7 @@ use axum::{Json, Router};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::api::{caller, with_db, ApiError, ApiResult, Shared};
 use crate::store::{self, Conv};
@@ -71,6 +71,9 @@ pub mod topic {
     pub const PINS: &str = "pins";
     /// A channel's description, archive state, members, or operators.
     pub const CHANNEL_META: &str = "channel-meta";
+    /// A channel was renamed (`conv` is its new name): refetch everything
+    /// keyed by the channel.
+    pub const CHANNEL_RENAME: &str = "channel-rename";
     /// A group DM's name or members.
     pub const GROUP_DMS: &str = "group-dms";
     /// User groups (everybody).
@@ -108,6 +111,7 @@ pub const TOPICS: &[&str] = &[
     topic::BOOKMARKS,
     topic::PINS,
     topic::CHANNEL_META,
+    topic::CHANNEL_RENAME,
     topic::GROUP_DMS,
     topic::GROUPS,
     topic::EMOJI,
@@ -171,7 +175,8 @@ pub struct Hub {
     log: Mutex<Log>,
     tx: watch::Sender<u64>,
     closed: AtomicBool,
-    waiters: Mutex<HashMap<String, usize>>,
+    waiters: Mutex<HashMap<String, Vec<Waiter>>>,
+    next_waiter: AtomicU64,
 }
 
 impl Default for Hub {
@@ -206,6 +211,7 @@ impl Hub {
             tx,
             closed: AtomicBool::new(false),
             waiters: Mutex::new(HashMap::new()),
+            next_waiter: AtomicU64::new(0),
         }
     }
 
@@ -280,16 +286,33 @@ impl Hub {
         }
     }
 
-    /// Take one of `account`'s waiting slots, or `None` when all are in use.
-    fn enter(&self, account: &str) -> Option<Slot<'_>> {
+    /// Take one of `account`'s waiting slots. A proxy may keep an abandoned
+    /// poll open (a reloaded page, a tab hidden and shown again), so the
+    /// newest poll always gets in: an earlier poll of the same client, or
+    /// else the oldest one when all slots are in use, ends early.
+    fn enter(&self, account: &str, client: Option<&str>) -> Slot<'_> {
         let key = account.to_ascii_lowercase();
         let mut w = lock(&self.waiters);
-        let n = w.entry(key.clone()).or_insert(0);
-        if *n >= MAX_WAITERS_PER_ACCOUNT {
-            return None;
+        let list = w.entry(key.clone()).or_default();
+        if client.is_some() {
+            list.retain(|x| x.client.as_deref() != client);
         }
-        *n += 1;
-        Some(Slot { hub: self, key })
+        while list.len() >= MAX_WAITERS_PER_ACCOUNT {
+            list.remove(0);
+        }
+        let id = self.next_waiter.fetch_add(1, Ordering::SeqCst);
+        let (tx, evicted) = oneshot::channel();
+        list.push(Waiter {
+            id,
+            client: client.map(str::to_string),
+            _evict: tx,
+        });
+        Slot {
+            hub: self,
+            key,
+            id,
+            evicted,
+        }
     }
 
     /// `(topic, scope)` of every change after `since` (tests).
@@ -305,23 +328,31 @@ impl Hub {
     fn waiting(&self, account: &str) -> usize {
         lock(&self.waiters)
             .get(&account.to_ascii_lowercase())
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, Vec::len)
     }
+}
+
+/// One waiting slot; dropping `_evict` ends that poll early.
+struct Waiter {
+    id: u64,
+    client: Option<String>,
+    _evict: oneshot::Sender<()>,
 }
 
 /// A waiting long poll; dropping it (answered or cancelled) frees the slot.
 struct Slot<'a> {
     hub: &'a Hub,
     key: String,
+    id: u64,
+    evicted: oneshot::Receiver<()>,
 }
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
         let mut w = lock(&self.hub.waiters);
-        if let Some(n) = w.get_mut(&self.key) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
+        if let Some(list) = w.get_mut(&self.key) {
+            list.retain(|x| x.id != self.id);
+            if list.is_empty() {
                 w.remove(&self.key);
             }
         }
@@ -470,10 +501,7 @@ async fn changes_route(
     let Some(mut since) = hub.parse_cursor(&raw) else {
         return Ok(reset_body(hub));
     };
-    let _slot = hub.enter(&me).ok_or(ApiError::new(
-        StatusCode::TOO_MANY_REQUESTS,
-        "too many waiting change requests for this account",
-    ))?;
+    let mut slot = (wait > 0).then(|| hub.enter(&me, client.as_deref()));
     // Subscribed before reading, so a change published in between still wakes us.
     let mut rx = hub.tx.subscribe();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
@@ -499,13 +527,18 @@ async fn changes_route(
             ));
         }
         since = head;
-        if wait == 0 || hub.is_closed() {
+        let Some(slot) = slot.as_mut().filter(|_| !hub.is_closed()) else {
             break;
-        }
-        match tokio::time::timeout_at(deadline, rx.changed()).await {
-            Ok(Ok(())) => {}
-            // Timed out, or the hub is gone.
-            Ok(Err(_)) | Err(_) => break,
+        };
+        tokio::select! {
+            got = tokio::time::timeout_at(deadline, rx.changed()) => {
+                // Timed out, or the hub is gone.
+                if !matches!(got, Ok(Ok(()))) {
+                    break;
+                }
+            }
+            // Replaced by a newer poll of this account.
+            _ = &mut slot.evicted => break,
         }
     }
     Ok(Json(
@@ -764,6 +797,7 @@ mod tests {
     use super::*;
     use crate::testutil::{rec, Fx};
     use axum::http::header::AUTHORIZATION;
+    use axum::http::StatusCode;
 
     fn hints(v: &Value) -> Vec<Value> {
         v["changes"].as_array().cloned().unwrap_or_default()
@@ -846,13 +880,25 @@ mod tests {
     #[test]
     fn waiter_slots() {
         let hub = Hub::new();
-        let slots: Vec<_> = (0..MAX_WAITERS_PER_ACCOUNT)
-            .map(|_| hub.enter("Bob").unwrap())
+        let mut slots: Vec<_> = (0..MAX_WAITERS_PER_ACCOUNT)
+            .map(|_| hub.enter("Bob", None))
             .collect();
-        assert!(hub.enter("bob").is_none());
-        assert!(hub.enter("alice").is_some(), "per account");
+        assert!(hub.enter("alice", None).evicted.try_recv().is_err(), "per account");
+        assert_eq!(hub.waiting("bob"), MAX_WAITERS_PER_ACCOUNT);
+        // Full: the newest gets in and the oldest ends.
+        let newest = hub.enter("bob", Some("tab-a"));
+        assert_eq!(hub.waiting("bob"), MAX_WAITERS_PER_ACCOUNT);
+        assert_eq!(slots[0].evicted.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert_eq!(slots[1].evicted.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        // The same client replaces only its own earlier poll.
+        let mut newest = newest;
+        let again = hub.enter("bob", Some("tab-a"));
+        assert_eq!(newest.evicted.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert_eq!(slots[1].evicted.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        drop(newest);
         assert_eq!(hub.waiting("bob"), MAX_WAITERS_PER_ACCOUNT);
         drop(slots);
+        drop(again);
         assert_eq!(hub.waiting("bob"), 0);
         assert!(lock(&hub.waiters).is_empty());
     }
@@ -888,7 +934,7 @@ mod tests {
         assert!(parse_wait(Some("-1")).is_err());
         assert_eq!(rule_for("PUT", "/v1/pins/{msgid}").unwrap().topic, topic::PINS);
         assert!(rule_for("GET", "/v1/pins/{msgid}").is_none());
-        assert_eq!(TOPICS.len(), 19);
+        assert_eq!(TOPICS.len(), 20);
     }
 
     /// Every mutating route in docs/API.md publishes or is listed as untracked.
@@ -1189,18 +1235,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn waiters_are_bounded_per_account() {
+    async fn a_newer_poll_ends_an_abandoned_one() {
         let fx = Fx::new();
         let bob = fx.login("bob").await;
         let c = cursor(&fx, &bob).await;
-        let held: Vec<_> = (0..MAX_WAITERS_PER_ACCOUNT)
-            .map(|_| fx.state.changes.enter("bob").unwrap())
-            .collect();
-        let (s, b) = fx.get(&format!("/v1/changes?since={c}&wait=1"), Some(&bob)).await;
-        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
-        drop(held);
-        let (s, _) = fx.get(&format!("/v1/changes?since={c}&wait=0"), Some(&bob)).await;
-        assert_eq!(s, StatusCode::OK);
+        let uri = format!("/v1/changes?since={c}&wait=20&client=tab-a");
+        let started = std::time::Instant::now();
+        let (got, _) = tokio::join!(fx.get(&uri, Some(&bob)), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // A poll that does not wait takes no slot.
+            let now = format!("/v1/changes?since={c}&wait=0&client=tab-a");
+            assert_eq!(fx.get(&now, Some(&bob)).await.0, StatusCode::OK);
+            assert_eq!(fx.state.changes.waiting("bob"), 1);
+            fx.state.changes.enter("bob", Some("tab-a")).id
+        });
+        assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+        assert_eq!(got.1["changes"], json!([]));
+        assert_eq!(got.1["cursor"], c.as_str());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(fx.state.changes.waiting("bob"), 0);
     }
 
     #[tokio::test]

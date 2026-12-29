@@ -1232,6 +1232,7 @@ where
 pub async fn process(conn: &Db, fetcher: &Fetcher, hub: &changes::Hub, msgid: String) -> Result<()> {
     let s = fetcher.settings().clone();
     let now = now_ms();
+    let id = msgid.clone();
     let Some(plan) = db(conn, move |c| plan_job(c, &msgid, &s, now)).await? else {
         return Ok(());
     };
@@ -1240,7 +1241,13 @@ pub async fn process(conn: &Db, fetcher: &Fetcher, hub: &changes::Hub, msgid: St
         let key = url.to_string();
         db(conn, move |c| store_result(c, &key, got.as_ref(), now_ms())).await?;
     }
-    hub.publish(changes::topic::PREVIEWS, Scope::Conv(plan.conv));
+    // A channel renamed during the fetch moved the message: publish for
+    // where it is now, so its members hear about it.
+    let now_conv = db(conn, move |c| {
+        Ok(store::message_conv(c, &id)?.and_then(|k| Conv::from_key(&k)))
+    })
+    .await?;
+    hub.publish(changes::topic::PREVIEWS, Scope::Conv(now_conv.unwrap_or(plan.conv)));
     Ok(())
 }
 

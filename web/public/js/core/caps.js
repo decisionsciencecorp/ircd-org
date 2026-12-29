@@ -3,7 +3,8 @@
 /**
  * Caps this client knows how to use. echo-message is optional (may NAK / be
  * absent). draft/multiline (ircd org mode) needs batch too; it is last so
- * the request is unchanged on servers that do not offer it.
+ * the request is unchanged on servers that do not offer it. draft/channel-rename
+ * (org mode) turns a rename into one RENAME line instead of PART + JOIN.
  */
 export const WANTED_CAPS = [
   'sasl',
@@ -15,6 +16,7 @@ export const WANTED_CAPS = [
   'draft/chathistory',
   'echo-message',
   'draft/multiline',
+  'draft/channel-rename',
 ];
 
 /** Parse a CAP LS / ACK value list into Map(name -> value|''). */

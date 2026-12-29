@@ -87,12 +87,14 @@ async fn page(
         check_msgid(b)?;
     }
     let top_level = truthy(q.top_level.as_deref());
-    let label = conv.label(&me);
-    let page = with_db(&st, move |c| {
+    let (label, page) = with_db(&st, move |c| {
+        // An earlier name of a renamed channel (an old link) means the channel.
+        let conv = crate::renames::resolve(c, conv)?;
         if !conv.visible_to(c, &me)? {
             return Ok(None);
         }
-        store::conv_page(c, &conv, &me, before.as_deref(), limit, top_level)
+        let label = conv.label(&me);
+        Ok(store::conv_page(c, &conv, &me, before.as_deref(), limit, top_level)?.map(|p| (label, p)))
     })
     .await?
     .ok_or_else(ApiError::not_found)?;

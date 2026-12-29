@@ -1757,6 +1757,7 @@ async function main() {
   function settingsStep(step) {
     $('settings-main').hidden = step !== 'main';
     $('archive-step').hidden = step !== 'archive';
+    $('chan-rename-step').hidden = step !== 'rename';
   }
 
   /** Who may edit what right now (op status can change while the dialog is open). */
@@ -1780,6 +1781,8 @@ async function main() {
     const canArchive = op && mod.canArchive();
     $('settings-archive').hidden = !(canArchive && !archived);
     $('settings-unarchive').hidden = !(canArchive && archived);
+    // Rename: operators, not group messages or archived channels (core/rename.js).
+    $('settings-rename').hidden = !features.canRename(conv).ok;
     $('settings-save').hidden = !(topicEditable || (op && descOn));
   }
 
@@ -1847,6 +1850,72 @@ async function main() {
     settingsStep('archive');
     ok.focus();
   }
+  // A channel was renamed (by anyone, or a JOIN redirect for a remembered
+  // name): the client state is already rekeyed (core/rename.js); move what
+  // this file keys by conversation so the open channel, its composer draft,
+  // an edit in progress, and the settings dialog carry over.
+  client.subscribe((_s, ev) => {
+    if (ev.type !== 'renamed') return;
+    const from = casefold(ev.from);
+    const to = casefold(ev.to);
+    const move = (k) => (k === from ? to : k);
+    ui.draftKey = move(ui.draftKey);
+    if (ui.threadDraftKey && ui.threadDraftKey.startsWith(`${from}\u001f`)) {
+      ui.threadDraftKey = `${to}${ui.threadDraftKey.slice(from.length)}`;
+    }
+    ui.renderedKey = move(ui.renderedKey);
+    if (lastActiveKey === from) lastActiveKey = to;
+    if (ui.editing && ui.editing.key === from) ui.editing = { ...ui.editing, key: to };
+    visits.rename(from, to);
+    if (settingsFor === from) {
+      settingsFor = to;
+      setText($('settings-title'), `${ev.to} settings`);
+    }
+    // A link to the old name in the address bar now names the new one.
+    const link = parsePermalink(window.location.hash);
+    if (link && !link.malformed && casefold(link.conv || '') === from) {
+      window.history.replaceState(window.history.state, '', withoutHash(window.location));
+    }
+    schedule();
+  });
+
+  function renameError(text) {
+    setText($('chan-rename-error'), text || '');
+    $('chan-rename-error').hidden = !text;
+  }
+  $('settings-rename').addEventListener('click', () => {
+    const conv = settingsConv();
+    if (!conv) return;
+    const input = $('chan-rename-input');
+    input.value = conv.name;
+    renameError('');
+    settingsStep('rename');
+    input.focus();
+    input.select();
+  });
+  $('chan-rename-cancel').addEventListener('click', () => {
+    settingsStep('main');
+    renderSettingsControls();
+  });
+  function submitRename() {
+    const conv = settingsConv();
+    if (!conv) return;
+    const res = features.renameChannel(conv, $('chan-rename-input').value);
+    if (!res.ok) {
+      renameError(res.error);
+      return;
+    }
+    // The channel follows when the server echoes RENAME; refusals are toasts.
+    settingsDialog.close();
+  }
+  $('chan-rename-confirm').addEventListener('click', submitRename);
+  $('chan-rename-input').addEventListener('input', () => renameError(''));
+  $('chan-rename-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitRename();
+    }
+  });
   $('settings-archive').addEventListener('click', () => askArchive(true));
   $('settings-unarchive').addEventListener('click', () => askArchive(false));
   $('archive-cancel').addEventListener('click', () => {
@@ -2633,6 +2702,7 @@ async function main() {
         notify: features,
         profiles: slashProfiles,
         reminders: slashReminders,
+        rename: features,
       }),
     errorEl: $('composer-error'),
   });
@@ -2681,6 +2751,7 @@ async function main() {
         notify: features,
         profiles: slashProfiles,
         reminders: slashReminders,
+        rename: features,
       });
     },
     errorEl: $('thread-composer-error'),

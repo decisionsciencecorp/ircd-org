@@ -180,6 +180,7 @@ fn visible_convs(conn: &Connection, me_key: &str) -> Result<Vec<Conv>> {
 }
 
 /// Every channel `me` belongs to (by name), then every DM (newest first).
+/// The route passes a read transaction so every count is from one snapshot.
 pub fn list(conn: &Connection, me: &str) -> Result<Vec<ConvUnread>> {
     let me_key = me.to_ascii_lowercase();
     let convs = visible_convs(conn, &me_key)?;
@@ -334,7 +335,11 @@ async fn get_feed(
         MAX_FEED_PER_CONV,
     )?;
     let include_muted = crate::messages::truthy(q.include_muted.as_deref());
-    let convs = with_db(&st, move |c| feed(c, &me, include_muted, per_conv)).await?;
+    let convs = with_db(&st, move |c| {
+        let tx = c.unchecked_transaction()?;
+        feed(&tx, &me, include_muted, per_conv)
+    })
+    .await?;
     let unread: i64 = convs.iter().map(|c| c.summary.unread).sum();
     let mentions: i64 = convs.iter().map(|c| c.summary.mentions).sum();
     Ok(Json(json!({
@@ -358,7 +363,10 @@ struct MarkBody {
 
 async fn get_unread(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let me = caller(&st, &headers)?;
-    let convs = with_db(&st, move |c| list(c, &me)).await?;
+    let convs = with_db(&st, move |c| {
+        let tx = c.unchecked_transaction()?;
+        list(&tx, &me)
+    }).await?;
     Ok(Json(json!({ "conversations": convs })))
 }
 

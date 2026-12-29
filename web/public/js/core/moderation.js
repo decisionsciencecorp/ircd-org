@@ -26,6 +26,7 @@
 import { errorText } from './api.js';
 import { casefold, isChannelName } from './irc.js';
 import { isGroupDmName } from './meta.js';
+import { rekeyMap } from './rename.js';
 import { canEditTopic, getConversation, isOp, isSelf, memberList } from './state.js';
 
 /** Longest description the sidecar keeps, in characters. */
@@ -413,6 +414,19 @@ export function createModeration({
     loadDetails,
     loadMembers,
     scheduleDetails,
+
+    /** A channel was renamed: its cached details and members move to the new key. */
+    rekey(fromKey, toKey, toName) {
+      if (!fromKey || !toKey || fromKey === toKey) return;
+      if (rekeyMap(details, fromKey, toKey)) {
+        const d = details.get(toKey);
+        if (d && typeof d === 'object') details.set(toKey, { ...d, name: toName });
+      }
+      rekeyMap(members, fromKey, toKey);
+      rekeyMap(gone, fromKey, toKey);
+      if (watched === fromKey) watched = toKey;
+      changed();
+    },
 
     /** Reconcile poll: details, and the members the panel shows. */
     refresh() {

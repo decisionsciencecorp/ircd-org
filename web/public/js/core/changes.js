@@ -32,6 +32,7 @@ export const TOPICS = Object.freeze([
   'bookmarks',
   'pins',
   'channel-meta',
+  'channel-rename',
   'group-dms',
   'groups',
   'emoji',

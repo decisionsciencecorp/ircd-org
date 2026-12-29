@@ -185,6 +185,8 @@ export async function openPermalink(link, deps) {
 async function openTarget(link, deps) {
   const fail = (reason = 'error') => ({ ok: false, reason });
   if (!link || link.malformed) return fail();
+  // A link to a channel's earlier name opens the channel as it is called now.
+  if (deps.resolveAlias && link.conv) link = { ...link, conv: deps.resolveAlias(link.conv) || link.conv };
   const target = link.msgid || link.root;
 
   if (!target) {
@@ -256,6 +258,7 @@ export function permalinkDeps({ features, client, openThread, timers = globalThi
       const want = casefold(nick);
       return people.some((p) => casefold(p) === want);
     },
+    resolveAlias: (label) => (typeof features.resolveChannel === 'function' ? features.resolveChannel(label) : label),
     openConversation: (label) => features.openConversation(label),
     jumpTo: (label, msgid, opts) => features.jumpTo(label, msgid, opts),
     openThread(label, root) {

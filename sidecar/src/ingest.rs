@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use crate::activity::{self, Event};
 use crate::edits::{self, DELETE_TAG, EDIT_TAG};
 use crate::store::{self, Conv, NewMessage};
-use crate::{changes, channel_meta, files, ops, push, quotes, threads, unread};
+use crate::{changes, channel_meta, files, ops, push, quotes, renames, threads, unread};
 
 /// Most bytes read from the log per poll. A record is far smaller.
 pub const MAX_CHUNK: usize = 4 * 1024 * 1024;
@@ -80,6 +80,8 @@ pub enum Applied {
     OpChanged,
     /// `ARCHIVE` / `UNARCHIVE` set or cleared a channel's archive state.
     Archived,
+    /// `RENAME` moved a channel to its new name (`renames`).
+    Renamed,
     Duplicate,
     /// Valid record the sidecar does not keep (typing, unauthenticated DM,
     /// orphan or cross-conversation reaction, reaction over the limits,
@@ -125,13 +127,20 @@ pub fn apply_line(conn: &Connection, line: &[u8]) -> Result<Applied> {
     if obj.get("v").and_then(Value::as_u64) != Some(1) {
         return Ok(Applied::UnknownVersion);
     }
-    let rec: Record = match serde_json::from_value(value) {
+    let mut rec: Record = match serde_json::from_value(value) {
         Ok(r) => r,
         Err(_) => return Ok(Applied::Malformed),
     };
     let account = non_empty(rec.account.clone());
     let target_account = non_empty(rec.target_account.clone());
     let command = rec.command.to_ascii_uppercase();
+    // An earlier name of a renamed channel means the channel (a message
+    // accepted just before a rename can be logged after its RENAME record).
+    if command != "RENAME" && is_channel(&rec.target) {
+        if let Some(now) = renames::route_target(conn, &rec.target)? {
+            rec.target = now;
+        }
+    }
     match command.as_str() {
         "JOIN" | "PART" | "KICK" => {
             let Some(account) = account else {
@@ -189,6 +198,21 @@ pub fn apply_line(conn: &Connection, line: &[u8]) -> Result<Applied> {
                 channel_meta::on_unarchive(conn, &rec.target)?;
             }
             Ok(Applied::Archived)
+        }
+        // Org-mode rename records (section 4.4): `target` is now called
+        // `text`. Not a membership change; `account` is the operator.
+        "RENAME" => {
+            if !is_channel(&rec.target) || !is_channel(&rec.text) {
+                return Ok(Applied::Dropped);
+            }
+            if !rec.msgid.is_empty() && !store::mark_seen(conn, &rec.msgid)? {
+                return Ok(Applied::Duplicate);
+            }
+            if renames::on_rename(conn, &rec.target, &rec.text, account.as_deref(), &rec.ts)? {
+                Ok(Applied::Renamed)
+            } else {
+                Ok(Applied::Dropped)
+            }
         }
         "PRIVMSG" | "NOTICE" => apply_message(
             conn,
@@ -398,16 +422,31 @@ pub struct Poll {
     pub more: bool,
 }
 
-/// The channel of a record (for change hints).
+/// The channel of a record (for change hints), and a rename's new name.
 #[derive(Deserialize)]
 struct TargetOnly {
     target: String,
+    #[serde(default)]
+    text: String,
 }
 
 /// The change hint a record that `applied` makes, if any: membership,
 /// operator, and archive changes are `channel-meta` (and, for a group DM,
-/// `group-dms`) for that channel.
+/// `group-dms`) for that channel; a rename is `channel-rename` and
+/// `channel-meta` for the new name (its members, once committed).
 pub fn change_hints(applied: Applied, line: &[u8]) -> Vec<(&'static str, Conv)> {
+    if applied == Applied::Renamed {
+        return match serde_json::from_slice::<TargetOnly>(line) {
+            Ok(rec) if is_channel(&rec.text) => {
+                let conv = Conv::channel(&rec.text);
+                vec![
+                    (changes::topic::CHANNEL_RENAME, conv.clone()),
+                    (changes::topic::CHANNEL_META, conv),
+                ]
+            }
+            _ => Vec::new(),
+        };
+    }
     if !matches!(
         applied,
         Applied::Joined | Applied::Left | Applied::OpChanged | Applied::Archived

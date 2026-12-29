@@ -385,3 +385,31 @@ test('store: off, sidecar down, stale answers, and reset', async () => {
   t.store.reset();
   assert.equal(await t.store.refresh(), false);
 });
+
+test('store: a renamed channel keeps its list and drops answers for the old name', async () => {
+  const asked = [];
+  let release = null;
+  const list = { bookmarks: [{ id: 1, title: 'Doc', url: 'https://example.com/' }] };
+  const api = {
+    bookmarks: (conv) => {
+      asked.push(conv);
+      return release ? new Promise((res) => (release = () => res({ bookmarks: [] }))) : Promise.resolve(list);
+    },
+  };
+  const store = createBookmarks({ api });
+  assert.equal(store.rename('#general', '#lab', '#Lab'), false, 'nothing followed');
+  await store.open(LAB);
+  assert.equal(store.rename('#other', '#lab', '#Lab'), false);
+  release = true;
+  const stale = store.refresh();
+  await new Promise((res) => setImmediate(res));
+  assert.equal(store.rename('#general', '#lab', '#Lab'), true);
+  release();
+  release = null;
+  assert.equal(await stale, false);
+  assert.equal(store.key, '#lab');
+  assert.equal(store.view('#lab').items.length, 1);
+  await store.open({ key: '#lab', label: '#lab', name: '#Lab', channel: true });
+  assert.equal(asked.at(-1), '#lab');
+  assert.equal(store.items.length, 1);
+});

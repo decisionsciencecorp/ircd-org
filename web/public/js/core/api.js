@@ -408,6 +408,8 @@ export function createApi({
     channels: () => get('/v1/channels'),
     /** {channels: [{name, archived, archived_at, archived_by, description, is_op}]}; 404 on an older sidecar. */
     channelDetails: () => get('/v1/channels/details'),
+    /** Earlier names of the caller's channels: {renames: [{old, channel, renamed_at, renamed_by}]}. */
+    channelRenames: () => get('/v1/channels/renames'),
     /** Set (or with '' clear) a channel's description; channel operators only. Returns the detail object. */
     putChannelMeta: (channel, description) =>
       request('PUT', `/v1/channels/${seg(channel)}/meta`, { json: { description: String(description ?? '') } }),

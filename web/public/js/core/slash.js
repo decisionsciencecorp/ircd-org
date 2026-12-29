@@ -11,6 +11,7 @@ import { isGroupDmName } from './meta.js';
 import { DND_PRESETS } from './notify-prefs.js';
 import { parseStatusArgs } from './profiles.js';
 import { parseRemind } from './reminders.js';
+import { checkNewName, RENAME_TEXT } from './rename.js';
 import { isValidNick } from './text.js';
 
 /**
@@ -26,6 +27,7 @@ export const COMMANDS = Object.freeze([
   { name: 'topic', args: '<text>', description: 'Set the channel topic' },
   { name: 'invite', args: '<nick>', description: 'Invite someone to this channel' },
   { name: 'kick', args: '<nick> [reason]', description: 'Remove someone from this channel' },
+  { name: 'rename', args: '<new-name> [reason]', description: 'Rename this channel (operators)' },
   { name: 'leave', args: '', description: 'Leave this conversation' },
   { name: 'mute', args: '', description: 'Mute or unmute this conversation' },
   { name: 'dnd', args: '[30m|1h|2h|tomorrow|quiet|off]', description: 'Pause notifications (default 1h)' },
@@ -118,11 +120,13 @@ const done = { ok: true };
  *       profiles?: {isOk(), setStatus({emoji, text}), clearStatus(), openStatus()};
  *       its calls report their own errors,
  *       reminders?: {isOk(), add({text, at})}; add reports its own result,
+ *       rename?: {renameChannel(conv, name, reason) -> {ok, error?}} (the
+ *       features object: operator, archived and cap checks),
  *       now?: () => ms}
  * -> {ok: true} | {ok: false, error}
  * Never sends a chat message for an unknown or pending command.
  */
-export function runSlash(parsed, { client, conversation = null, replyTo = null, leave = null, notify = null, profiles = null, reminders = null, now = Date.now } = {}) {
+export function runSlash(parsed, { client, conversation = null, replyTo = null, leave = null, notify = null, profiles = null, reminders = null, rename = null, now = Date.now } = {}) {
   if (!parsed || parsed.escaped !== undefined) return fail(SLASH_ERRORS.empty);
   const { name, args } = parsed;
   if (!name) return fail(SLASH_ERRORS.empty);
@@ -176,6 +180,22 @@ export function runSlash(parsed, { client, conversation = null, replyTo = null, 
       if (!ready()) return fail(SLASH_ERRORS.notConnected);
       client.setTopic(conv.name, args);
       return done;
+    }
+
+    case 'rename': {
+      if (conv && conv.type === 'channel' && isGroupDmName(conv.name)) return fail(RENAME_TEXT.groupDm);
+      const err = channel();
+      if (err) return fail(err);
+      const [word, reason] = splitWord(args);
+      if (!word) return fail(SLASH_ERRORS.usage(cmd));
+      if (!ready()) return fail(SLASH_ERRORS.notConnected);
+      if (rename && typeof rename.renameChannel === 'function') {
+        const res = rename.renameChannel(conv, word, reason);
+        return res && res.ok ? done : fail((res && res.error) || SLASH_ERRORS.failed(cmd.name));
+      }
+      const checked = checkNewName(conv.name, word);
+      if (!checked.ok) return fail(checked.error);
+      return typeof client.rename === 'function' && client.rename(conv.name, checked.name, reason) ? done : fail(SLASH_ERRORS.failed(cmd.name));
     }
 
     case 'invite': {

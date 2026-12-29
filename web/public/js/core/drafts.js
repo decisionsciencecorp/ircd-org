@@ -176,6 +176,30 @@ export function createDraftStore({ storage = null, now = () => Date.now() } = {}
         .map((e) => ({ ...e, key: draftKey(e.conv, e.replyTo) }));
     },
 
+    /**
+     * A channel was renamed: its drafts (the composer and every thread
+     * reply) move from conversation label `from` to `to`, keeping their
+     * sync state (the sidecar moves its copy when it ingests the rename).
+     * A draft already under the new label is kept only if newer. Returns
+     * [[oldKey, newKey], ...].
+     */
+    rename(from, to) {
+      const f = casefold(String(from || ''));
+      const t = casefold(String(to || ''));
+      const moved = [];
+      if (!f || !t || f === t) return moved;
+      for (const [k, e] of [...map]) {
+        if (e.conv !== f) continue;
+        map.delete(k);
+        const nk = draftKey(t, e.replyTo);
+        const there = map.get(nk);
+        if (!there || there.ts < e.ts) map.set(nk, { ...e, conv: t });
+        moved.push([k, nk]);
+      }
+      if (moved.length) persist();
+      return moved;
+    },
+
     /** Drop everything already on the sidecar (sign-out); unsynced edits stay for next time. */
     forgetSynced() {
       for (const [k, e] of [...map]) if (!e.dirty) map.delete(k);

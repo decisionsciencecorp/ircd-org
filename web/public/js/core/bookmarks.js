@@ -199,6 +199,13 @@ export function createBookmarks({ api = null, isOk = () => true, ready = async (
       set({ target: { ...target }, items: [], status: 'loading' });
       return load();
     },
+    /** The followed channel was renamed: keep its list under the new name. */
+    rename(from, to, name) {
+      if (!cur || cur.target.key !== from) return false;
+      gen++; // an answer for the earlier name is dropped
+      patch({ target: { ...cur.target, key: to, label: to, name } });
+      return true;
+    },
     /** Reload the followed conversation quietly (the reconcile poll). */
     refresh() {
       return load();

@@ -58,7 +58,8 @@ test('groupChanges keeps known topics and their conversations', () => {
   const all = allChanges();
   assert.deepEqual([...all.keys()], [...TOPICS]);
   assert.ok([...all.values()].every((v) => v === null));
-  assert.equal(TOPICS.length, 19);
+  assert.equal(TOPICS.length, 20);
+  assert.ok(TOPICS.includes('channel-rename'));
   assert.ok(TOPICS.includes('previews'));
 });
 

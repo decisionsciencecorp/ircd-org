@@ -63,6 +63,7 @@ const SHELL = [
   '/js/core/profiles.js',
   '/js/core/push.js',
   '/js/core/reminders.js',
+  '/js/core/rename.js',
   '/js/core/sasl.js',
   '/js/core/scheduled.js',
   '/js/core/search.js',

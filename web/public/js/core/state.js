@@ -26,6 +26,7 @@ import {
   reconcileEcho,
 } from './messages.js';
 import { applyTyping, clearTyper, createTypers, pruneTypers } from './typing.js';
+import { renameState } from './rename.js';
 import { emptyFollow, noteFollow } from './notify-prefs.js';
 
 export function createState() {
@@ -261,6 +262,14 @@ export function reduce(state, action) {
         if (a.focus || !state.activeKey) state.activeKey = conv.key;
       }
       conv.members.set(casefold(a.nick), { nick: a.nick, op: conv.members.get(casefold(a.nick))?.op || false });
+      break;
+    }
+
+    case 'rename': {
+      // A channel renamed (RENAME, or a FAIL JOIN CHANNEL_RENAMED / 470
+      // redirect for a remembered one): rekey everything in place.
+      a.result = renameState(state, a.from, a.to);
+      if (a.result.conv && a.text) addSystem(a.result.conv.log, a.text, a.time);
       break;
     }
 

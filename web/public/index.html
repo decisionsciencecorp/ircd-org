@@ -562,10 +562,21 @@
         <p id="settings-error" class="login-error" data-testid="settings-error" role="alert" hidden></p>
         <div id="settings-admin" class="settings-admin" data-testid="settings-admin" hidden>
           <button id="settings-bans" type="button" class="btn btn-small" data-testid="settings-bans">Banned people</button>
+          <button id="settings-rename" type="button" class="btn btn-small" data-testid="settings-rename" hidden>Rename channel</button>
           <button id="settings-archive" type="button" class="btn btn-small btn-danger" data-testid="settings-archive" hidden>Archive channel</button>
           <button id="settings-unarchive" type="button" class="btn btn-small" data-testid="settings-unarchive" hidden>Unarchive channel</button>
         </div>
         <footer class="dialog-foot"><button id="settings-save" type="submit" class="btn btn-primary" data-testid="settings-save">Save</button></footer>
+      </div>
+      <div id="chan-rename-step" class="chan-rename-step" data-testid="chan-rename-step" hidden>
+        <label for="chan-rename-input">New name</label>
+        <input id="chan-rename-input" data-testid="chan-rename-input" maxlength="50" autocomplete="off" spellcheck="false" placeholder="#new-name">
+        <p class="muted dialog-hint">History, members, settings, and links move with the channel. Links to the old name keep working for members.</p>
+        <p id="chan-rename-error" class="login-error" data-testid="chan-rename-error" role="alert" hidden></p>
+        <footer class="dialog-foot">
+          <button id="chan-rename-cancel" type="button" class="btn" data-testid="chan-rename-cancel">Cancel</button>
+          <button id="chan-rename-confirm" type="button" class="btn btn-primary" data-testid="chan-rename-confirm">Rename</button>
+        </footer>
       </div>
       <div id="archive-step" class="archive-step" data-testid="archive-step" hidden>
         <p id="archive-message" data-testid="archive-message"></p>

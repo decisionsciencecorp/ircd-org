@@ -390,6 +390,11 @@ async fn search_handler(
         return Ok(Json(json!({ "results": [], "has_more": false })));
     }
     let found = with_db(&st, move |c| {
+        // `in:#old` of a renamed channel searches the channel.
+        let conv = match conv {
+            Some(conv) => Some(crate::renames::resolve(c, conv)?),
+            None => None,
+        };
         if let Some(conv) = &conv {
             if !conv.visible_to(c, &me)? {
                 return Ok(None);

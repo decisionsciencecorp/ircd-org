@@ -19,6 +19,8 @@
 //! client signed in with such a ticket. A long-poll change feed tells
 //! signed-in clients which shared data to refetch. Personal reminders fire
 //! from a background worker (held back by do-not-disturb and quiet hours).
+//! Channel renames (org-mode `RENAME` records) move every channel-keyed row
+//! to the new name and keep the old names as aliases.
 //! Link previews are fetched by another background worker behind an SSRF
 //! guard and served from the sidecar, so browsers never contact linked sites.
 //! It never writes to the event log and never reads dsc-ircd's own history
@@ -48,6 +50,7 @@ pub mod profiles;
 pub mod push;
 pub mod quotes;
 pub mod reminders;
+pub mod renames;
 pub mod saves;
 pub mod scheduled;
 pub mod search;

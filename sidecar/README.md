@@ -130,6 +130,10 @@ read at startup; restart the sidecar after changing accounts.
   read-only here too: uploads, file deletes, pins, bookmarks, and new
   scheduled messages answer `403 channel is archived`; reads keep working.
   Search applies visibility inside the SQL query.
+- A channel renamed on IRC (org-mode `RENAME` record) keeps everything:
+  ingest moves every channel-keyed row to the new name in one transaction,
+  and the old names stay aliases that resolve for the channel's current
+  members only (`GET /v1/channels/renames`, `in:#old`, old links).
 
 ### Event log rotation
 

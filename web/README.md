@@ -275,6 +275,16 @@ working. The client retries every 30 s.
   send, and typing are off. History, search, permalinks, Copy link, Forward
   to another conversation, and Save for later keep working. Everyone sees an
   archive or unarchive at once.
+- **Renaming a channel**: operators use **Rename channel** in Channel
+  settings, or `/rename <new-name> [reason]` (servers with
+  `draft/channel-rename`). Everyone in the channel follows at once: the open
+  conversation, its history, your draft, mutes, notification level,
+  bookmarks, pins, and sidebar section move to the new name, and the channel
+  shows "alice renamed #old to #new". Links and `in:#old` searches with the
+  old name still work for members, a remembered old name is joined under its
+  new one, and scheduled messages still go out. Group messages and archived
+  channels cannot be renamed; a name already taken and other refusals read
+  as plain sentences.
 - **Drafts & sent**: unsent composer text (main composer and each thread's
   reply box) is kept per conversation. It is written to `localStorage` at
   once, under a key per account (text only, never credentials), and sent to
@@ -415,6 +425,7 @@ as a separate message after a reload.
 | `public/js/core/files.js`, `search.js` | File helpers and blob-URL cache; search hints, `has:` filters, and safe highlighting |
 | `public/js/core/bookmarks.js` | Conversation bookmarks: URL and title rules, the open conversation's list, add and remove |
 | `public/js/core/moderation.js` | Kick, ban, and operator actions; channel settings and descriptions; archived channels; offline members |
+| `public/js/core/rename.js` | Channel rename: who may rename, name checks, plain-word refusals, rekeying client state, earlier-name aliases |
 | `public/js/core/mobile.js` | Mobile shell decisions: bottom nav, sheet stack, message actions, viewport box, connection banner |
 | `public/js/core/permalink.js` | Message links: hash routes, building and copying links, opening a link once signed in |
 | `public/js/core/switcher.js` | Quick switcher and shortcuts: candidates, fuzzy matching and ranking, recent visits, unread cycling, key mapping |

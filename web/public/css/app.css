@@ -926,8 +926,9 @@ button.view-item:hover, .view-item:hover { background: var(--hover); }
 .settings-main { display: flex; flex-direction: column; gap: 8px; }
 .settings-main .dialog-hint { margin: 0; }
 .settings-admin { display: flex; flex-wrap: wrap; gap: 8px; }
-.settings-admin[hidden], .archive-step[hidden], .settings-main[hidden] { display: none; }
-.archive-step { display: flex; flex-direction: column; gap: 10px; }
+.settings-admin[hidden], .archive-step[hidden], .chan-rename-step[hidden], .settings-main[hidden] { display: none; }
+.archive-step, .chan-rename-step { display: flex; flex-direction: column; gap: 10px; }
+.chan-rename-step input { width: 100%; min-width: 0; box-sizing: border-box; }
 .browse-archived { margin-top: 8px; }
 .browse-archived[hidden] { display: none; }
 .browse-archived-title { margin: 4px 0; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }

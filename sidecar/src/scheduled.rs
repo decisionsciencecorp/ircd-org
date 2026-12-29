@@ -1763,22 +1763,52 @@ async fn converse(
     put(link, "PING :dsc-sched-ready").await?;
     await_pong(link, "dsc-sched-ready").await?;
 
+    // The channel as the server names it now: a rename between the queue
+    // read and this JOIN redirects us (`470`, or `FAIL JOIN CHANNEL_RENAMED`
+    // with the capability), and the message goes to the new name.
+    let mut target = d.target.clone();
     if d.channel {
         // The sidecar already checked the author is a member account, so
         // this JOIN only puts the connection on the channel.
-        put(link, &format!("JOIN {}", d.target)).await?;
+        put(link, &format!("JOIN {target}")).await?;
+        let mut redirects = 0;
         loop {
             let m = next(link).await?;
             if m.command == "JOIN"
                 && m.nick().eq_ignore_ascii_case(&d.account)
-                && m.param(0).eq_ignore_ascii_case(&d.target)
+                && m.param(0).eq_ignore_ascii_case(&target)
             {
                 break;
             }
+            let renamed = match m.command.as_str() {
+                // 470 <nick> <old> <new>: the server joins us to <new> itself.
+                "470" if m.params.len() >= 3 => Some((m.param(2).to_string(), false)),
+                // FAIL JOIN CHANNEL_RENAMED <old> <new>: we join <new> ourselves.
+                "FAIL"
+                    if m.param(0).eq_ignore_ascii_case("JOIN")
+                        && m.param(1) == "CHANNEL_RENAMED"
+                        && m.params.len() >= 4 =>
+                {
+                    Some((m.param(3).to_string(), true))
+                }
+                _ => None,
+            };
+            if let Some((new, send_join)) = renamed {
+                redirects += 1;
+                if redirects > 3 || !new.starts_with('#') || new.contains([' ', ',']) {
+                    return Err(format!(
+                        "Could not join {target}, so it was not sent: the channel was renamed."
+                    ));
+                }
+                target = new;
+                if send_join {
+                    put(link, &format!("JOIN {target}")).await?;
+                }
+                continue;
+            }
             if m.is_error_numeric() {
                 return Err(format!(
-                    "Could not join {}, so it was not sent: {}",
-                    d.target,
+                    "Could not join {target}, so it was not sent: {}",
                     clean(m.last())
                 ));
             }
@@ -1794,14 +1824,14 @@ async fn converse(
         // One message: nothing is delivered before `BATCH -`, and the server
         // counts the batch as one line for flood control.
         let r = format!("s{}", d.id);
-        put(link, &format!("{tags}BATCH +{r} draft/multiline {}", d.target)).await?;
+        put(link, &format!("{tags}BATCH +{r} draft/multiline {target}")).await?;
         for (text, concat) in lines {
             let t = if *concat {
                 format!("@batch={r};draft/multiline-concat ")
             } else {
                 format!("@batch={r} ")
             };
-            put(link, &format!("{t}PRIVMSG {} :{text}", d.target)).await?;
+            put(link, &format!("{t}PRIVMSG {target} :{text}")).await?;
         }
         put(link, &format!("BATCH -{r}"))
             .await
@@ -1812,7 +1842,7 @@ async fn converse(
             if i >= BURST {
                 tokio::time::sleep(LINE_GAP).await;
             }
-            put(link, &format!("{tags}PRIVMSG {} :{line}", d.target))
+            put(link, &format!("{tags}PRIVMSG {target} :{line}"))
                 .await
                 .map_err(|e| format!("{e}{MAYBE_SENT}"))?;
             sent.store(true, Ordering::SeqCst);
@@ -1865,6 +1895,12 @@ pub fn prepare(conn: &Connection, due: &Due) -> Result<std::result::Result<Deliv
         return Ok(Err("Unknown conversation.".into()));
     };
     let (target, channel) = irc_target(&conv, &due.account);
+    // IRC channel names are case-exact: join the spelling of the latest rename.
+    let target = if channel {
+        crate::renames::spelling(conn, &target)?
+    } else {
+        target
+    };
     if !conv.visible_to(conn, &due.account)? {
         return Ok(Err(format!(
             "You are no longer a member of {target}, so it was not sent."
@@ -2154,6 +2190,8 @@ async fn create_scheduled(
     let broadcast = body.broadcast;
     let now = now_ms();
     let out = with_db(&st, move |c| {
+        // An earlier name of a renamed channel means the channel.
+        let conv = crate::renames::resolve(c, conv)?;
         create_with(c, &me, &conv, &reply_to, broadcast, &text, send_at, now)
     })
     .await?;
@@ -2757,6 +2795,11 @@ mod tests {
         batch_fail: bool,
         /// Refuse a `CAP REQ` that asks for `draft/multiline`.
         nak_multiline: bool,
+        /// The channel was renamed to this: a `JOIN` of any other name is
+        /// redirected (`470` and a server-side join, or with
+        /// `fail_join_renamed` a `FAIL JOIN CHANNEL_RENAMED`).
+        renamed_to: Option<&'static str>,
+        fail_join_renamed: bool,
     }
 
     type Lines = Arc<Mutex<Vec<String>>>;
@@ -2820,6 +2863,21 @@ mod tests {
             "PING" => vec![format!(":srv PONG srv :{}", m.last())],
             "JOIN" if script.join_error => {
                 vec![format!(":srv 473 {n} {} :Cannot join channel (+i)", m.param(0))]
+            }
+            "JOIN" if script.renamed_to.is_some_and(|to| m.param(0) != to) => {
+                let to = script.renamed_to.unwrap_or_default();
+                if script.fail_join_renamed {
+                    vec![format!(
+                        ":srv FAIL JOIN CHANNEL_RENAMED {} {to} :The channel has been renamed",
+                        m.param(0)
+                    )]
+                } else {
+                    vec![
+                        format!(":srv 470 {n} {} {to} :The channel has been renamed", m.param(0)),
+                        format!(":{n}!{n}@dsc.local JOIN {to}"),
+                        format!(":srv 366 {n} {to} :End of /NAMES list."),
+                    ]
+                }
             }
             "JOIN" => vec![
                 format!(":{n}!{n}@dsc.local JOIN {}", m.param(0)),
@@ -3014,6 +3072,37 @@ mod tests {
         let key = TicketKey::new(TEST_SECRET, None).unwrap();
         assert_eq!(ticket[3], key.sign("alice", exp), "a valid ticket, never a password");
         assert!(!plain.contains("alice-pw"));
+    }
+
+    #[tokio::test]
+    async fn delivery_follows_a_channel_rename() {
+        let fx = Fx::with_scheduled();
+        seed(&fx);
+        let now = now_ms();
+        // Renamed after queueing, before the sidecar ingested the RENAME:
+        // the server redirects the JOIN and the message goes to the new name.
+        for fail in [false, true] {
+            let script = Script { renamed_to: Some("#Lab2"), fail_join_renamed: fail, ..Script::default() };
+            let peer = fake_irc(script, false).await;
+            let id = queue(&fx, &Conv::channel("#lab"), "", "hello again", now);
+            run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN).await.unwrap();
+            let r = row(&fx, id);
+            assert_eq!(r.status, "sent", "{r:?}");
+            let lines = peer.lines();
+            assert!(lines.contains(&"PRIVMSG #Lab2 :hello again".to_string()), "{lines:?}");
+            assert_eq!(lines.iter().any(|l| l == "JOIN #Lab2"), fail, "joins the new name itself only after FAIL");
+        }
+        // Queued for the old name, delivered after the rename was ingested:
+        // the row moved, and the worker joins the new spelling at once.
+        let id = queue(&fx, &Conv::channel("#lab"), "", "after ingest", now);
+        fx.feed(rec("r1", "RENAME", "alice", "#lab", "#Lab2", json!({})));
+        let peer = fake_irc(Script { renamed_to: Some("#Lab2"), ..Script::default() }, false).await;
+        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN).await.unwrap();
+        let r = row(&fx, id);
+        assert_eq!((r.status.as_str(), r.conv.as_str()), ("sent", "#lab2"), "{r:?}");
+        let lines = peer.lines();
+        assert!(lines.contains(&"JOIN #Lab2".to_string()), "{lines:?}");
+        assert!(lines.contains(&"PRIVMSG #Lab2 :after ingest".to_string()));
     }
 
     #[tokio::test]

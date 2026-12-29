@@ -132,6 +132,7 @@ import { createModeration } from './moderation.js';
 import { createProfiles } from './profiles.js';
 import { canRemovePreviews, createPreviewPrefs, PREVIEW_NOTICES } from './previews.js';
 import { allChanges, createChangeFeed, createRerunner, newClientId, touches } from './changes.js';
+import { canRename, checkNewName, createAliases, RENAME_CAP } from './rename.js';
 
 export const UNREAD_POLL_MS = 30_000;
 export const RECONCILE_MS = 15_000;
@@ -209,6 +210,7 @@ export function createFeatures({
   const draftTimers = new Map(); // draft key -> debounce timer
   const draftChains = new Map(); // draft key -> last sync promise (one request at a time per key)
   const changeListeners = new Set(); // onChanges(fn): topics the UI refetches itself
+  const aliases = createAliases(); // earlier channel names -> current (renamed channels)
 
   const blobs = createBlobCache({
     fetchBlob: (id) => api.fileBlob(id),
@@ -408,6 +410,8 @@ export function createFeatures({
     pins: (convs) => refreshPinsOf(convs),
     previews: (convs) => refreshPreviewsOf(convs),
     'channel-meta': () => moderation.refresh(),
+    // A real rename names its channel; a reset (every topic, convs null) only reloads the aliases.
+    'channel-rename': (convs) => (convs ? afterRenameIngested() : loadAliases()),
     'group-dms': () => (hasGroupDms() ? fetchGroupDms() : null),
     groups: () => refreshGroups(),
     prefs: async () => {
@@ -523,7 +527,7 @@ export function createFeatures({
     const gen = session;
     const list = await fetchDrafts();
     if (gen !== session || drafts.account !== acct || !list) return;
-    if (drafts.merge(list)) publishDrafts();
+    if (drafts.merge(currentDrafts(list))) publishDrafts();
   }
 
   /** Follow the active conversation's bookmarks (or none). */
@@ -588,6 +592,7 @@ export function createFeatures({
     lastActive = null;
     triage.reset();
     sections.reset();
+    aliases.clear();
     quotes.reset();
     bookmarks.reset();
     moderation.reset();
@@ -684,7 +689,7 @@ export function createFeatures({
       fetchDrafts(),
     ]);
     if (gen !== session) return;
-    if (serverDrafts) drafts.merge(serverDrafts);
+    if (serverDrafts) drafts.merge(currentDrafts(serverDrafts));
     publishDrafts();
     mutate((s) => {
       storePeople(s, people);
@@ -711,6 +716,104 @@ export function createFeatures({
     await refreshFollowing(gen);
     if (gen === session) await sections.load();
     if (gen === session) loadPushDelivery();
+    if (gen === session) await loadAliases(gen);
+  }
+
+  // ---------------------------------------------------------------- channel renames
+
+  /** GET /v1/channels/renames: earlier names of your channels. Best effort (404: older sidecar). */
+  async function loadAliases(gen = session) {
+    if (typeof api.channelRenames !== 'function') return false;
+    try {
+      const data = await api.channelRenames();
+      if (gen !== session) return false;
+      aliases.load(data?.renames);
+      return true;
+    } catch (e) {
+      if (e && e.status !== 404 && e.status !== 403) handleError(e, 'channel renames');
+      return false;
+    }
+  }
+
+  /** A conversation label with an earlier channel name mapped to the current one. */
+  function currentLabel(label) {
+    const p = parseConvLabel(label);
+    if (!p || p.type !== 'channel') return label;
+    const now_ = aliases.resolve(p.name);
+    return now_ ? casefold(now_) : label;
+  }
+
+  /** Sidecar drafts saved under a channel's earlier name (not ingested yet) count under the new one. */
+  function currentDrafts(list) {
+    return (list || []).map((d) => (d && typeof d.conv === 'string' ? { ...d, conv: currentLabel(d.conv) } : d));
+  }
+
+  /**
+   * A channel we know was renamed (RENAME, or a JOIN redirect). The client
+   * state is already rekeyed; move what this module keeps per
+   * conversation, then catch up with the sidecar once it has ingested the
+   * rename (it lags the IRC line by a moment).
+   */
+  function onRenamed(ev) {
+    const from = casefold(ev.from);
+    const to = casefold(ev.to);
+    aliases.add(ev.from, ev.to);
+    if (from === to) {
+      moderation.rekey(from, to, ev.to);
+      return;
+    }
+    for (const [oldKey, newKey] of drafts.rename(from, to)) {
+      const t = draftTimers.get(oldKey);
+      if (t !== undefined) {
+        timers.clearTimeout(t);
+        draftTimers.delete(oldKey);
+        scheduleDraftSync(newKey);
+      }
+      const chain = draftChains.get(oldKey);
+      if (chain) {
+        draftChains.delete(oldKey);
+        draftChains.set(newKey, chain);
+      }
+    }
+    publishDrafts();
+    if (readTimers.has(from)) {
+      timers.clearTimeout(readTimers.get(from));
+      readTimers.delete(from);
+    }
+    if (liveBumps.has(from)) {
+      liveBumps.set(to, liveBumps.get(from));
+      liveBumps.delete(from);
+    }
+    memberWaits.delete(from);
+    if (openTab && openTab.key === from) openTab = { ...openTab, key: to };
+    if (lastActive === from) lastActive = to;
+    sections.renameConv(from, to);
+    bookmarks.rename(from, to, ev.to);
+    moderation.rekey(from, to, ev.to);
+    if (!ok()) return;
+    const gen = session;
+    waitMember(ev.to).then((member) => {
+      if (member && gen === session) afterRenameIngested();
+    });
+  }
+
+  /**
+   * The sidecar has the rename (the `channel-rename` change, or our
+   * membership under the new name showed up): reload what is keyed by
+   * channel, so nothing is left under the earlier name.
+   */
+  async function afterRenameIngested() {
+    if (!ok()) return;
+    const gen = session;
+    await loadAliases(gen);
+    if (gen !== session) return;
+    await fetchChannels();
+    for (const [topic, runner] of topicRunners) {
+      if (topic !== 'channel-rename' && topic !== 'profiles' && topic !== 'presence-dnd') runner.run(null);
+    }
+    await reconcileOpen();
+    const conv = activeConversation(state);
+    if (conv && conv.type === 'channel' && gen === session) scheduleRead(conv);
   }
 
   /** GET /v1/people: the directory, your own pause, and who else is paused. */
@@ -1239,6 +1342,9 @@ export function createFeatures({
           break;
         case 'selfPart':
           onSelfPart(ev);
+          break;
+        case 'renamed':
+          onRenamed(ev);
           break;
         default:
           break;
@@ -2084,8 +2190,43 @@ export function createFeatures({
      * notification click. False when it cannot be opened yet (a channel
      * not joined), so the caller can try again later.
      */
+    /**
+     * Whether the viewer may rename `conv` ({ok, error}): channel operators,
+     * not group messages or archived channels, on a server with the cap.
+     */
+    canRename(conv) {
+      const c = typeof conv === 'string' ? getConversation(state, conv) : conv;
+      return canRename(c, {
+        op: Boolean(c && moderation.isOp(c)),
+        archived: Boolean(c && c.type === 'channel' && moderation.isArchived(c)),
+        cap: client.hasCap(RENAME_CAP),
+      });
+    },
+
+    /**
+     * Rename `conv` to what the operator typed: {ok: true, name} once
+     * RENAME is sent (the channel follows when the server echoes it), or
+     * {ok: false, error} in plain words.
+     */
+    renameChannel(conv, input, reason = '') {
+      const c = typeof conv === 'string' ? getConversation(state, conv) : conv;
+      const allowed = features.canRename(c);
+      if (!allowed.ok) return allowed;
+      const res = checkNewName(c.name, input, { maxLen: Number(state.isupport?.CHANNELLEN) || 50 });
+      if (!res.ok) return res;
+      const known = getConversation(state, res.name);
+      if (known && known !== c && known.joined) return { ok: false, error: `The name ${res.name} is already taken. Pick another name.` };
+      if (!client.rename(c.name, res.name, reason)) return { ok: false, error: 'You are not connected. Try again in a moment.' };
+      return { ok: true, name: res.name };
+    },
+
+    /** The current name for a channel label or name that may be an earlier name; else it unchanged. */
+    resolveChannel(label) {
+      return currentLabel(label);
+    },
+
     openConversation(label) {
-      const p = parseConvLabel(label);
+      const p = parseConvLabel(currentLabel(label));
       if (!p) return false;
       if (p.type === 'channel') {
         const conv = state.conversations.get(p.key);

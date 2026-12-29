@@ -93,7 +93,7 @@ test('activeSlashQuery: open only while typing the command word', () => {
 
 test('filterCommands: prefix matches first, then substring; findCommand is case-insensitive', () => {
   assert.equal(filterCommands('').length, COMMANDS.length);
-  assert.deepEqual(filterCommands('m').map((c) => c.name), ['me', 'msg', 'mute', 'dm', 'remind']);
+  assert.deepEqual(filterCommands('m').map((c) => c.name), ['me', 'msg', 'mute', 'dm', 'rename', 'remind']);
   assert.deepEqual(filterCommands('ve').map((c) => c.name), ['active', 'leave']);
   assert.deepEqual(filterCommands('zzz'), []);
   assert.equal(findCommand('TOPIC').name, 'topic');
@@ -175,7 +175,7 @@ test('palette: "/" opens the full list, typing filters it, Escape closes', () =>
 test('palette: arrows move, Tab/Enter complete the command, args keep going', () => {
   const f = composerFixture();
   f.type('/m');
-  assert.deepEqual(f.names(), ['me', 'msg', 'mute', 'dm', 'remind']);
+  assert.deepEqual(f.names(), ['me', 'msg', 'mute', 'dm', 'rename', 'remind']);
   f.key('ArrowDown');
   assert.equal(f.list.byTestid('slash-option')[1].getAttribute('aria-selected'), 'true');
   f.key('Tab');

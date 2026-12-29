@@ -55,5 +55,18 @@ export function createChannelMemory(storage) {
       const list = load(account).filter((c) => casefold(c) !== casefold(channel));
       save(account, list);
     },
+    /** A remembered channel was renamed: keep its place, take the new spelling. */
+    rename(account, from, to) {
+      const list = [];
+      let found = false;
+      for (const c of load(account)) {
+        if (casefold(c) === casefold(from)) {
+          if (!found) list.push(to);
+          found = true;
+        } else if (casefold(c) !== casefold(to)) list.push(c);
+      }
+      if (found) save(account, list);
+      return found;
+    },
   };
 }

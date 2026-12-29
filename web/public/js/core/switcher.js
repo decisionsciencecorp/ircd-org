@@ -181,6 +181,11 @@ export function createVisits({ max = 30 } = {}) {
     forget(key) {
       keys = keys.filter((k) => k !== key);
     },
+    /** A renamed channel keeps its place. */
+    rename(from, to) {
+      if (!from || !to || from === to) return;
+      keys = keys.filter((k) => k !== to).map((k) => (k === from ? to : k));
+    },
     clear() {
       keys = [];
     },

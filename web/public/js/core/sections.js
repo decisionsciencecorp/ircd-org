@@ -17,6 +17,7 @@
 //   of order), and a rollback to the last stored list when a PUT fails.
 
 import { casefold } from './irc.js';
+import { renameInSections } from './rename.js';
 
 export const MAX_SECTIONS = 30;
 export const MAX_SECTION_NAME = 60;
@@ -335,6 +336,17 @@ export function createSectionStore({ api, canWrite = () => true, onChange = () =
     toggle(id) {
       const s = list.find((x) => x.id === id);
       return this.setCollapsed(id, !(s && s.collapsed));
+    },
+    /**
+     * A channel was renamed: its label moves in place. No PUT: the sidecar
+     * rewrites its stored copy when it ingests the rename.
+     */
+    renameConv(fromLabel, toLabel) {
+      const next = renameInSections(list, fromLabel, toLabel);
+      confirmed = renameInSections(confirmed, fromLabel, toLabel);
+      if (next === list) return false;
+      set(next);
+      return true;
     },
     /** Move `label` into section `id`, or (null) back to the default lists. */
     move(label, id) {

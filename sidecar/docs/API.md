@@ -582,6 +582,51 @@ downloads, read markers, mutes, saves, members, and description edits. The
 IRC server itself refuses new messages, edits, deletes, and reactions in an
 archived channel.
 
+### Renamed channels
+
+In org mode a channel operator renames a channel with `RENAME <old> <new>`
+(dsc-ircd `docs/protocol.md`, "Channel rename"). The daemon writes one
+`RENAME` record (`target` the old name, `text` the new one; `EVENT-LOG.md`
+section 4.4). Ingest moves everything keyed by the channel to the new name
+in the same transaction: messages (their `target` becomes the new
+spelling), members, operators, description and archive state, read
+markers, mutes, notify levels, drafts, scheduled messages, reminders,
+bookmarks, pins, files, Activity items, queued pushes, and sidebar
+sections. Message ids do not change. Replaying the record is a no-op.
+
+Old names keep working **for members** of the renamed channel, exactly
+like the new name: `conv=#old` on `GET /v1/messages` (answered with the new
+`conv` label), `in:#old` in search, `/v1/channels/#old/tags`, and
+`POST /v1/scheduled` to `#old`. A message the daemon accepted just before
+the rename and logged after the `RENAME` record under the old name, and
+edits, deletes, reactions, and membership records naming the old name,
+are applied to the renamed channel. Chains resolve (`#a` → `#b` → `#c`:
+both `#a` and `#b` mean `#c`), and renaming back to an earlier name frees
+that alias. A case-only rename (`#lab` → `#Lab`) changes no key (names are
+lowercased) but changes the spelling the scheduled-send worker joins.
+
+Group DMs (`#gdm-…`) and archived channels cannot be renamed (the daemon
+refuses). Each rename publishes `channel-rename` and `channel-meta` for the
+new name on the [change feed](#change-feed).
+
+There is no API to rename: only the IRC server does that.
+
+### `GET /v1/channels/renames`
+
+Earlier names of the channels the caller is a member of now, oldest
+rename first. A client uses it to open an old link (`#/c/%23old`) or a
+remembered channel name. `renamed_by` is the lowercased account of the
+operator (or `null`); `renamed_at` is the record's `ts`. A sidecar without
+the route answers `404`.
+
+```json
+{
+  "renames": [
+    {"old": "#boaring", "channel": "#boring", "renamed_at": "2026-12-29T11:00:00.000Z", "renamed_by": "alice"}
+  ]
+}
+```
+
 ### `GET /v1/messages?conv=<conv>&before=<msgid>&limit=N&top_level=1`
 
 A page of any conversation the caller can see, **oldest to newest**, with
@@ -2230,8 +2275,11 @@ fall back to it when this route answers `404` (an older sidecar).
 - `client` (optional, 1-64 of `A-Z a-z 0-9 _ -`, else `400`): changes made
   by requests carrying the same id in an `X-Dsc-Client` header are left out,
   so a tab is not told about its own writes. Its cursor still moves on.
-- `400` for a bad `wait` or `client`; `401` without a valid token; `429`
-  while the account already has 6 polls waiting (back off and retry).
+- `400` for a bad `wait` or `client`; `401` without a valid token.
+- An account may have 6 polls waiting. A new poll ends an earlier one with
+  the same `client`, or the oldest one when all 6 are in use; the ended
+  poll answers with `"changes": []`. Abandoned polls that a proxy keeps
+  open therefore never lock out a reloaded page.
 
 ```json
 {"cursor": "5f0c9a1e2b3d4c6f-1042",
@@ -2259,7 +2307,8 @@ On shutdown every waiting poll answers at once with `"changes": []`.
 | `presence-dnd` | everybody | no | `PUT /v1/preferences/notifications` changed `dnd_until` or quiet hours (`GET /v1/people` `paused`). Quiet hours starting or ending on the clock publish nothing. |
 | `bookmarks` | who can see `conv` | yes | `POST /v1/bookmarks`, `DELETE /v1/bookmarks/{id}` |
 | `pins` | who can see `conv` | yes | `PUT` / `DELETE /v1/pins/{msgid}` |
-| `channel-meta` | who can see `conv` | yes | `PUT /v1/channels/{channel}/meta`; event-log `JOIN`, `PART`, `KICK`, `OP`, `DEOP`, `ARCHIVE`, `UNARCHIVE` (members, operators, archive state) |
+| `channel-meta` | who can see `conv` | yes | `PUT /v1/channels/{channel}/meta`; event-log `JOIN`, `PART`, `KICK`, `OP`, `DEOP`, `ARCHIVE`, `UNARCHIVE`, `RENAME` (members, operators, archive state, the new name) |
+| `channel-rename` | who can see `conv` | yes | event-log `RENAME`: `conv` is the new name. Refetch everything keyed by the channel (history, unread, details, mutes, levels, drafts, sections, bookmarks, pins); see [Renamed channels](#renamed-channels) |
 | `group-dms` | who can see `conv` | yes | `POST /v1/group-dms`, `PATCH /v1/group-dms/{conv}`; a `JOIN` / `PART` / `KICK` of a group DM |
 | `groups` | everybody | no | `PUT` / `DELETE /v1/groups/{handle}` |
 | `emoji` | everybody | no | `POST /v1/emoji`, `DELETE /v1/emoji/{name}` |
@@ -2303,6 +2352,6 @@ On shutdown every waiting poll answers at once with `"changes": []`.
 | 409 | Too many push subscriptions; custom emoji name taken; account name cannot carry an IRC ticket; 50 pending scheduled messages; scheduled message already sent, canceled, or being sent; user group handle is an account name, a config group, or over 200 groups; 50 bookmarks in one conversation |
 | 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB; scheduled text over 16 KiB or too many lines; bookmark body over 8 KiB; avatar over 2 MiB; profile or status body over 8 KiB |
 | 415 | Custom emoji or avatar upload not multipart, or the image is not PNG/JPEG/GIF/WebP (avatars: PNG/JPEG/WebP) |
-| 429 | Login rate limit; too many waiting `GET /v1/changes` polls for one account |
+| 429 | Login rate limit |
 | 500 | Database error (details only in the service log) |
 | 503 | Session table full |

@@ -149,6 +149,7 @@ pub fn router(state: Shared) -> Router {
         .merge(crate::channel_meta::routes())
         .merge(crate::profiles::routes())
         .merge(crate::previews::routes())
+        .merge(crate::renames::routes())
         .merge(crate::changes::routes())
         // After a successful mutating route: publish its change hint.
         .route_layer(middleware::from_fn_with_state(
@@ -479,6 +480,8 @@ async fn channel_tags(
     }
     let chan = channel.clone();
     let result = with_db(&st, move |c| {
+        // An earlier name of a renamed channel means the channel.
+        let chan = crate::renames::current(c, &chan)?.unwrap_or(chan);
         if !store::is_member(c, &chan, &me)? {
             return Ok(None);
         }

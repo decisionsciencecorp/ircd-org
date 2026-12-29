@@ -39,6 +39,7 @@ import {
   parseMultilineCap,
 } from './multiline.js';
 import { createPacer } from './pacer.js';
+import { RENAME_CAP, rekeyMap, rekeySet, renamedText, renameFailText } from './rename.js';
 import { authenticateChunks, plainPayload, SASL_FAILURE_NUMERICS } from './sasl.js';
 import {
   createState,
@@ -760,8 +761,55 @@ export function createClient({
                   ? `Only channel operators can ban people from ${channel}.`
                   : what === 'archive'
                     ? `Only channel operators can archive or unarchive ${channel}.`
-                    : `You need to be a channel operator in ${channel} to do that.`;
+                    : what === 'rename'
+                      ? `Only channel operators can rename ${channel}.`
+                      : `You need to be a channel operator in ${channel} to do that.`;
     dispatch({ type: 'toast', text });
+  }
+
+  /**
+   * A channel we know of is now called `to`: rekey the state and every
+   * per-channel record here, remember the new name, and tell listeners
+   * (features rekeys drafts and the sidecar caches). `text` is the line
+   * shown in the channel (none for a JOIN redirect).
+   */
+  function onRenamed({ from, to, by = null, reason = '', time = now(), redirect = false }) {
+    const self = !!by && isSelf(state, by);
+    const text = redirect ? '' : renamedText({ by: by || '', from, to, self, reason });
+    const a = { type: 'rename', from, to, text, time };
+    reduce(state, a);
+    const f = casefold(from);
+    const t = casefold(to);
+    if (f !== t) {
+      rekeyMap(opAction, f, t);
+      rekeySet(pendingFocus, f, t);
+      rekeySet(pendingPrivate, f, t);
+    }
+    if (opAction.get(t) === 'rename') opAction.delete(t);
+    if (lastBatch && casefold(lastBatch.target) === f) lastBatch = { ...lastBatch, target: to };
+    rejoin = rejoin.map((c) => (casefold(c) === f ? to : c));
+    if (state.self.account && !memory.rename(state.self.account, from, to) && a.result.conv?.joined) {
+      memory.add(state.self.account, to);
+    }
+    // 'renamed' first: features rekeys its own per-conversation state before
+    // the change below looks at the (new) active key.
+    emit({ type: 'renamed', from, to, by, self, redirect });
+    emit();
+  }
+
+  /** `FAIL JOIN CHANNEL_RENAMED <old> <new>` or `470 <me> <old> <new>`. */
+  function onJoinRedirect(from, to, { join }) {
+    if (!isChannelName(from || '') || !isChannelName(to || '') || /[\s,]/.test(to)) return;
+    const f = casefold(from);
+    const focus = pendingFocus.has(f);
+    onRenamed({ from, to, redirect: true });
+    // With the cap the server leaves the JOIN to us; without it (470) it
+    // has already joined us to the new name.
+    if (join) {
+      if (focus) pendingFocus.add(casefold(to));
+      sendLine(serializeLine('JOIN', [to]));
+    }
+    dispatch({ type: 'toast', text: `${from} is now called ${to}.`, level: 'info' });
   }
 
   function handleLine(raw) {
@@ -890,8 +938,22 @@ export function createClient({
       case 'INVITE':
         if (p[1] && isSelf(state, p[0])) dispatch({ type: 'invite', channel: p[1], from: msg.nick });
         return;
+      case 'RENAME':
+        // :op RENAME <old> <new> [:reason] (draft/channel-rename)
+        if (!isChannelName(p[0] || '') || !isChannelName(p[1] || '')) return;
+        onRenamed({ from: p[0], to: p[1], by: msg.nick || msg.server || null, reason: p[2] || '', time });
+        return;
       case 'FAIL': {
         const cmd = (p[0] || '').toUpperCase();
+        if (cmd === 'RENAME') {
+          if (p[2]) opAction.delete(casefold(p[2]));
+          dispatch({ type: 'toast', text: renameFailText(p) });
+          return;
+        }
+        if (cmd === 'JOIN' && (p[1] || '').toUpperCase() === 'CHANNEL_RENAMED') {
+          onJoinRedirect(p[2], p[3], { join: true });
+          return;
+        }
         const batchFail = cmd === 'BATCH' ? multilineFailText(p) : null;
         if (cmd === 'CHATHISTORY') history.error(null, p[p.length - 1]);
         else if (batchFail) onBatchFail(batchFail, time);
@@ -1023,6 +1085,10 @@ export function createClient({
         return;
       case '482':
         onOpError(p[1]);
+        return;
+      case '470':
+        // 470 <me> <old> <new>: forwarded (a renamed channel, no cap).
+        onJoinRedirect(p[1], p[2], { join: false });
         return;
       case '400':
       case '421':
@@ -1498,6 +1564,25 @@ export function createClient({
         if (conv.type === 'channel') memory.remove(state.self.account, conv.name);
         dispatch({ type: 'closeConversation', name: conv.name });
       }
+    },
+
+    /**
+     * Rename a channel (operators): `RENAME <old> <new> [:reason]`. The
+     * caller checks the name (rename.js checkNewName); refusals come back
+     * as FAIL RENAME or 482 and are toasted in plain words.
+     */
+    rename(channel, newName, reason = '') {
+      const to = String(newName || '').trim();
+      if (!isChannelName(channel || '') || !isChannelName(to) || /[\s,\x00-\x1f]/.test(to)) return false;
+      if (!hasCap(RENAME_CAP)) {
+        dispatch({ type: 'toast', text: 'This server cannot rename channels.' });
+        return false;
+      }
+      if (!requireReady()) return false;
+      const why = stripControls(String(reason || '').replace(/[\r\n]+/g, ' ')).trim();
+      opAction.set(casefold(channel), 'rename');
+      sendLine(why ? serializeLine('RENAME', [channel, to, why], null, { trailing: true }) : serializeLine('RENAME', [channel, to]));
+      return true;
     },
 
     setTopic(channel, topic) {
