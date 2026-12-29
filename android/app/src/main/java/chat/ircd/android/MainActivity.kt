@@ -94,10 +94,16 @@ class MainActivity : ComponentActivity() {
         start(intent)
     }
 
+    private fun targetOf(intent: Intent?): DeepLink.Target = DeepLink.parse(
+        intent?.action,
+        intent?.getStringExtra(DeepLink.EXTRA_CONV),
+        intent?.getStringExtra(DeepLink.EXTRA_MSGID),
+    )
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val target = DeepLink.parse(intent.action, intent.getStringExtra(DeepLink.EXTRA_CONV))
+        val target = targetOf(intent)
         val web = webView
         val cfg = config
         if (web == null || cfg == null) {
@@ -109,7 +115,7 @@ class MainActivity : ComponentActivity() {
             web.loadUrl(DeepLink.startUrl(cfg.origin, target))
             return
         }
-        web.evaluateJavascript(DeepLink.openScript(target.label)) { delivered ->
+        web.evaluateJavascript(DeepLink.openScript(target.label, target.msgid)) { delivered ->
             if (delivered != "true") web.loadUrl(DeepLink.startUrl(cfg.origin, target))
         }
     }
@@ -188,7 +194,7 @@ class MainActivity : ComponentActivity() {
 
         installPushShim(web, cfg)
 
-        val target = DeepLink.parse(intent?.action, intent?.getStringExtra(DeepLink.EXTRA_CONV))
+        val target = targetOf(intent)
         web.loadUrl(DeepLink.startUrl(cfg.origin, target))
     }
 

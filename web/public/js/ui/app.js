@@ -30,6 +30,8 @@ import {
   copyText,
   createPermalinkRouter,
   messagePermalink,
+  parsePermalink,
+  notificationLink,
   openPermalink,
   PERMALINK_ERROR,
   permalinkDeps,
@@ -392,13 +394,18 @@ async function main() {
   }
 
   // ---------------------------------------------------------------- notifications
-  // A notification click opens its conversation: in this window (message from
-  // the service worker), or in a new one at /?conv=<label>. Until the
-  // conversation can be opened (signing in, channel not joined yet) it waits.
+  // A notification click opens its message through the permalink router
+  // below: in this window (message from the service worker), or in a new one
+  // at /?conv=<label>#/c/<label>/m/<msgid>. Without a message it opens the
+  // conversation, waiting until that can be opened (signing in, not joined).
   let pendingOpen = null;
+  let startLink = null;
   const startUrl = new URL(window.location.href);
   if (startUrl.searchParams.has('conv')) {
     pendingOpen = startUrl.searchParams.get('conv') || null;
+    const linked = parsePermalink(startUrl.hash);
+    if (linked && linked.conv === pendingOpen) startLink = notificationLink(pendingOpen, linked.msgid);
+    if (startLink) pendingOpen = null;
     startUrl.searchParams.delete('conv');
     window.history.replaceState(window.history.state, '', `${startUrl.pathname}${startUrl.search}${startUrl.hash}`);
   }
@@ -418,8 +425,10 @@ async function main() {
     navigator.serviceWorker.addEventListener('message', (e) => {
       const msg = e.data || {};
       if (msg.type === 'push-open' && typeof msg.conv === 'string') {
-        pendingOpen = msg.conv;
-        tryPendingOpen();
+        const link = notificationLink(msg.conv, msg.msgid);
+        pendingOpen = link ? null : msg.conv;
+        if (link) permalinks.queue(link);
+        else tryPendingOpen();
       } else if (msg.type === 'push-resubscribe') {
         features.resyncPush();
       }
@@ -441,6 +450,11 @@ async function main() {
   async function openLink(link) {
     const from = openedFrom();
     const res = await openPermalink(link, linkDeps);
+    if (!res.ok && link.notification) {
+      pendingOpen = link.conv; // e.g. a new group DM not joined yet
+      tryPendingOpen();
+      return;
+    }
     if (!res.ok) {
       client.toast(res.reason === 'needs-api' ? NOTICES.needsApi : PERMALINK_ERROR);
       schedule();
@@ -3567,7 +3581,8 @@ async function main() {
 
   setMode('home');
   // A permalink in the URL waits for sign-in (any path: form, stored session).
-  permalinks.capture();
+  if (startLink) permalinks.queue(startLink);
+  else permalinks.capture();
   // A stored session (ticket mode) signs back in without the password.
   ui.resuming = features.enabled;
   render();

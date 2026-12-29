@@ -28,12 +28,13 @@ object Notifier {
         nm.createNotificationChannel(ch)
     }
 
-    /** The intent a tap sends: [MainActivity] with the conversation, if any. */
-    fun openIntent(context: Context, conv: String?): Intent =
+    /** The intent a tap sends: [MainActivity] with the conversation and message, if any. */
+    fun openIntent(context: Context, conv: String?, msgid: String? = null): Intent =
         Intent(context, MainActivity::class.java).apply {
             if (conv != null) {
                 action = DeepLink.ACTION_OPEN_CONVERSATION
                 putExtra(DeepLink.EXTRA_CONV, conv)
+                if (msgid != null) putExtra(DeepLink.EXTRA_MSGID, msgid)
             } else {
                 action = Intent.ACTION_MAIN
             }
@@ -51,7 +52,7 @@ object Notifier {
         val tap = PendingIntent.getActivity(
             context,
             p.tag.hashCode(),
-            openIntent(context, p.conv),
+            openIntent(context, p.conv, p.msgid),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val n = NotificationCompat.Builder(context, CHANNEL_ID)

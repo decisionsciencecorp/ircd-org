@@ -207,7 +207,7 @@ Open the page, sign in with an `[[accounts]]` name, and confirm the channel list
 ## 6. Android app (optional)
 
 `android/` is a thin native wrapper around the same web client. It adds
-background notifications through UnifiedPush and opens the conversation when
+background notifications through UnifiedPush and opens the message when
 a notification is tapped. Details: [android/README.md](../android/README.md).
 
 Server side, nothing new is needed beyond a working install with `apiEnabled`

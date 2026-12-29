@@ -5,6 +5,7 @@
 
 1. Copy link on a message that later falls out of the loaded page; a fresh
    browser opens it, signs in, and lands on the highlighted message.
+   Notification clicks (sw.js, Android) use the same routes.
 2. Forward #general -> #random with a jump back. Forwarded DM and private
    channel messages are unavailable to a third user and leak nothing.
 3. Bookmarks survive a reload; an operator may remove another's bookmark.
@@ -68,6 +69,15 @@ def fresh_page(c, key, url):
     return page
 
 
+def push_open(page, conv, msgid):
+    """What sw.js and the Android app post to an open page on a click."""
+    page.evaluate(
+        """([conv, msgid]) => navigator.serviceWorker.dispatchEvent(
+            new MessageEvent('message', {data: {type: 'push-open', conv, msgid}}))""",
+        [conv, msgid],
+    )
+
+
 def forward(page, msg, target, note="", shot=None):
     more_menu(page, msg, "msg-menu-forward")
     dlg = tid(page, "forward-dialog")
@@ -127,6 +137,22 @@ def flow(c):
     b.evaluate("(u) => { location.hash = new URL(u).hash; }", tlink)
     expect(thread_msg(b, f"reply {n}")).to_have_attribute("data-highlighted", "true", timeout=15_000)
     tid(b, "thread-close").click()
+
+    # Notification clicks: open page, cold start, and a message that is gone.
+    goto_channel(b, "#general")
+    push_open(b, deep, reply_id)
+    expect(thread_msg(b, f"reply {n}")).to_have_attribute("data-highlighted", "true", timeout=15_000)
+    tid(b, "thread-close").click()
+    goto_channel(b, "#general")
+    push_open(b, deep, "dsc-gone")
+    expect(tid(b, "conversation-title")).to_have_text(deep, timeout=15_000)
+    expect(tid(b, "toast").filter(has_text=LINK_ERROR)).to_have_count(0)
+    b.goto(f"{c.base}/?conv={enc(deep)}#/c/{enc(deep)}/m/{old_id}")
+    expect(tid(b, "conversation-title")).to_have_text(deep, timeout=20_000)
+    expect(main_msg(b, old)).to_have_attribute("data-highlighted", "true", timeout=15_000)
+    assert b.url.rstrip("/") == c.base.rstrip("/"), b.url
+    tid(b, "jump-latest").click()
+    log("notification clicks open permalinks")
 
     # Carol is not in that channel: the same error as for a missing message.
     for frag in (link.split("#", 1)[1], f"/c/{enc('#general')}/m/doesnotexist"):

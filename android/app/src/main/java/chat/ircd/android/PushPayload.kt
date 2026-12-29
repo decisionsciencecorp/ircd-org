@@ -24,7 +24,12 @@ data class PushPayload(
 ) {
     val isDm: Boolean get() = kind == "dm"
 
-    val title: String get() = if (isDm || conv == null) from else "$from in $conv"
+    // Group DMs (`#gdm-...`) are named by the page; the raw channel name never shows.
+    val title: String get() = when {
+        isDm || conv == null -> from
+        conv.startsWith("#gdm-", ignoreCase = true) -> "$from in a group message"
+        else -> "$from in $conv"
+    }
 
     val text: String get() = body ?: if (isDm) "Sent you a message" else "Mentioned you"
 

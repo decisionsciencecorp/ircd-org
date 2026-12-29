@@ -7,10 +7,10 @@
 // - Only the paths in SHELL are handled. /api, /irc, /config.json, files,
 //   and every other request go straight to the network, never to the cache.
 // - push: the sidecar's payload (sidecar docs/API.md, "Web Push") becomes a
-//   notification; a click focuses an open window and opens the conversation
-//   there, or opens a new window at /?conv=<conversation>. Message
-//   permalinks (#/c/<conv>/m/<msgid>, core/permalink.js) live in the hash of
-//   the cached '/' page and need nothing from this worker.
+//   notification; a click focuses an open window and opens the message
+//   there, or opens a new window at /?conv=<conversation> followed by the
+//   message permalink (#/c/<conv>/m/<msgid>, core/permalink.js). Permalinks
+//   live in the hash, so the cache needs nothing for them.
 // - Dead endpoints (404/410 from the push service) are dropped by the
 //   sidecar. When the browser replaces a subscription, open windows are told
 //   to register the new one (the bearer token lives only in the page).
@@ -152,9 +152,17 @@ function notificationFor(payload) {
   };
 }
 
-/** Where a click lands when no window is open: the conversation, else the app. */
-function openUrl(conv) {
-  return conv ? `/?conv=${encodeURIComponent(conv)}` : '/';
+// The msgid shape core/permalink.js accepts.
+const MSGID_RE = /^[A-Za-z0-9._~:+=@-]{1,128}$/;
+
+/**
+ * Where a click lands when no window is open: the message's permalink, with
+ * ?conv= naming the conversation to fall back to; else the app.
+ */
+function openUrl(conv, msgid) {
+  if (!conv) return '/';
+  const c = encodeURIComponent(conv);
+  return msgid ? `/?conv=${c}#/c/${c}/m/${encodeURIComponent(msgid)}` : `/?conv=${c}`;
 }
 
 function readPayload(event) {
@@ -171,11 +179,11 @@ async function windows() {
   return all.filter((c) => new URL(c.url).origin === self.location.origin);
 }
 
-async function focusOrOpen(conv) {
+async function focusOrOpen(conv, msgid) {
   const wins = await windows();
   const win = wins.find((c) => c.focused) || wins[0];
-  if (!win) return self.clients.openWindow(openUrl(conv));
-  if (conv) win.postMessage({ type: 'push-open', conv });
+  if (!win) return self.clients.openWindow(openUrl(conv, msgid));
+  if (conv) win.postMessage(msgid ? { type: 'push-open', conv, msgid } : { type: 'push-open', conv });
   return win.focus();
 }
 
@@ -186,8 +194,9 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const conv = (event.notification.data && event.notification.data.conv) || '';
-  event.waitUntil(focusOrOpen(conv));
+  const data = event.notification.data || {};
+  const msgid = typeof data.msgid === 'string' && MSGID_RE.test(data.msgid) ? data.msgid : '';
+  event.waitUntil(focusOrOpen(data.conv || '', msgid));
 });
 
 self.addEventListener('pushsubscriptionchange', (event) => {

@@ -46,8 +46,9 @@ browser ──https/wss──▶ gateway (Python stdlib) ──wss──▶ dsc-
   @mentions arrive as system notifications, also with the app closed. The
   page never asks for permission on load: after sign-in it subscribes only if
   notifications are already allowed, otherwise the user menu offers **Enable
-  notifications**. A click opens the conversation (focusing an open window, or
-  opening `/?conv=<conversation>`). Notifications name the sender and
+  notifications**. A click opens the message through its permalink (focusing
+  an open window, or opening `/?conv=<conversation>#/c/<conversation>/m/<msgid>`),
+  and the conversation alone if that message is gone. Notifications name the sender and
   conversation; message text is included only if the operator turns on
   `push_preview`. Sign-out removes this browser's subscription.
 - **Desktop notifications (in-page)**: without Web Push (no `[push]`, no

@@ -104,6 +104,43 @@ class DeepLinkTest {
         assertEquals("", DeepLink.encodeUriComponent(""))
     }
 
+    // ------------------------------------------------------------ permalinks
+
+    @Test
+    fun messageIdRidesAlongWithTheConversation() {
+        assertEquals(Target.Conversation("#general", "dsc-0f3a"), DeepLink.parse(open, "#general", "dsc-0f3a"))
+        assertEquals(Target.Home, DeepLink.parse("android.intent.action.VIEW", "#general", "dsc-0f3a"))
+        assertEquals(Target.Home, DeepLink.parse(open, "nope", "dsc-0f3a"))
+        for (bad in listOf("", "a/b", "a b", "x\"", "id\n", "x".repeat(129))) {
+            assertNull(DeepLink.validMsgid(bad))
+            assertEquals(Target.Conversation("#general"), DeepLink.parse(open, "#general", bad))
+        }
+    }
+
+    @Test
+    fun messageStartsAtItsPermalink() {
+        assertEquals(
+            "https://chat.example.com/?conv=%23general#/c/%23general/m/dsc-0f3a",
+            DeepLink.startUrl(origin, Target.Conversation("#general", "dsc-0f3a")),
+        )
+        assertEquals(
+            "https://chat.example.com/?conv=%40bob#/c/%40bob/m/a%3Ab%3D1",
+            DeepLink.startUrl(origin, Target.Conversation("@bob", "a:b=1")),
+        )
+        assertEquals(
+            "https://chat.example.com/?conv=%40bob",
+            DeepLink.startUrl(origin, Target.Conversation("@bob", "a/b")),
+        )
+    }
+
+    @Test
+    fun openScriptCarriesTheMessageId() {
+        val js = DeepLink.openScript("#lab", "dsc-2")
+        assertTrue(js.contains("type:'push-open',conv:c,msgid:m"))
+        assertTrue(js.endsWith("(\"\\u0023lab\",\"dsc\\u002D2\")"))
+        assertEquals(DeepLink.openScript("#lab"), DeepLink.openScript("#lab", "');alert(1)//"))
+    }
+
     // ------------------------------------------------------------ open page
 
     @Test

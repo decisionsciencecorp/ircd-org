@@ -108,6 +108,17 @@ export function messagePermalink(loc, conv, msg) {
   return `${loc.origin}${loc.pathname || '/'}${permalinkHash({ conv, msgid: msg.msgid, root })}`;
 }
 
+/**
+ * The link a clicked push notification opens: the message, marked
+ * `notification` so a message that is gone falls back to its conversation.
+ * null when there is no usable message (the caller opens the conversation).
+ */
+export function notificationLink(conv, msgid) {
+  if (typeof conv !== 'string' || !conv || !validMsgid(msgid)) return null;
+  const link = parsePermalink(permalinkHash({ conv, msgid }));
+  return link.malformed ? null : { ...link, notification: true };
+}
+
 /** The current URL without its hash (to clear a handled permalink). */
 export function withoutHash(loc) {
   return `${loc.pathname || '/'}${loc.search || ''}`;
@@ -159,8 +170,16 @@ export async function copyText(text, { clipboard = null, doc = null } = {}) {
  * - openThread(label, root): open the thread pane.
  *
  * Resolves {ok: true, conv, thread} or {ok: false, reason: 'error' | 'needs-api'}.
+ * A notification link (notificationLink) whose message cannot be shown opens
+ * its conversation instead: that label is the recipient's own.
  */
 export async function openPermalink(link, deps) {
+  const res = await openTarget(link, deps);
+  if (res.ok || !link || !link.notification) return res;
+  return openTarget({ conv: link.conv, msgid: null, root: null }, deps);
+}
+
+async function openTarget(link, deps) {
   const fail = (reason = 'error') => ({ ok: false, reason });
   if (!link || link.malformed) return fail();
   const target = link.msgid || link.root;
@@ -325,6 +344,11 @@ export function createPermalinkRouter({ readHash, clearHash, isReady, open, defe
       if (link) pending = link;
       tick();
       return link;
+    },
+    /** Queue a link that did not come from the hash (a clicked notification). */
+    queue(link) {
+      pending = link;
+      tick();
     },
     /** Something changed: open the waiting link if the app is now ready. */
     tick,

@@ -5,22 +5,27 @@ package chat.ircd.android
  *
  * A tap on a push notification starts [MainActivity] with
  * [ACTION_OPEN_CONVERSATION] and the conversation label in [EXTRA_CONV]
- * (`#channel` or `@peer`, as the sidecar's push payload names it). The app
- * then either
+ * (`#channel` or `@peer`, as the sidecar's push payload names it) and the
+ * message id in [EXTRA_MSGID]. The app then either
  *
- * - loads `<origin>/?conv=<label>` when no page is open yet (the same URL the
- *   web client's service worker opens, which app.js reads at start), or
- * - hands the label to the open page as the service worker's `push-open`
- *   message, so the in-memory session survives (a reload would sign out).
+ * - loads `<origin>/?conv=<label>#/c/<label>/m/<msgid>` when no page is open
+ *   yet (the same URL the web client's service worker opens: the message
+ *   permalink of web/public/js/core/permalink.js, with `?conv=` as the
+ *   fallback), or
+ * - hands both to the open page as the service worker's `push-open`
+ *   message, so nothing reloads.
  *
- * The web client has no permalink routes yet; when it gets them this is the
- * one place that builds the URL.
+ * Without a usable message id the tap opens the conversation alone.
  *
  * Pure JVM: callers pass the intent's fields, not the Intent.
  */
 object DeepLink {
     const val ACTION_OPEN_CONVERSATION = "chat.ircd.android.action.OPEN_CONVERSATION"
     const val EXTRA_CONV = "conv"
+    const val EXTRA_MSGID = "msgid"
+
+    /** The msgid shape web/public/js/core/permalink.js accepts. */
+    private val MSGID = Regex("[A-Za-z0-9._~:+=@-]{1,128}")
 
     /** Longest conversation label accepted (IRC channel names and nicks are far shorter). */
     const val MAX_LABEL_CHARS = 200
@@ -29,8 +34,8 @@ object DeepLink {
         /** Open the chat at its start page (launcher, or nothing to open). */
         data object Home : Target()
 
-        /** Open this conversation. */
-        data class Conversation(val label: String) : Target()
+        /** Open this conversation, at message [msgid] when there is one. */
+        data class Conversation(val label: String, val msgid: String? = null) : Target()
     }
 
     /**
@@ -38,11 +43,13 @@ object DeepLink {
      * [ACTION_OPEN_CONVERSATION] intent opens [Target.Home]: the activity is
      * exported for the launcher, so other apps can send it anything.
      */
-    fun parse(action: String?, conv: String?): Target {
+    fun parse(action: String?, conv: String?, msgid: String? = null): Target {
         if (action != ACTION_OPEN_CONVERSATION) return Target.Home
         val label = validLabel(conv) ?: return Target.Home
-        return Target.Conversation(label)
+        return Target.Conversation(label, validMsgid(msgid))
     }
+
+    fun validMsgid(raw: String?): String? = raw?.takeIf { MSGID.matches(it) }
 
     /**
      * The label if it names a conversation the web client can open
@@ -79,19 +86,28 @@ object DeepLink {
     /** The page to load for a target on a cold start. */
     fun startUrl(origin: String, target: Target): String = when (target) {
         is Target.Home -> "$origin/"
-        is Target.Conversation -> "$origin/?conv=${encodeUriComponent(target.label)}"
+        is Target.Conversation -> {
+            val c = encodeUriComponent(target.label)
+            val id = validMsgid(target.msgid)
+            if (id == null) "$origin/?conv=$c" else "$origin/?conv=$c#/c/$c/m/${encodeUriComponent(id)}"
+        }
     }
 
     /**
      * JavaScript that gives an open page the label exactly as the web
-     * client's service worker does (`{type: "push-open", conv}` on
+     * client's service worker does (`{type: "push-open", conv, msgid}` on
      * navigator.serviceWorker). Evaluates to true when it was delivered.
      */
-    fun openScript(label: String): String =
-        "(function(c){try{var sw=navigator.serviceWorker;" +
+    fun openScript(label: String, msgid: String? = null): String {
+        val id = validMsgid(msgid)
+        val params = if (id == null) "c" else "c,m"
+        val data = if (id == null) "conv:c" else "conv:c,msgid:m"
+        val args = if (id == null) jsString(label) else "${jsString(label)},${jsString(id)}"
+        return "(function($params){try{var sw=navigator.serviceWorker;" +
             "if(sw&&typeof MessageEvent==='function'){" +
-            "sw.dispatchEvent(new MessageEvent('message',{data:{type:'push-open',conv:c}}));return true}" +
-            "}catch(e){}return false})(${jsString(label)})"
+            "sw.dispatchEvent(new MessageEvent('message',{data:{type:'push-open',$data}}));return true}" +
+            "}catch(e){}return false})($args)"
+    }
 
     /** JavaScript's encodeURIComponent, over UTF-8. */
     fun encodeUriComponent(s: String): String {

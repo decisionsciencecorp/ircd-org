@@ -45,29 +45,35 @@ origin-restricted `addWebMessageListener` bridge:
 5. Sign-out runs `push.js`'s usual cleanup: it deletes the subscription at the
    sidecar and unregisters from the distributor.
 
-The bearer token never leaves the page. This build has no session tickets
-(`/v1/session/irc-ticket` is not in the sidecar yet), so the session is v1's
-in-memory one. To keep it alive, the activity is not recreated on rotation,
-and Back moves the app to the background instead of closing the page. When
-Android kills the process, the user signs in again. On that sign-in,
-`push.js` registers the stored endpoint again. When a distributor changes the
+The bearer token never leaves the page. When the operator has enabled
+session tickets (`/v1/session/irc-ticket`, `docs/INSTALL.md`), the web client
+keeps its revocable token in the WebView's DOM storage exactly as it does in
+a browser. With **Stay signed in** checked, that token survives Android
+killing the process. Without session tickets the session lives in memory
+only. The activity is not recreated on rotation, and Back moves the app to
+the background instead of closing the page. On each sign-in, `push.js`
+registers the stored endpoint again. When a distributor changes the
 endpoint while the page is open, the app posts the service worker's
 `push-resubscribe` message to the page.
 
 ## Notification taps
 
 A tap starts `MainActivity` with action
-`chat.ircd.android.action.OPEN_CONVERSATION` and extra `conv` (`#channel` or
-`@peer`, from the push payload). `DeepLink.kt` validates the label. Anything
-else, including intents from other apps, opens the start page.
+`chat.ircd.android.action.OPEN_CONVERSATION` with extras `conv` (`#channel`
+or `@peer`) and `msgid`, both from the push payload. `DeepLink.kt` validates
+them. Anything without a valid label, including intents from other apps,
+opens the start page.
 
-- **Page already open:** the app gives the label to the page as the service
-  worker's `{type: "push-open", conv}` message, and the web client opens the
-  conversation once it can (after sign-in, after joining). Nothing reloads,
-  so the session stays.
-- **No page yet:** the app loads `<origin>/?conv=<label>`, the URL the
-  service worker opens. The web client has no permalink routes yet; when
-  they exist, `DeepLink.startUrl` is the one place to change.
+- **Page already open:** the app gives both to the page as the service
+  worker's `{type: "push-open", conv, msgid}` message, and the web client
+  opens the message once it can (after sign-in, after joining). Nothing
+  reloads, so the session stays.
+- **No page yet:** the app loads
+  `<origin>/?conv=<label>#/c/<label>/m/<msgid>`, the URL the service worker
+  opens. The hash is the web client's message permalink.
+
+If the message is gone or the payload had no usable id, the conversation
+opens instead.
 
 ## Runtime config
 
@@ -172,8 +178,8 @@ notifications, taps, camera upload.
   hand to the download manager. Inline images display as usual.
 - WebView older than Chrome 84-class (`WEB_MESSAGE_LISTENER`) gets chat
   without push.
-- Mute and do-not-disturb are the sidecar's to add. The app shows every push
-  it gets.
+- The sidecar holds back pushes for muted conversations and during Do Not
+  Disturb. The app shows every push it gets.
 
 ## Layout
 

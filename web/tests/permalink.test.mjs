@@ -12,6 +12,7 @@ import {
   createPermalinkRouter,
   JOIN_WAIT_MS,
   messagePermalink,
+  notificationLink,
   openPermalink,
   PERMALINK_ERROR,
   parsePermalink,
@@ -495,4 +496,29 @@ test('router: one link at a time; a newer hash replaces a waiting one; drop forg
   w.ready = true;
   assert.equal(w.router.tick(), false);
   assert.equal(w.opened.length, 2);
+});
+
+test('notification: opens the message, or its conversation when the message is gone', async () => {
+  const link = notificationLink('#lab', 'm1');
+  assert.deepEqual(link, { conv: '#lab', msgid: 'm1', root: null, notification: true });
+  for (const [c, id] of [['', 'm1'], [null, 'm1'], ['#lab', ''], ['#lab', undefined], ['#lab', 'a/b'], ['nope', 'm1']]) {
+    assert.equal(notificationLink(c, id), null);
+  }
+
+  let d = world({ convs: { '#lab': conv('#lab') }, contexts: { m1: ctx('#lab', 'm1', { reply_to: 'r1' }) } });
+  assert.deepEqual(await openPermalink(link, d), { ok: true, conv: '#lab', thread: true });
+
+  d = world({ convs: { '#lab': conv('#lab') } });
+  assert.deepEqual(await openPermalink(link, d), { ok: true, conv: '#lab', thread: false });
+  assert.deepEqual(d.calls, [['context', 'm1'], ['open', '#lab']]);
+
+  d = world({ members: [] });
+  assert.deepEqual(await openPermalink(link, d), { ok: false, reason: 'error' });
+
+  const w = routerWorld('');
+  w.router.queue(link);
+  assert.equal(w.router.pending, link);
+  w.ready = true;
+  await w.router.tick();
+  assert.deepEqual(w.opened, [link]);
 });

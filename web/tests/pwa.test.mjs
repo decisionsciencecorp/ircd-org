@@ -1,7 +1,7 @@
 // PWA and static-shell checks: the manifest and icons, the service worker
 // (run in a vm sandbox with fake caches, fetch, clients, and notifications):
 // shell cache and Web Push handlers, and repo-wide guards (no innerHTML, no
-// Forward yet).
+// and the like).
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,6 +9,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { parsePermalink, permalinkHash } from '../public/js/core/permalink.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const pub = join(root, 'public');
@@ -284,7 +285,7 @@ test('service worker: a click focuses a window and opens the conversation there'
   const ev = clickEvent({ conv: '#lab', msgid: 'dsc-2' });
   await w.fire('notificationclick', ev);
   assert.equal(ev.notification.closed, true);
-  assert.deepEqual(front.messages, [{ type: 'push-open', conv: '#lab' }]);
+  assert.deepEqual(front.messages, [{ type: 'push-open', conv: '#lab', msgid: 'dsc-2' }]);
   assert.equal(front.focusCalls, 1);
   assert.deepEqual(back.messages, []);
   assert.deepEqual(other.messages, [], 'other origins are left alone');
@@ -306,7 +307,19 @@ test('service worker: a click with no window open opens the app at the conversat
   await w.fire('notificationclick', clickEvent({ conv: '#lab', msgid: 'dsc-2' }));
   await w.fire('notificationclick', clickEvent({ conv: '@bob' }));
   await w.fire('notificationclick', clickEvent({}));
-  assert.deepEqual(w.opened, ['/?conv=%23lab', '/?conv=%40bob', '/']);
+  await w.fire('notificationclick', clickEvent({ conv: '#lab', msgid: 'no/such id' }));
+  await w.fire('notificationclick', clickEvent({ conv: '@bob', msgid: 'a:b=1' }));
+  assert.deepEqual(w.opened, [
+    '/?conv=%23lab#/c/%23lab/m/dsc-2',
+    '/?conv=%40bob',
+    '/',
+    '/?conv=%23lab',
+    '/?conv=%40bob#/c/%40bob/m/a%3Ab%3D1',
+  ]);
+  // The worker builds the same route the page parses.
+  const hash = new URL(w.opened[4], 'https://chat.test').hash;
+  assert.equal(hash, permalinkHash({ conv: '@bob', msgid: 'a:b=1' }));
+  assert.deepEqual(parsePermalink(hash), { conv: '@bob', msgid: 'a:b=1', root: null });
 });
 
 test('service worker: a replaced subscription asks open windows to register again', async () => {

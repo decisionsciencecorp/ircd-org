@@ -26,6 +26,13 @@ class PushPayloadTest {
     }
 
     @Test
+    fun groupDmHidesItsChannelName() {
+        val p = parse("""{"v":1,"kind":"mention","conv":"#gdm-abc123","from":"alice"}""")!!
+        assertEquals("alice in a group message", p.title)
+        assertEquals("#gdm-abc123", p.conv)
+    }
+
+    @Test
     fun previewBodyWhenTheOperatorAllowsIt() {
         val p = parse("""{"kind":"mention","conv":"#general","from":"alice","body":"hi\u0007 there"}""")!!
         assertEquals("hi there", p.text)
