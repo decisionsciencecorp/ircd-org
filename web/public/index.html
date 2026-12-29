@@ -184,6 +184,10 @@
           <button id="tab-files" type="button" class="conv-tab" data-testid="tab-files" data-tab="files" aria-pressed="false">Files</button>
           <button id="tab-pins" type="button" class="conv-tab" data-testid="tab-pins" data-tab="pins" aria-pressed="false">Pins</button>
         </nav>
+        <div id="bookmarks-bar" class="bookmarks-bar" data-testid="bookmarks-bar" aria-label="Bookmarks" role="region" hidden>
+          <ul id="bookmarks-list" class="bookmarks-list" data-testid="bookmarks-list"></ul>
+          <button id="bookmark-add" type="button" class="bookmark-add" data-testid="bookmark-add" title="Add a bookmark" aria-haspopup="dialog">+ Bookmark</button>
+        </div>
         <div id="api-notice" class="status-bar api-notice" data-testid="api-notice" role="status" hidden></div>
         <div id="invites" class="invites" data-testid="invites"></div>
         <div id="context-bar" class="context-bar" data-testid="context-bar" hidden>
@@ -330,6 +334,22 @@
     </form>
   </dialog>
 
+  <dialog id="bookmark-dialog" class="dialog" data-testid="bookmark-dialog" aria-labelledby="bookmark-dialog-title">
+    <form id="bookmark-form" class="dialog-body" novalidate>
+      <header class="dialog-head"><h2 id="bookmark-dialog-title">Add a bookmark</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
+      <label for="bookmark-url">Link</label>
+      <input id="bookmark-url" data-testid="bookmark-url" type="text" inputmode="url" maxlength="2048" placeholder="https://" autocomplete="off" autocapitalize="none" spellcheck="false">
+      <label for="bookmark-title">Title</label>
+      <input id="bookmark-title" data-testid="bookmark-title" maxlength="120" placeholder="Leave empty to use the site name" autocomplete="off">
+      <p class="muted dialog-hint">Everyone in this conversation sees its bookmarks.</p>
+      <p id="bookmark-error" class="login-error" data-testid="bookmark-error" role="alert" hidden></p>
+      <footer class="dialog-foot">
+        <button id="bookmark-cancel" type="button" class="btn" data-testid="bookmark-cancel">Cancel</button>
+        <button id="bookmark-save" type="submit" class="btn btn-primary" data-testid="bookmark-save">Add</button>
+      </footer>
+    </form>
+  </dialog>
+
   <dialog id="section-dialog" class="dialog" data-testid="section-dialog">
     <form id="section-form" class="dialog-body">
       <header class="dialog-head"><h2 id="section-dialog-title">Create a section</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
@@ -337,6 +357,23 @@
       <input id="section-name-input" data-testid="section-name-input" maxlength="60" placeholder="e.g. Projects" autocomplete="off">
       <p id="section-error" class="login-error" data-testid="section-error" role="alert" hidden></p>
       <footer class="dialog-foot"><button id="section-save" type="submit" class="btn btn-primary" data-testid="section-save">Create</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="forward-dialog" class="dialog forward-dialog" data-testid="forward-dialog" aria-labelledby="forward-title">
+    <form id="forward-form" class="dialog-body">
+      <header class="dialog-head"><h2 id="forward-title">Forward message</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
+      <label for="forward-filter">To</label>
+      <input id="forward-filter" data-testid="forward-filter" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Search channels and people">
+      <ul id="forward-targets" class="forward-targets" data-testid="forward-targets" role="listbox" aria-label="Conversations"></ul>
+      <label for="forward-note">Note (optional)</label>
+      <textarea id="forward-note" data-testid="forward-note" rows="2" maxlength="400" placeholder="Add a message"></textarea>
+      <p class="muted dialog-hint">People who cannot see the original see &#8220;Private message unavailable&#8221;.</p>
+      <p id="forward-error" class="login-error" data-testid="forward-error" role="alert" hidden></p>
+      <footer class="dialog-foot">
+        <button id="forward-cancel" type="button" class="btn" data-testid="forward-cancel">Cancel</button>
+        <button id="forward-send" type="submit" class="btn btn-primary" data-testid="forward-send" disabled>Forward</button>
+      </footer>
     </form>
   </dialog>
 

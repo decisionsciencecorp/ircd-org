@@ -4,7 +4,8 @@
 //! on loopback, scheduled send against a fake IRC server on loopback, and
 //! broadcast mentions (`@channel`, `@here`) with user groups, mutes and
 //! do-not-disturb preferences, and the threads index, unread feed, and
-//! read-all markers, and custom sidebar sections.
+//! read-all markers, custom sidebar sections, and forwarded-message
+//! quotes resolved per caller.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -2024,5 +2025,335 @@ async fn sidebar_sections_survive_restart_and_stay_per_account() {
     assert_eq!(b, json!({"sections": [{"id": "x", "name": "Bob's", "collapsed": false, "convs": ["@alice"]}]}));
     // Clearing is a PUT of the empty list.
     assert_eq!(send(addr, "PUT", uri, &alice, Some(json!({"sections": []}))).await, (200, json!({"sections": []})));
+    running.stop().await.unwrap();
+}
+
+// ---------------------------------------------------------------- Forwarded messages
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forwarded_quotes_never_leak_private_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let gdm = "#gdm-00000000000b";
+    let fwd = |id: &str, who: &str, target: &str, source: &str| {
+        record(id, "PRIVMSG", who, target, "Forwarded a message", json!({"+dsc/quote": source}))
+    };
+    append(
+        &log,
+        &[
+            record("j1", "JOIN", "alice", "#lab", "", json!({})),
+            record("j2", "JOIN", "bob", "#lab", "", json!({})),
+            record("j3", "JOIN", "carol", "#lab", "", json!({})),
+            record("j4", "JOIN", "bob", "#vault", "", json!({})),
+            record("j5", "JOIN", "carol", "#vault", "", json!({})),
+            record("j6", "JOIN", "bob", gdm, "", json!({})),
+            record("j7", "JOIN", "carol", gdm, "", json!({})),
+            record("s1", "PRIVMSG", "bob", "carol", "zebra-dm-text", json!({})),
+            record("s2", "PRIVMSG", "bob", "#vault", "zebra-vault-text", json!({})),
+            record("s3", "PRIVMSG", "carol", gdm, "zebra-gdm-text", json!({})),
+            record("s4", "PRIVMSG", "alice", "#lab", "open text", json!({})),
+            fwd("f1", "bob", "#lab", "s1"),
+            fwd("f2", "bob", "#lab", "s2"),
+            fwd("f3", "bob", "#lab", "s3"),
+            fwd("f4", "bob", "#lab", "nope-unknown"),
+            fwd("f5", "carol", "#lab", "s4"),
+            record("p1", "PART", "carol", "#vault", "", json!({})),
+        ],
+    );
+    let accounts = dir.path().join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+    ))
+    .unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let carol = login(addr, "carol").await;
+    let page = format!("/v1/messages?conv={}", enc("#lab"));
+    let b = eventually(addr, &page, &alice, |b| {
+        b["messages"].as_array().is_some_and(|m| m.len() == 6)
+    })
+    .await;
+    let row = |b: &Value, id: &str| -> Value {
+        b["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["msgid"] == id)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    // alice: third-party DM, private channel, group DM, unknown id all look
+    // the same; the public source resolves.
+    for (f, s) in [("f1", "s1"), ("f2", "s2"), ("f3", "s3"), ("f4", "nope-unknown")] {
+        assert_eq!(row(&b, f)["quoted"], json!({"msgid": s, "unavailable": true}), "{f}");
+    }
+    assert_eq!(row(&b, "f5")["quoted"]["text"], "open text");
+    assert_eq!(row(&b, "f5")["quoted"]["conv"], "#lab");
+    assert!(row(&b, "s4").get("quoted").is_none());
+
+    // The raw bytes of every route alice can call carry no private text.
+    let ids = "f1,f2,f3,f4,f5";
+    for path in [
+        page.clone(),
+        "/v1/messages/f2/context".to_string(),
+        format!("/v1/channels/{}/tags?msgids={ids}", enc("#lab")),
+        format!("/v1/quotes?msgids={ids}"),
+        "/v1/search?q=forwarded".to_string(),
+        "/v1/search?q=zebra".to_string(),
+        "/v1/activity".to_string(),
+        "/v1/unreads/feed".to_string(),
+        "/v1/threads".to_string(),
+        "/v1/dms".to_string(),
+    ] {
+        let r = request(addr, "GET", &path, Some(&alice), None, b"").await;
+        assert_eq!(r.status, 200, "{path}");
+        let raw = String::from_utf8_lossy(&r.body).to_string();
+        assert!(!raw.contains("zebra"), "{path}: {raw}");
+    }
+
+    // carol: party to the DM and in the group DM, but she left #vault.
+    let (_, b) = get(addr, &page, &carol).await;
+    assert_eq!(row(&b, "f1")["quoted"]["text"], "zebra-dm-text");
+    assert_eq!(row(&b, "f1")["quoted"]["conv"], "@bob");
+    assert_eq!(row(&b, "f3")["quoted"]["text"], "zebra-gdm-text");
+    assert_eq!(row(&b, "f2")["quoted"], json!({"msgid": "s2", "unavailable": true}));
+    let (s, b) = get(addr, &format!("/v1/quotes?msgids={ids}"), &carol).await;
+    assert_eq!(s, 200);
+    assert_eq!(b["messages"].as_array().unwrap().len(), 5);
+    assert!(!b.to_string().contains("zebra-vault-text"), "member who left");
+
+    // Deleting the forwarding message drops the quote; it survives a restart.
+    append(&log, &[record("x1", "TAGMSG", "bob", "#lab", "", json!({"+dsc/delete": "f1"}))]);
+    eventually(addr, "/v1/quotes?msgids=f1", &carol, |b| {
+        b["messages"][0]["quoted"].is_null()
+    })
+    .await;
+    running.stop().await.unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let carol = login(addr, "carol").await;
+    let (_, b) = get(addr, &page, &carol).await;
+    assert!(row(&b, "f1").get("quoted").is_none());
+    assert_eq!(row(&b, "f3")["quoted"]["text"], "zebra-gdm-text");
+    running.stop().await.unwrap();
+}
+
+// ---------------------------------------------------------------- Bookmarks and has: search
+
+/// An org-mode operator record (`EVENT-LOG.md` 4.3): `account` is the member
+/// whose status changed, `prefix` who set the mode.
+fn op_record(msgid: &str, command: &str, member: &str, channel: &str, by: &str) -> Value {
+    let mut v = record(msgid, command, member, channel, "", json!({}));
+    v["prefix"] = Value::from(format!("{by}!{by}@dsc.local"));
+    v
+}
+
+fn titles(list: &Value) -> Vec<String> {
+    list["bookmarks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["title"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bookmarks_operators_and_has_search_over_http_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let accounts = dir.path().join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+    ))
+    .unwrap();
+    append(
+        &log,
+        &[
+            // alice created #lab (operator); bob and carol joined as members.
+            record("j1", "JOIN", "alice", "#lab", "", json!({"dsc/op": "1"})),
+            record("j2", "JOIN", "bob", "#lab", "", json!({"dsc/op": "0"})),
+            // A client-settable `+` tag is never trusted.
+            record("j3", "JOIN", "carol", "#lab", "", json!({"+dsc/op": "1"})),
+            record("c1", "PRIVMSG", "alice", "#lab", "ci at https://ci.example/7", json!({})),
+            record("c2", "PRIVMSG", "bob", "#lab", "plain words", json!({})),
+            record("d1", "PRIVMSG", "alice", "bob", "dm HTTP://docs.example", json!({})),
+            record(
+                "r1",
+                "TAGMSG",
+                "carol",
+                "#lab",
+                "",
+                json!({"+draft/react": "👍", "+draft/reply": "c2"}),
+            ),
+        ],
+    );
+
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    let carol = login(addr, "carol").await;
+    eventually(addr, "/v1/search?q=has%3Areaction", &alice, |b| {
+        hit_ids(b) == ["c2"]
+    })
+    .await;
+
+    // ---- Bookmarks: add, validation, list.
+    let add = |token: String, conv: &'static str, title: &'static str, url: &'static str| async move {
+        send(
+            addr,
+            "POST",
+            "/v1/bookmarks",
+            &token,
+            Some(json!({"conv": conv, "title": title, "url": url})),
+        )
+        .await
+    };
+    let (s, b) = add(bob.clone(), "#lab", " Runbook ", "https://example.com/runbook").await;
+    assert_eq!(s, 201, "{b}");
+    assert_eq!(b["title"], "Runbook");
+    assert_eq!(b["added_by"], "bob");
+    assert_eq!(b["can_delete"], true);
+    let by_bob = b["id"].as_i64().unwrap();
+    let (s, b) = add(carol.clone(), "#lab", "Board", "http://board.example:8080/x").await;
+    assert_eq!(s, 201, "{b}");
+    let by_carol = b["id"].as_i64().unwrap();
+    for bad in [
+        "javascript:alert(1)",
+        "data:text/html,<b>x</b>",
+        "file:///etc/passwd",
+        "https://user@example.com/",
+        "https://exa mple.com",
+        "https://",
+    ] {
+        let (s, _) = add(alice.clone(), "#lab", "x", bad).await;
+        assert_eq!(s, 400, "{bad}");
+    }
+    let (s, _) = add(alice.clone(), "@bob", "Spec", "https://spec.example/").await;
+    assert_eq!(s, 201);
+
+    let (s, list) = get(addr, "/v1/bookmarks?conv=%23lab", &carol).await;
+    assert_eq!(s, 200);
+    assert_eq!(titles(&list), ["Runbook", "Board"], "oldest first");
+    assert_eq!(list["bookmarks"][0]["can_delete"], false);
+    assert_eq!(list["bookmarks"][1]["can_delete"], true);
+    let (_, list) = get(addr, "/v1/bookmarks?conv=%23lab", &alice).await;
+    assert_eq!(list["bookmarks"][0]["can_delete"], true, "operator");
+    let (_, list) = get(addr, "/v1/bookmarks?conv=%40alice", &bob).await;
+    assert_eq!(titles(&list), ["Spec"]);
+    assert_eq!(list["bookmarks"][0]["can_delete"], false, "DM: adder only");
+    assert_eq!(get(addr, "/v1/bookmarks?conv=%40bob", &carol).await.1["bookmarks"], json!([]));
+
+    // ---- Deletion: carol (not an operator) cannot remove bob's.
+    let del = |token: String, id: i64| async move {
+        send(addr, "DELETE", &format!("/v1/bookmarks/{id}"), &token, None)
+            .await
+            .0
+    };
+    assert_eq!(del(carol.clone(), by_bob).await, 403);
+    // OP from the log makes her one; DEOP takes it away again.
+    append(&log, &[op_record("o1", "OP", "carol", "#lab", "alice")]);
+    eventually(addr, "/v1/bookmarks?conv=%23lab", &carol, |b| {
+        b["bookmarks"][0]["can_delete"] == true
+    })
+    .await;
+    append(&log, &[op_record("o2", "DEOP", "carol", "#lab", "alice")]);
+    eventually(addr, "/v1/bookmarks?conv=%23lab", &carol, |b| {
+        b["bookmarks"][0]["can_delete"] == false
+    })
+    .await;
+    assert_eq!(del(carol.clone(), by_bob).await, 403);
+    // The operator removes bob's; carol removes her own.
+    assert_eq!(del(alice.clone(), by_bob).await, 204);
+    assert_eq!(del(carol.clone(), by_carol).await, 204);
+    assert_eq!(del(carol.clone(), by_carol).await, 404);
+    let (s, b) = add(bob.clone(), "#lab", "Keep", "https://keep.example/").await;
+    assert_eq!(s, 201);
+    let keep = b["id"].as_i64().unwrap();
+
+    // ---- has: search, alone and combined, with visibility.
+    let (s, b) = send(addr, "PUT", "/v1/pins/c1", &bob, None).await;
+    assert_eq!(s, 200, "{b}");
+    let up = request(
+        addr,
+        "POST",
+        "/v1/files?conv=%23lab&name=plan.png",
+        Some(&alice),
+        Some("application/octet-stream"),
+        PNG,
+    )
+    .await;
+    assert_eq!(up.status, 201);
+    let file_id = up.json()["id"].as_str().unwrap().to_string();
+    // Posted the way the web client does: the file's own URL as the text.
+    let auto = format!("https://chat.example/api/v1/files/{file_id}");
+    append(
+        &log,
+        &[record("f1", "PRIVMSG", "alice", "#lab", &auto, json!({"+dsc/file": file_id}))],
+    );
+    eventually(addr, "/v1/search?q=has%3Afile", &bob, |b| hit_ids(b) == ["f1"]).await;
+    let ids = |q: &'static str, token: String| async move {
+        let (s, b) = search(addr, &token, q).await;
+        assert_eq!(s, 200, "{q}: {b}");
+        hit_ids(&b)
+    };
+    assert_eq!(ids("has:link", alice.clone()).await, ["d1", "c1"], "not the upload URL");
+    assert_eq!(ids("has:link", carol.clone()).await, ["c1"], "no DM of others");
+    assert_eq!(ids("has:pin", bob.clone()).await, ["c1"]);
+    assert_eq!(ids("has:reaction", bob.clone()).await, ["c2"]);
+    assert_eq!(ids("has:link has:pin", bob.clone()).await, ["c1"]);
+    assert_eq!(ids("has:link has:reaction", bob.clone()).await, Vec::<String>::new());
+    assert_eq!(ids("has:file in:#lab from:alice", bob.clone()).await, ["f1"]);
+    assert_eq!(ids("ci has:link", bob.clone()).await, ["c1"]);
+    assert_eq!(ids("has:link on:2026-12-28", alice.clone()).await, ["d1", "c1"]);
+    assert_eq!(ids("has:link before:2026-12-28", alice.clone()).await, Vec::<String>::new());
+    let (s, b) = search(addr, &alice, "has:links").await;
+    assert_eq!(s, 400, "{b}");
+
+    // ---- Restart: bookmarks and operator status survive; PART clears it.
+    running.stop().await.unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let carol = login(addr, "carol").await;
+    let (_, list) = get(addr, "/v1/bookmarks?conv=%23lab", &alice).await;
+    assert_eq!(titles(&list), ["Keep"]);
+    assert_eq!(list["bookmarks"][0]["can_delete"], true);
+    let (s, b) = search(addr, &alice, "has:pin").await;
+    assert_eq!((s, hit_ids(&b)), (200, vec!["c1".to_string()]));
+    append(
+        &log,
+        &[
+            record("p1", "PART", "alice", "#lab", "", json!({})),
+            record("j4", "JOIN", "alice", "#lab", "", json!({"dsc/op": "0"})),
+        ],
+    );
+    eventually(addr, "/v1/bookmarks?conv=%23lab", &alice, |b| {
+        b["bookmarks"][0]["can_delete"] == false
+    })
+    .await;
+    let r = request(addr, "DELETE", &format!("/v1/bookmarks/{keep}"), Some(&alice), None, b"").await;
+    assert_eq!(r.status, 403);
+    // A non-member sees nothing and can change nothing.
+    append(&log, &[record("p2", "PART", "carol", "#lab", "", json!({}))]);
+    eventually(addr, "/v1/search?q=has%3Apin", &carol, |b| hit_ids(b).is_empty()).await;
+    assert_eq!(get(addr, "/v1/bookmarks?conv=%23lab", &carol).await.0, 404);
+    let r = request(addr, "DELETE", &format!("/v1/bookmarks/{keep}"), Some(&carol), None, b"").await;
+    assert_eq!(r.status, 404);
     running.stop().await.unwrap();
 }

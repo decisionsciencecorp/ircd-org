@@ -4,7 +4,8 @@
 //!   message. The target's text is replaced and it is marked edited.
 //! - Delete: a `TAGMSG` tagged `+dsc/delete=<msgid>`. The target's text is
 //!   cleared, it is marked deleted, and its search entry, reactions, pins,
-//!   saves, activity items, and file link are removed.
+//!   saves, activity items, file link, and quote (`+dsc/quote`) are removed.
+//!   An edit keeps the quote.
 //!
 //! Both require the sender to be the target's author, the target to be in
 //! the same conversation, and the target not to be deleted already.
@@ -51,7 +52,8 @@ pub fn delete(conn: &Connection, target: &str, conv: &str, sender: &str) -> Resu
         return Ok(false);
     };
     conn.execute(
-        "UPDATE messages SET text = '', deleted = 1, file_id = NULL WHERE msgid = ?1",
+        "UPDATE messages SET text = '', deleted = 1, file_id = NULL, quote_msgid = NULL
+          WHERE msgid = ?1",
         params![target],
     )?;
     search::unindex(conn, r.seq)?;

@@ -84,13 +84,15 @@ export function historyPlan(have, want) {
 
 /**
  * Actions for a message, shared by the desktop "More" menu and the touch
- * action sheet. Copy link and Forward are deliberately absent until their
- * own cards land.
+ * action sheet.
  *
  * `where`: 'main' | 'thread'. `own`: the signed-in user wrote it.
  * `sheet`: include the actions the desktop toolbar shows as buttons (react).
+ * `link`: offer Copy link (a permalink to the message).
+ * `forward`: offer Forward (features.canForward: the sidecar is up and the
+ * message was sent).
  */
-export function messageActions({ own = false, where = 'main', pinned = false, threads = true, sheet = false } = {}) {
+export function messageActions({ own = false, where = 'main', pinned = false, threads = true, sheet = false, link = true, forward = false } = {}) {
   const out = [];
   if (sheet) out.push({ id: 'react', label: 'Add reaction', icon: 'smile' });
   if (where === 'main' && threads) out.push({ id: 'reply', label: 'Reply in thread', icon: 'thread' });
@@ -98,6 +100,8 @@ export function messageActions({ own = false, where = 'main', pinned = false, th
   out.push({ id: 'pin', label: pinned ? 'Unpin from conversation' : 'Pin to conversation', icon: 'pin' });
   out.push({ id: 'save', label: 'Save for later', icon: 'bookmark' });
   if (where === 'main') out.push({ id: 'unread', label: 'Mark unread', icon: 'unread' });
+  if (link) out.push({ id: 'copy-link', label: 'Copy link', icon: 'link' });
+  if (forward) out.push({ id: 'forward', label: 'Forward', icon: 'forward' });
   if (own) out.push({ id: 'delete', label: 'Delete message', icon: 'trash', danger: true });
   return out;
 }
@@ -105,7 +109,8 @@ export function messageActions({ own = false, where = 'main', pinned = false, th
 /**
  * Run a message action from the menu or the action sheet. Sidecar actions go
  * to `features`; the ones that need the screen (reply opens a thread, edit
- * opens the inline editor, delete asks first) go to `ui`.
+ * opens the inline editor, delete asks first, copy link needs the clipboard,
+ * forward opens its dialog) go to `ui`.
  * Returns what the handler returns, or false for an unknown id.
  */
 export function runMessageAction(id, { features, conv, msg, ui = {} }) {
@@ -122,6 +127,10 @@ export function runMessageAction(id, { features, conv, msg, ui = {} }) {
       return ui.edit ? ui.edit() : false;
     case 'delete':
       return ui.remove ? ui.remove() : false;
+    case 'copy-link':
+      return ui.copyLink ? ui.copyLink() : false;
+    case 'forward':
+      return ui.forward ? ui.forward() : false;
     default:
       return false;
   }

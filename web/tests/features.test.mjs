@@ -17,6 +17,7 @@ import {
 } from '../public/js/core/features.js';
 import { threadItems } from '../public/js/core/meta.js';
 import { messageActions, runMessageAction } from '../public/js/core/mobile.js';
+import { openPermalink, parsePermalink, permalinkDeps } from '../public/js/core/permalink.js';
 import { createPush } from '../public/js/core/push.js';
 import { getConversation } from '../public/js/core/state.js';
 import { byteLength, createDraftStore, DRAFT_SYNC_MS, draftKey } from '../public/js/core/drafts.js';
@@ -573,6 +574,79 @@ test('search: results, paging by offset, plain errors, empty queries', async () 
   assert.equal(state.side.status, 'ok');
   await features.search('   ');
   assert.equal(state.side.search.error, 'Type something to search for.');
+
+  // has: filters go to the sidecar as typed; only has: is a valid query.
+  const n = sc.callsTo('GET', '/v1/search').length;
+  await features.search('has:link has:pin');
+  assert.equal(sc.callsTo('GET', '/v1/search').at(-1).query.get('q'), 'has:link has:pin');
+  assert.equal(state.side.search.error, null);
+  assert.equal(state.side.search.results.length, SEARCH_PAGE);
+  // An unknown has: value is named without a request (the sidecar would say 400).
+  await features.search('deploy has:image');
+  assert.equal(sc.callsTo('GET', '/v1/search').length, n + 1);
+  assert.equal(state.side.search.error, 'has:image is not a search filter. Use has:file, has:link, has:pin, has:reaction.');
+  assert.deepEqual(state.side.search.results, []);
+  assert.equal(state.side.search.loading, false);
+});
+
+test('bookmarks: loaded when a conversation opens, refreshed by reconcile, reset on sign-out', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.bookmarks.push({ id: 7, key: '#general', title: 'Runbook', url: 'https://wiki.example/run', added_by: 'bob', created_at: '2026-12-28T12:00:00.000Z' });
+    },
+  });
+  const { features, state, sc, clock, client } = t;
+  assert.equal(state.activeKey, '#general');
+  const bm = features.bookmarks;
+  let v = bm.view('#general');
+  assert.deepEqual(v.items.map((b) => [b.title, b.href, b.canDelete]), [['Runbook', 'https://wiki.example/run', false]]);
+  assert.ok(state.side.bookmarksRev > 0, 'changes re-render the app');
+
+  // Another member adds one; the reconcile poll picks it up.
+  sc.bookmarks.push({ id: 8, key: '#general', title: 'Board', url: 'javascript:alert(1)', added_by: 'carol', created_at: '2026-12-28T12:00:00.000Z' });
+  await settle(clock, RECONCILE_MS + 100);
+  v = bm.view('#general');
+  assert.deepEqual(v.items.map((b) => [b.title, b.href]), [['Runbook', 'https://wiki.example/run'], ['Board', null]]);
+
+  // Add and remove through the store.
+  const res = await bm.add('Docs', 'docs.example');
+  assert.equal(res.ok, true);
+  assert.equal(sc.callsTo('POST', '/v1/bookmarks').at(-1).body.conv, '#general');
+  assert.equal((await bm.remove(res.bookmark.id)).ok, true);
+  assert.equal((await bm.remove(7)).ok, false, "bob's, and alice is no operator");
+
+  // Opening a DM follows it; back again reloads the channel.
+  client.openDm('bob');
+  await flush();
+  assert.equal(state.activeKey, 'bob');
+  assert.equal(bm.key, 'bob');
+  assert.equal(sc.callsTo('GET', '/v1/bookmarks').at(-1).query.get('conv'), '@bob');
+  assert.deepEqual(bm.view('bob').items, []);
+  assert.equal(bm.view('#general'), null);
+  assert.equal(features.openConversation('#general'), true);
+  await flush();
+  assert.equal(bm.view('#general').items.length, 2);
+
+  // Sidecar down: hidden; back up: shown again.
+  sc.down = true;
+  await settle(clock, RECONCILE_MS + 100);
+  assert.equal(state.side.status, 'down');
+  assert.equal(bm.view('#general'), null);
+
+  features.signOut();
+  assert.equal(bm.key, null);
+});
+
+test('bookmarks: an older sidecar without the route hides the bar', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.on('GET', '/v1/bookmarks', () => ({ status: 404, body: { error: 'not found' } }));
+    },
+  });
+  const { features, state } = t;
+  assert.equal(features.bookmarks.status, 'hidden');
+  assert.equal(features.bookmarks.view('#general'), null);
+  assert.equal(state.side.status, 'ok', 'a 404 does not mark the sidecar down');
 });
 
 test('jumpTo: loaded messages, thread replies, contiguous and detached context, failures', async () => {
@@ -635,6 +709,68 @@ test('jumpTo: loaded messages, thread replies, contiguous and detached context, 
   assert.ok(state.toasts.length > toasts);
   assert.equal(await features.jumpTo('bogus', 'x'), false);
   client.setActive('#general');
+});
+
+test('permalinks: real features resolve DM links for the other side, open threads, fail quietly', async () => {
+  // bob opens links alice copied: her `@bob` is his `@alice`.
+  const t = await boot({
+    account: 'bob',
+    password: 'pw2',
+    setup(sc) {
+      sc.on('GET', '/v1/messages/([^/]+)/context', (req) => {
+        const id = req.params[0];
+        if (id === 'dse-40') {
+          return { conv: '@alice', msgid: id, messages: [apiMsg('dse-40', 'alice', 'dm text', { target: 'bob' })], has_older: false, has_newer: false };
+        }
+        if (id === 'dse-7') return { conv: '#general', msgid: id, messages: [apiMsg('dse-7', 'carol', 'in a thread', { reply_to: 'dsc1' })] };
+        if (id === 'dsc1') return { conv: '#general', msgid: id, messages: [apiMsg('dsc1', 'bob', 'history 1')] };
+        if (id === 'dsc-boom') return { status: 500, body: { error: 'x' } };
+        return { status: 404, body: { error: 'not found' } };
+      });
+      sc.on('GET', '/v1/threads/([^/]+)', () => ({ parent: apiMsg('dsc1', 'bob', 'history 1'), replies: [], has_more: false }));
+    },
+  });
+  const { features, state, client, sc } = t;
+  const threads = [];
+  const deps = permalinkDeps({
+    features,
+    client,
+    openThread: (conv, root) => {
+      threads.push(root);
+      features.openThread(conv.name, root);
+    },
+  });
+  const open = (hash) => openPermalink(parsePermalink(hash), deps);
+
+  const toasts = state.toasts.length;
+  assert.deepEqual(await open('#/c/%40bob/m/dse-40'), { ok: true, conv: '@alice', thread: false });
+  assert.equal(state.activeKey, 'alice');
+  assert.equal(state.side.highlight.msgid, 'dse-40');
+  assert.equal(sc.callsTo('GET', '/v1/messages/dse-40/context').length, 1, 'the context fetched for the link is reused');
+
+  assert.deepEqual(await open('#/c/%23general/t/dsc1/m/dse-7'), { ok: true, conv: '#general', thread: true });
+  assert.equal(state.activeKey, '#general');
+  assert.equal(state.side.thread.root, 'dsc1');
+  assert.deepEqual({ msgid: state.side.highlight.msgid, where: state.side.highlight.where }, { msgid: 'dse-7', where: 'thread' });
+
+  features.closeThread();
+  assert.deepEqual(await open('#/c/%23general/t/dsc1'), { ok: true, conv: '#general', thread: true });
+  assert.deepEqual(threads, ['dsc1']);
+  assert.equal(state.side.thread.root, 'dsc1');
+  assert.equal(state.side.highlight.where, 'main');
+
+  // A missing message: one request (no ingest retries), no toast from features.
+  const n = sc.callsTo('GET', '/v1/messages/dsc-gone/context').length;
+  assert.deepEqual(await open('#/c/%23general/m/dsc-gone'), { ok: false, reason: 'error' });
+  assert.equal(sc.callsTo('GET', '/v1/messages/dsc-gone/context').length, n + 1);
+  assert.deepEqual(await open('#/c/%23secret'), { ok: false, reason: 'error' });
+  assert.equal(state.toasts.length, toasts, 'features stayed quiet; the app shows one error');
+  // A sidecar failure is still the same answer for the link.
+  assert.deepEqual(await open('#/c/%23general/m/dsc-boom'), { ok: false, reason: 'error' });
+
+  // jumpTo quiet: no "You are not in" toast either.
+  assert.equal(await features.jumpTo('#elsewhere', 'dsc1', { quiet: true }), false);
+  assert.equal(state.toasts.length, toasts);
 });
 
 test('files: upload then post, 413, live file resolution, inline blobs, Files tab, delete', async () => {
@@ -937,6 +1073,8 @@ test('without the sidecar the shell behaves as before', async () => {
   assert.equal(features.canLoadOlder('#general'), client.canLoadOlder('#general'));
   await features.search('x');
   assert.equal(state.side.search.error, NOTICES.needsApi);
+  assert.equal(features.bookmarks.view('#general'), null);
+  assert.equal(features.bookmarks.key, null);
   features.pageHide();
   features.signOut();
   assert.equal(sc.calls.length, 0);
@@ -975,13 +1113,16 @@ test('mobile action sheet: offers the right actions and runs them through the si
   const theirs = g.log.byMsgid.get('dsc2');
   const mine = g.log.byMsgid.get('dsc9');
   // The same inputs app.js passes for a tap on a message.
-  const sheetFor = (msg, where) => messageActions({ own: features.isOwn(msg), where, pinned: msg.pinned, threads: features.threadsOn(), sheet: true });
+  const sheetFor = (msg, where) =>
+    messageActions({ own: features.isOwn(msg), where, pinned: msg.pinned, threads: features.threadsOn(), sheet: true, forward: features.canForward(msg) });
   const ids = (list) => list.map((a) => a.id);
 
-  assert.deepEqual(ids(sheetFor(theirs, 'main')), ['react', 'reply', 'pin', 'save', 'unread']);
-  assert.deepEqual(ids(sheetFor(mine, 'main')), ['react', 'reply', 'edit', 'pin', 'save', 'unread', 'delete']);
-  assert.deepEqual(ids(sheetFor(mine, 'thread')), ['react', 'edit', 'pin', 'save', 'delete']);
-  for (const a of [...sheetFor(mine, 'main'), ...sheetFor(theirs, 'thread')]) assert.doesNotMatch(a.id, /copy|forward/);
+  assert.deepEqual(ids(sheetFor(theirs, 'main')), ['react', 'reply', 'pin', 'save', 'unread', 'copy-link', 'forward']);
+  assert.deepEqual(ids(sheetFor(mine, 'main')), ['react', 'reply', 'edit', 'pin', 'save', 'unread', 'copy-link', 'forward', 'delete']);
+  assert.deepEqual(ids(sheetFor(mine, 'thread')), ['react', 'edit', 'pin', 'save', 'copy-link', 'forward', 'delete']);
+  // Forward needs the sidecar and a sent message.
+  assert.equal(features.canForward({ ...mine, pending: true }), false);
+  assert.equal(features.canForward({ ...theirs, deleted: true }), false);
 
   // React from the sheet's emoji row.
   let n = s.sent.length;
@@ -1022,7 +1163,7 @@ test('mobile action sheet: with the sidecar down there is no Reply in thread', a
   assert.equal(features.threadsOn(), false);
   const msg = t.conv('#general').log.byMsgid.get('dsc2');
   const list = messageActions({ own: features.isOwn(msg), where: 'main', pinned: msg.pinned, threads: features.threadsOn(), sheet: true });
-  assert.deepEqual(list.map((a) => a.id), ['react', 'pin', 'save', 'unread']);
+  assert.deepEqual(list.map((a) => a.id), ['react', 'pin', 'save', 'unread', 'copy-link']);
 });
 
 // ---------------------------------------------------------------- Web Push

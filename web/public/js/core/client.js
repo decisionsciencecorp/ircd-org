@@ -24,7 +24,8 @@ import {
   serializeLine,
   splitFrame,
 } from './irc.js';
-import { oldestSelector } from './messages.js';
+import { isQuoteId, oldestSelector, QUOTE_TAG } from './messages.js';
+import { forwardBody } from './forward.js';
 import { isGroupDmName, reactTag, replyTag, TAGS, unreactTag } from './meta.js';
 import { createPacer } from './pacer.js';
 import { authenticateChunks, plainPayload, SASL_FAILURE_NUMERICS } from './sasl.js';
@@ -563,7 +564,9 @@ export function createClient({
     if (!m) return;
     if (self) {
       // echo-message copy of our own line (or our message from another session).
-      dispatch({ type: 'echo', target, ...m });
+      const echo = { type: 'echo', target, ...m };
+      dispatch(echo);
+      emitQuoted(target, echo.result);
       return;
     }
     const action = { type: 'message', target: convName, convType: channel ? 'channel' : 'dm', ...m };
@@ -584,6 +587,13 @@ export function createClient({
     if (action.result && action.result.added) {
       emit({ type: 'incoming', target: convName, msg: action.result.msg, channel, mention });
     }
+    emitQuoted(convName, action.result);
+  }
+
+  /** A forward arrived live: its quote card needs the sidecar (features.js). */
+  function emitQuoted(target, result) {
+    const m = result && result.msg;
+    if (m && m.msgid && m.quoteId && !m.quoted) emit({ type: 'quoted', target, msg: m });
   }
 
   function onTagmsg(msg) {
@@ -1144,6 +1154,22 @@ export function createClient({
         fileId: file.id,
       });
       sendLine(serializeLine('PRIVMSG', [target, url], tags, { trailing: true }));
+      return true;
+    },
+
+    /**
+     * Forward message `quoteId` to `target`: one PRIVMSG tagged
+     * `+dsc/quote=<quoteId>` whose text is the note (or the placeholder).
+     * Only the msgid goes on the wire, never the quoted text.
+     */
+    sendForward(target, quoteId, note = '') {
+      if (!target || !isQuoteId(quoteId)) return false;
+      if (!requireReady() || !requireTags()) return false;
+      const nick = selfNick();
+      const body = splitByBytes(forwardBody(note), maxMessageBytes({ nick, user: nick, target }))[0];
+      localSeq += 1;
+      dispatch({ type: 'localEcho', id: `local-${localSeq}`, target, text: body, time: now(), pending: hasCap('echo-message'), quoteId });
+      sendLine(serializeLine('PRIVMSG', [target, body], { [QUOTE_TAG]: quoteId }, { trailing: true }));
       return true;
     },
 

@@ -73,6 +73,7 @@ export function createSide() {
     blobRev: 0,
     triageRev: 0, // core/triage.js store revision (Unreads and Threads views)
     sectionsRev: 0, // core/sections.js store revision (custom sidebar sections)
+    bookmarksRev: 0, // core/bookmarks.js revision (the open conversation's bookmark bar)
     // Mutes (GET /v1/mutes and the `muted` flags of GET /v1/unread):
     // conversation key -> {muteMentions}. See core/notify-prefs.js.
     mutes: new Map(),
@@ -455,6 +456,7 @@ export function reduce(state, action) {
         replyTo: a.replyTo,
         file: a.file,
         fileId: a.fileId,
+        quoteId: a.quoteId,
       });
       break;
     }

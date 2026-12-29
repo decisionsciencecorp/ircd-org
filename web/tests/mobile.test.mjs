@@ -95,11 +95,14 @@ test('history plan keeps the browser back button in step with the sheets', () =>
 });
 
 test('message actions: own vs others, main vs thread, pin label', () => {
-  assert.deepEqual(ids(messageActions({ own: false, where: 'main' })), ['reply', 'pin', 'save', 'unread']);
-  assert.deepEqual(ids(messageActions({ own: true, where: 'main' })), ['reply', 'edit', 'pin', 'save', 'unread', 'delete']);
-  assert.deepEqual(ids(messageActions({ own: true, where: 'thread' })), ['edit', 'pin', 'save', 'delete']);
-  assert.deepEqual(ids(messageActions({ own: false, where: 'main', threads: false })), ['pin', 'save', 'unread']);
-  assert.deepEqual(ids(messageActions()), ['reply', 'pin', 'save', 'unread']);
+  assert.deepEqual(ids(messageActions({ own: false, where: 'main' })), ['reply', 'pin', 'save', 'unread', 'copy-link']);
+  assert.deepEqual(ids(messageActions({ own: true, where: 'main' })), ['reply', 'edit', 'pin', 'save', 'unread', 'copy-link', 'delete']);
+  assert.deepEqual(ids(messageActions({ own: true, where: 'thread' })), ['edit', 'pin', 'save', 'copy-link', 'delete']);
+  assert.deepEqual(ids(messageActions({ own: false, where: 'main', threads: false })), ['pin', 'save', 'unread', 'copy-link']);
+  assert.deepEqual(ids(messageActions()), ['reply', 'pin', 'save', 'unread', 'copy-link']);
+  assert.deepEqual(ids(messageActions({ link: false })), ['reply', 'pin', 'save', 'unread']);
+  const copy = messageActions().find((a) => a.id === 'copy-link');
+  assert.deepEqual(copy, { id: 'copy-link', label: 'Copy link', icon: 'link' });
   const pin = (pinned) => messageActions({ pinned }).find((a) => a.id === 'pin').label;
   assert.equal(pin(false), 'Pin to conversation');
   assert.equal(pin(true), 'Unpin from conversation');
@@ -108,21 +111,27 @@ test('message actions: own vs others, main vs thread, pin label', () => {
   for (const a of messageActions({ own: true, sheet: true })) assert.ok(a.label && a.icon, a.id);
 });
 
-test('action sheet: react, reply, edit/delete, pin, save, mark unread; never Copy link or Forward', () => {
+test('action sheet: react, reply, edit/delete, pin, save, mark unread, copy link; Forward only when offered', () => {
   const sheet = messageActions({ own: true, where: 'main', sheet: true });
-  assert.deepEqual(ids(sheet), ['react', 'reply', 'edit', 'pin', 'save', 'unread', 'delete']);
-  // Copy link (#9050) and Forward (#9051) wait for their own cards.
+  assert.deepEqual(ids(sheet), ['react', 'reply', 'edit', 'pin', 'save', 'unread', 'copy-link', 'delete']);
+  assert.deepEqual(
+    ids(messageActions({ own: true, where: 'main', sheet: true, forward: true })),
+    ['react', 'reply', 'edit', 'pin', 'save', 'unread', 'copy-link', 'forward', 'delete'],
+  );
   const combos = [];
   for (const own of [true, false]) {
     for (const where of ['main', 'thread']) {
-      for (const sheetOn of [true, false]) combos.push(messageActions({ own, where, sheet: sheetOn, pinned: own }));
+      for (const sheetOn of [true, false]) {
+        for (const forward of [true, false]) combos.push([forward, messageActions({ own, where, sheet: sheetOn, pinned: own, forward })]);
+      }
     }
   }
-  for (const list of combos) {
-    for (const a of list) {
-      assert.doesNotMatch(a.id, /copy|link|forward|share/i);
-      assert.doesNotMatch(a.label, /copy|link|forward|share/i);
-    }
+  for (const [forward, list] of combos) {
+    // Forward (#9051) appears exactly when the caller offers it (the sidecar is up).
+    assert.equal(list.filter((a) => a.id === 'forward').length, forward ? 1 : 0);
+    for (const a of list) assert.doesNotMatch(a.id, /share/i);
+    // Every message, in either place, offers Copy link.
+    assert.equal(list.filter((a) => a.id === 'copy-link').length, 1);
   }
 });
 
@@ -134,7 +143,7 @@ test('runMessageAction: sidecar actions go to features, screen actions to the ui
     markUnread: (...a) => calls.push(['unread', ...a]) && 'u',
   };
   const msg = { msgid: 'm1', pinned: false };
-  const ui = { reply: () => 'r', edit: () => 'e', remove: () => 'd' };
+  const ui = { reply: () => 'r', edit: () => 'e', remove: () => 'd', copyLink: () => 'c' };
   assert.equal(runMessageAction('pin', { features, conv: '#a', msg, ui }), 'p');
   assert.equal(runMessageAction('pin', { features, conv: '#a', msg: { ...msg, pinned: true }, ui }), 'p');
   assert.equal(runMessageAction('save', { features, conv: '#a', msg, ui }), 's');
@@ -151,8 +160,11 @@ test('runMessageAction: sidecar actions go to features, screen actions to the ui
   assert.equal(runMessageAction('reply', { features, conv: '#a', msg }), false);
   assert.equal(runMessageAction('edit', { features, conv: '#a', msg }), false);
   assert.equal(runMessageAction('delete', { features, conv: '#a', msg }), false);
-  assert.equal(runMessageAction('forward', { features, conv: '#a', msg, ui }), false);
-  assert.equal(runMessageAction('copy-link', { features, conv: '#a', msg, ui }), false);
+  assert.equal(runMessageAction('forward', { features, conv: '#a', msg, ui }), false, 'no ui.forward');
+  assert.equal(runMessageAction('forward', { features, conv: '#a', msg, ui: { ...ui, forward: () => 'f' } }), 'f');
+  assert.equal(runMessageAction('share', { features, conv: '#a', msg, ui }), false);
+  assert.equal(runMessageAction('copy-link', { features, conv: '#a', msg, ui }), 'c');
+  assert.equal(runMessageAction('copy-link', { features, conv: '#a', msg }), false);
 });
 
 test('the conversation is on screen only when its sheet is open on a phone', () => {

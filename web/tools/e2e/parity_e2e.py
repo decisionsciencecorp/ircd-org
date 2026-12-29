@@ -83,7 +83,8 @@ class Api:
         return json.loads(raw) if raw else None
 
 
-def run(name, doc, flow, users=("alice", "bob")):
+def run(name, doc, flow, users=("alice", "bob"), extra=()):
+    """`extra`: more lab accounts with no browser (for raw IRC clients)."""
     ap = argparse.ArgumentParser(description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--shots", default="e2e-shots")
     ap.add_argument("--headed", action="store_true")
@@ -98,6 +99,8 @@ def run(name, doc, flow, users=("alice", "bob")):
 
     stack = FeatureStack(ircd_bin, hist_bin, keep=args.keep or os.environ.get("KEEP_TMP") == "1")
     stack.session_tickets = True
+    for user in extra:
+        stack.accounts[user] = secrets.token_urlsafe(18)
 
     def on_term(_sig, _frm):
         raise KeyboardInterrupt

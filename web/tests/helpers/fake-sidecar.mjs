@@ -35,6 +35,12 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
     pushKey: null,
     /** Stored push subscriptions: {id, account, endpoint, p256dh, auth, label, created}. */
     pushSubs: [],
+    /**
+     * Forward quotes for GET /v1/quotes: forwarding msgid -> `quoted` (an
+     * object, null, or (account) => quoted for a per-caller answer). Ids not
+     * in the map are omitted, like messages not ingested yet.
+     */
+    quotes: new Map(),
     /** Override or add a route. `pattern` is a regex source matched against the path. */
     on(method, pattern, fn) {
       routes.unshift({ method, re: new RegExp(`^${pattern}$`), fn });
@@ -181,6 +187,15 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
     return JSON.parse(JSON.stringify(t));
   });
   sc.on('GET', '/v1/channels/([^/]+)/tags', () => ({ channel: '#general', messages: [] }));
+  sc.on('GET', '/v1/quotes', (req) => ({
+    messages: (req.query.get('msgids') || '')
+      .split(',')
+      .filter((id) => id && sc.quotes.has(id))
+      .map((id) => {
+        const q = sc.quotes.get(id);
+        return { msgid: id, quoted: typeof q === 'function' ? q(req.account) : q };
+      }),
+  }));
   sc.on('GET', '/v1/dms/([^/]+)/messages', (req) => ({ peer: req.params[0], messages: [], has_more: false }));
   sc.on('GET', '/v1/files', (req) => ({ conv: req.query.get('conv'), files: [], has_more: false }));
 
@@ -614,6 +629,56 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
     if (Boolean(next.quiet_start) !== Boolean(next.quiet_end)) return { status: 400, body: { error: 'set both quiet_start and quiet_end, or neither' } };
     sc.prefs.set(req.account, next);
     return prefsView(req.account);
+  });
+  // Bookmarks (sidecar docs/API.md "Bookmarks"). Channels are readable when
+  // in `sc.channels`; `sc.bookmarkOps` holds "#channel account" operator pairs.
+  /** Stored bookmarks: {id, key, title, url, added_by, created_at}. */
+  sc.bookmarks = [];
+  sc.bookmarkOps = new Set();
+  let bookmarkSeq = 0;
+  const bmMissing = { status: 404, body: { error: 'not found' } };
+  // A conv label as a storage key for `account` ('#chan', or 'd:a,b' for a DM), or null.
+  const bmKey = (label, account) => {
+    if (!muteConv(label)) return null;
+    if (label.startsWith('#')) return lc(label);
+    return `d:${[lc(account), lc(label.slice(1))].sort().join(',')}`;
+  };
+  const bmVisible = (key, account) =>
+    key.startsWith('#') ? sc.channels.map(lc).includes(key) : key.slice(2).split(',').includes(lc(account));
+  const bmView = (b, account) => {
+    const conv = b.key.startsWith('#') ? b.key : `@${b.key.slice(2).split(',').find((x) => x !== lc(account)) || lc(account)}`;
+    const op = b.key.startsWith('#') && sc.bookmarkOps.has(`${b.key} ${lc(account)}`);
+    return { id: b.id, conv, title: b.title, url: b.url, added_by: b.added_by, created_at: b.created_at, can_delete: op || lc(b.added_by) === lc(account) };
+  };
+  sc.on('GET', '/v1/bookmarks', (req) => {
+    const key = bmKey(req.query.get('conv'), req.account);
+    if (!key) return { status: 400, body: { error: 'bad conv (use #channel or @peer)' } };
+    if (!bmVisible(key, req.account)) return bmMissing;
+    const list = sc.bookmarks.filter((b) => b.key === key).map((b) => bmView(b, req.account));
+    return { conv: key.startsWith('#') ? key : `@${lc(req.query.get('conv').slice(1))}`, bookmarks: list };
+  });
+  sc.on('POST', '/v1/bookmarks', (req) => {
+    const key = bmKey(req.body?.conv, req.account);
+    if (!key) return { status: 400, body: { error: 'bad conv (use #channel or @peer)' } };
+    const title = String(req.body?.title ?? '').trim();
+    if (!title || [...title].length > 120) return { status: 400, body: { error: 'title must be 1-120 characters without control characters' } };
+    const url = String(req.body?.url ?? '').trim();
+    if (!/^https?:\/\/[^\s/?#@]+/i.test(url) || url.length > 2048) return { status: 400, body: { error: 'url must be an http or https link with a host' } };
+    if (!bmVisible(key, req.account)) return bmMissing;
+    if (sc.bookmarks.filter((b) => b.key === key).length >= 50) return { status: 409, body: { error: 'too many bookmarks in this conversation' } };
+    bookmarkSeq += 1;
+    const b = { id: bookmarkSeq, key, title, url, added_by: req.account, created_at: '2026-12-28T12:00:00.000Z' };
+    sc.bookmarks.push(b);
+    return { status: 201, body: bmView(b, req.account) };
+  });
+  sc.on('DELETE', '/v1/bookmarks/([^/]+)', (req) => {
+    const b = sc.bookmarks.find((x) => String(x.id) === req.params[0]);
+    if (!b || !bmVisible(b.key, req.account)) return bmMissing;
+    if (!bmView(b, req.account).can_delete) {
+      return { status: 403, body: { error: 'only whoever added a bookmark or a channel operator can remove it' } };
+    }
+    sc.bookmarks = sc.bookmarks.filter((x) => x !== b);
+    return { status: 204 };
   });
   return sc;
 }

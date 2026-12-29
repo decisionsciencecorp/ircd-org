@@ -14,6 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::files::FileInfo;
+use crate::quotes::Quoted;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS ingest_state (
@@ -185,6 +186,12 @@ pub struct Message {
     pub file: Option<FileInfo>,
     #[serde(skip)]
     pub file_id: Option<String>,
+    #[serde(skip)]
+    pub quote_msgid: Option<String>,
+    /// A forwarded message (`+dsc/quote`), resolved for the caller. Absent
+    /// (not `null`) on ordinary and deleted messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<Quoted>,
 }
 
 /// One reaction value on a message with who added it.
@@ -239,6 +246,9 @@ pub struct TagInfo {
     pub text: Option<String>,
     pub pinned: bool,
     pub file: Option<FileInfo>,
+    /// As in [`Message::quoted`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<Quoted>,
 }
 
 /// A thread root and its replies, oldest first.
@@ -319,6 +329,8 @@ fn migrate(conn: &Connection) -> Result<()> {
     add_column(conn, "messages", "deleted", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(conn, "messages", "file_id", "TEXT")?;
     conn.execute_batch("CREATE INDEX IF NOT EXISTS messages_file ON messages (file_id);")?;
+    // Before any backfill below: they read rows with `MSG_COLS`.
+    crate::quotes::migrate(conn)?;
     reroot_threads(conn)?;
     crate::files::migrate(conn)?;
     crate::pins::migrate(conn)?;
@@ -336,6 +348,8 @@ fn migrate(conn: &Connection) -> Result<()> {
     crate::scheduled::migrate(conn)?;
     crate::prefs::migrate(conn)?;
     crate::sections::migrate(conn)?;
+    crate::ops::migrate(conn)?;
+    crate::bookmarks::migrate(conn)?;
     sessions_migrate(conn)?;
     Ok(())
 }
@@ -707,7 +721,7 @@ pub fn visible_sql(me: &str) -> String {
 
 /// Columns read by [`row_to_message`], in order.
 pub const MSG_COLS: &str = "seq, conv, msgid, ts, command, prefix, account, target, \
-                            target_account, text, tags, reply_to, edited, deleted, file_id";
+                            target_account, text, tags, reply_to, edited, deleted, file_id, quote_msgid";
 
 /// Build a [`Message`] from a row selected with [`MSG_COLS`].
 pub fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
@@ -732,6 +746,8 @@ pub fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         pinned: false,
         file: None,
         file_id: r.get(14)?,
+        quote_msgid: r.get(15)?,
+        quoted: None,
     })
 }
 
@@ -783,8 +799,9 @@ pub fn reply_count(conn: &Connection, msgid: &str) -> Result<i64> {
     )?)
 }
 
-/// Fill reply count, reactions, pin state, and file. `viewer` decides how
-/// the file's `conv` is labelled.
+/// Fill reply count, reactions, pin state, file, and quote. `viewer` is the
+/// caller: it decides how the file's `conv` is labelled and whether a quoted
+/// message is visible (`quotes`). Always the account the response goes to.
 pub fn decorate(conn: &Connection, m: &mut Message, viewer: &str) -> Result<()> {
     m.reply_count = reply_count(conn, &m.msgid)?;
     m.reactions = reactions(conn, &m.msgid)?;
@@ -793,6 +810,7 @@ pub fn decorate(conn: &Connection, m: &mut Message, viewer: &str) -> Result<()> 
         Some(id) => crate::files::get(conn, id, viewer)?,
         None => None,
     };
+    m.quoted = crate::quotes::decorate(conn, m.quote_msgid.as_deref(), m.deleted, viewer)?;
     Ok(())
 }
 
@@ -975,8 +993,14 @@ pub fn context(
     }))
 }
 
-/// Thread metadata for each requested msgid that is a message in `channel`.
-pub fn channel_tags(conn: &Connection, channel: &str, msgids: &[String]) -> Result<Vec<TagInfo>> {
+/// Thread metadata for each requested msgid that is a message in `channel`,
+/// with quotes resolved for `viewer` (the caller).
+pub fn channel_tags(
+    conn: &Connection,
+    channel: &str,
+    msgids: &[String],
+    viewer: &str,
+) -> Result<Vec<TagInfo>> {
     let conv = Conv::channel(channel).key();
     let mut out = Vec::new();
     for id in msgids {
@@ -984,7 +1008,7 @@ pub fn channel_tags(conn: &Connection, channel: &str, msgids: &[String]) -> Resu
         let Some(mut m) = rows.pop() else {
             continue;
         };
-        decorate(conn, &mut m, channel)?;
+        decorate(conn, &mut m, viewer)?;
         out.push(TagInfo {
             msgid: m.msgid,
             reply_to: m.reply_to,
@@ -995,6 +1019,7 @@ pub fn channel_tags(conn: &Connection, channel: &str, msgids: &[String]) -> Resu
             text: (m.edited && !m.deleted).then_some(m.text),
             pinned: m.pinned,
             file: m.file,
+            quoted: m.quoted,
         });
     }
     Ok(out)
@@ -1253,6 +1278,8 @@ mod tests {
             pinned: false,
             file: None,
             file_id: None,
+            quote_msgid: None,
+            quoted: None,
         };
         assert_eq!(peer_name(&m, "alice"), "bob");
         assert_eq!(peer_name(&m, "bob"), "alice");
@@ -1283,7 +1310,7 @@ mod tests {
         join(&conn, "#lab", "bob").unwrap();
 
         let ids: Vec<String> = ["c1", "c2", "o1", "nope"].map(String::from).to_vec();
-        let tags = channel_tags(&conn, "#LAB", &ids).unwrap();
+        let tags = channel_tags(&conn, "#LAB", &ids, "bob").unwrap();
         assert_eq!(tags.len(), 2);
         assert_eq!(tags[0].msgid, "c1");
         assert_eq!(tags[0].reply_count, 2);

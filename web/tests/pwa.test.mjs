@@ -1,7 +1,7 @@
 // PWA and static-shell checks: the manifest and icons, the service worker
 // (run in a vm sandbox with fake caches, fetch, clients, and notifications):
 // shell cache and Web Push handlers, and repo-wide guards (no innerHTML, no
-// Copy link / Forward yet).
+// Forward yet).
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -388,16 +388,20 @@ test('no innerHTML (or other HTML-string sinks) anywhere in the client', () => {
   }
 });
 
-test('no Copy link or Forward controls yet (#9050 / #9051)', () => {
-  for (const file of sources) {
-    const src = readFileSync(file, 'utf8')
-      .split('\n')
-      .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)) // comments may mention them
-      .join('\n');
-    const rel = relative(root, file);
-    assert.doesNotMatch(src, /['"`>][^'"`<\n]*\b(copy link|forward(ed)?)\b[^'"`<\n]*['"`<]/i, rel);
-    assert.doesNotMatch(src, /(msg-menu|sheet)-(copy|forward|link)/i, rel);
+test('Forward (#9051): the dialog and its test ids exist, wired through app.js', () => {
+  const html = readFileSync(join(pub, 'index.html'), 'utf8');
+  for (const id of ['forward-dialog', 'forward-filter', 'forward-targets', 'forward-note', 'forward-send', 'forward-cancel', 'forward-error']) {
+    assert.match(html, new RegExp(`data-testid="${id}"`), id);
   }
+  const app = readFileSync(join(pub, 'js', 'ui', 'app.js'), 'utf8');
+  assert.match(app, /testid: 'forward-target'/);
+  assert.match(app, /forward: features\.canForward\(msg\)/, 'offered only while the sidecar is up');
+  assert.match(app, /`msg-menu-\$\{it\.id\}`/, 'msg-menu-forward comes from the shared action list');
+  const view = readFileSync(join(pub, 'js', 'ui', 'messages-view.js'), 'utf8');
+  for (const id of ['quote-card', 'quote-unavailable', 'quote-loading']) assert.match(view, new RegExp(`testid: '${id}'`), id);
+  // The quoted text is never put on the wire: the only tag is the msgid.
+  const client = readFileSync(join(pub, 'js', 'core', 'client.js'), 'utf8');
+  assert.match(client, /\{ \[QUOTE_TAG\]: quoteId \}/);
 });
 
 test('service worker: a group DM push never shows the raw #gdm- name', async () => {

@@ -3,7 +3,7 @@
 // Messages are plain objects:
 //   {id, msgid, author, account, text, time, tags, pending, failed, kind,
 //    replyTo, replyCount, reactions, edited, deleted, pinned, file, fileId,
-//    detached}
+//    quoteId, quoted, detached}
 // kind: 'privmsg' | 'action' | 'notice' | 'system'
 //
 // Thread replies live in the same log as everything else (replyTo set) so
@@ -16,9 +16,26 @@
 
 let seq = 0;
 
+/** Client tag of a forward: the quoted (source) msgid, never its content. */
+export const QUOTE_TAG = '+dsc/quote';
+const QUOTE_ID = /^[A-Za-z0-9._~:+/=-]{1,128}$/;
+
+/** A well-formed source msgid (the sidecar's rule), else false. */
+export function isQuoteId(id) {
+  return typeof id === 'string' && QUOTE_ID.test(id);
+}
+
+/** The source msgid a message's tags forward, or null. */
+export function quoteIdOf(tags) {
+  const v = tags ? tags[QUOTE_TAG] : null;
+  return isQuoteId(v) ? v : null;
+}
+
 /** Make a message object with defaults. */
 export function makeMessage(fields) {
   seq += 1;
+  const kind = fields.kind || 'privmsg';
+  const quotes = !fields.deleted && (kind === 'privmsg' || kind === 'action');
   return {
     id: fields.id || `m${seq}`,
     msgid: fields.msgid || null,
@@ -29,7 +46,7 @@ export function makeMessage(fields) {
     tags: fields.tags || {},
     pending: Boolean(fields.pending),
     failed: Boolean(fields.failed),
-    kind: fields.kind || 'privmsg',
+    kind,
     replyTo: fields.replyTo || null,
     replyCount: Number(fields.replyCount) > 0 ? Number(fields.replyCount) : 0,
     reactions: Array.isArray(fields.reactions)
@@ -40,6 +57,10 @@ export function makeMessage(fields) {
     pinned: Boolean(fields.pinned),
     file: fields.file || null,
     fileId: fields.fileId || null,
+    // Forward: the source msgid, and the sidecar's view of it for this
+    // account ({msgid, unavailable} or {msgid, conv, account, ...}).
+    quoteId: quotes ? (isQuoteId(fields.quoteId) ? fields.quoteId : quoteIdOf(fields.tags)) : null,
+    quoted: quotes && fields.quoted ? fields.quoted : null,
     detached: Boolean(fields.detached),
   };
 }
@@ -89,6 +110,8 @@ function attach(log, target, incoming) {
   if (incoming.account) target.account = incoming.account;
   target.tags = { ...target.tags, ...incoming.tags };
   if (incoming.fileId && !target.fileId) target.fileId = incoming.fileId;
+  const quoteId = quoteIdOf(incoming.tags);
+  if (quoteId && !target.quoteId && !target.deleted) target.quoteId = quoteId;
   target.pending = false;
   target.failed = false;
 }

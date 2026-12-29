@@ -3,7 +3,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createBlobCache, fileMessageUrl, formatSize, isInlineImage, uploadName } from '../public/js/core/files.js';
-import { convDisplay, highlightSegments, highlightTerms, isSearchable, SEARCH_HINTS } from '../public/js/core/search.js';
+import {
+  convDisplay,
+  HAS_VALUES,
+  highlightSegments,
+  highlightTerms,
+  isSearchable,
+  parseHas,
+  SEARCH_HINTS,
+  searchQueryError,
+} from '../public/js/core/search.js';
 import { flush } from './helpers/fake-sidecar.mjs';
 
 test('image types and sizes', () => {
@@ -85,8 +94,19 @@ test('blob cache: one fetch per id, failures remembered, revoke on sign-out', as
 });
 
 test('search hints and terms to highlight', () => {
-  assert.deepEqual(SEARCH_HINTS.map((x) => x.token.split(':')[0]), ['in', 'in', 'from', 'on', 'before', 'after']);
+  assert.deepEqual(SEARCH_HINTS.map((x) => x.token.split(':')[0]), ['in', 'in', 'from', 'on', 'before', 'after', 'has', 'has', 'has', 'has']);
+  assert.deepEqual(
+    SEARCH_HINTS.filter((x) => x.token.startsWith('has:')).map((x) => x.token),
+    HAS_VALUES.map((v) => `has:${v}`),
+  );
+  for (const hint of SEARCH_HINTS) {
+    assert.ok(hint.insert && hint.token.startsWith(hint.insert.trim().replace(/[#@]$/, '')), hint.token);
+    assert.ok(Object.isFrozen(hint));
+  }
+  assert.equal(SEARCH_HINTS.find((x) => x.token === 'has:link').insert, 'has:link ');
   assert.deepEqual(highlightTerms('deploy in:#lab from:@bob on:2026-12-28 Deploy'), ['deploy']);
+  assert.deepEqual(highlightTerms('deploy has:link HAS:pin has:file'), ['deploy'], 'has: is a modifier, not a word');
+  assert.deepEqual(highlightTerms('"has:link"'), ['has:link'], 'quoted, it is a phrase');
   assert.deepEqual(highlightTerms('"big   plan" plan-b !!!'), ['big plan', 'plan', 'b']);
   assert.deepEqual(highlightTerms('"unterminated phrase'), ['unterminated phrase']);
   assert.deepEqual(highlightTerms('"" "!!"'), []);
@@ -115,4 +135,18 @@ test('searchable queries and labels', () => {
   assert.equal(convDisplay('@bob'), 'bob');
   assert.equal(convDisplay('#lab'), '#lab');
   assert.equal(convDisplay(undefined), '');
+});
+
+test('has: filters: parsed, deduplicated, unknown values named', () => {
+  assert.deepEqual(parseHas('deploy has:link HAS:Pin has:link in:#lab'), { has: ['link', 'pin'], unknown: [] });
+  assert.deepEqual(parseHas('has:file has:reaction'), { has: ['file', 'reaction'], unknown: [] });
+  assert.deepEqual(parseHas('"has:image" plain'), { has: [], unknown: [] }, 'quoted text is not a modifier');
+  assert.deepEqual(parseHas('has:image has:links has:image has:'), { has: [], unknown: ['image', 'links', ''] });
+  assert.deepEqual(parseHas(null), { has: [], unknown: [] });
+  assert.equal(searchQueryError('has:pin has:reaction from:@bob'), null);
+  assert.equal(searchQueryError('x'), null);
+  assert.equal(searchQueryError('has:image'), 'has:image is not a search filter. Use has:file, has:link, has:pin, has:reaction.');
+  assert.match(searchQueryError('x has:'), /^An empty has: is not a search filter/);
+  // A query of only has: modifiers is worth sending.
+  assert.equal(isSearchable('has:link'), true);
 });

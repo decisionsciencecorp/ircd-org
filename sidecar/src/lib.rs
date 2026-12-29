@@ -7,7 +7,9 @@
 //! activity feed, a full-text index, uploaded files, edits and deletes,
 //! pins, saved messages, per-conversation drafts, group-DM metadata, custom
 //! emoji, user groups for `@handle` mentions, per-conversation mutes and
-//! do-not-disturb preferences, custom sidebar sections, and Web Push notifications for DMs, mentions,
+//! do-not-disturb preferences, custom sidebar sections, conversation
+//! bookmarks (with channel operator status from org-mode `JOIN` / `OP` /
+//! `DEOP` records), and Web Push notifications for DMs, mentions,
 //! and `@channel` / `@here` broadcasts (held back by mutes and DND). With the daemon's
 //! session secret it also mints IRC session tickets, so a reloaded browser
 //! signs back in without a password,
@@ -19,6 +21,7 @@
 pub mod activity;
 pub mod api;
 pub mod auth;
+pub mod bookmarks;
 pub mod clock;
 pub mod config;
 pub mod drafts;
@@ -29,9 +32,11 @@ pub mod group_dms;
 pub mod groups;
 pub mod ingest;
 pub mod messages;
+pub mod ops;
 pub mod pins;
 pub mod prefs;
 pub mod push;
+pub mod quotes;
 pub mod saves;
 pub mod scheduled;
 pub mod search;

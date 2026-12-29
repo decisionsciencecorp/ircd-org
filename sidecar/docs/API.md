@@ -96,6 +96,13 @@ counter.
   accounts that are **currently** members: a `JOIN` in the event log grants
   membership, `PART` and `KICK` revoke it, disconnecting does not.
 - Channel names and account names compare ASCII case-insensitively.
+- **Channel operators** (org mode) come from the event log too: an org-mode
+  `JOIN` record's server-set `dsc/op` tag (`"1"` operator, `"0"` not; absent
+  means not an operator) states the joiner's status, `OP` / `DEOP` records
+  change a current member's status (an `OP` for a non-member is ignored), and
+  `PART` / `KICK` end it. Only the exact key `dsc/op` counts; a client
+  `+dsc/op` tag is ignored. Operator status only matters for removing other
+  people's [bookmarks](#bookmarks).
 
 ### Conversation addresses (`conv`)
 
@@ -160,6 +167,9 @@ same as one that does not exist.
   `null`. Its `conv` is labelled for the caller.
 - Saved state is **not** part of the message object; it is per account and
   comes only from `GET /v1/saves`.
+- `quoted` is present only on a [forwarded message](#forwarded-messages)
+  (one tagged `+dsc/quote`) that is not deleted. Ordinary messages have no
+  `quoted` key at all. It is resolved for the caller on every response.
 
 ## Routes
 
@@ -247,7 +257,8 @@ Thread and reaction state for messages in a channel. URL-encode the channel
 
 `text` is present only when `edited` is true and `deleted` is false. `file`
 is a [file object](#file-object) or `null`. Saved state is not included
-(see `GET /v1/saves`).
+(see `GET /v1/saves`). A forwarded message also carries
+[`quoted`](#forwarded-messages), resolved for the caller.
 
 ### `GET /v1/threads/{msgid}?limit=N`
 
@@ -660,16 +671,26 @@ first.
   | `on:YYYY-MM-DD` | Sent that UTC day |
   | `before:YYYY-MM-DD` | Sent before that UTC day |
   | `after:YYYY-MM-DD` | Sent after that UTC day |
+  | `has:file` | Has an attached file that still exists |
+  | `has:link` | The text contains an `http://` or `https://` URL (case-insensitive). The automatic URL of an upload (a message whose whole text is one URL ending in `/v1/files/<id>` for its own `+dsc/file` tag) does not count |
+  | `has:pin` | Currently pinned |
+  | `has:reaction` | Has at least one reaction |
 
   Repeated date modifiers narrow the range; a repeated `in:` or `from:`
-  replaces the earlier one. Dates compare against the event log `ts`.
+  replaces the earlier one. Different `has:` modifiers combine (all must
+  hold); repeating one changes nothing. Dates compare against the event log
+  `ts`.
 - A query of only modifiers is valid and lists matching messages. A query
   that is empty or only spaces is `400`. A query with neither usable words
   nor modifiers (for example `!!!`) returns no results.
-- `400` for an impossible date, an empty `in:`/`from:`, a bad `in:` value, a
-  query over 1024 bytes, or a bad `limit`/`offset`. `offset` is 0..10000.
-- Visibility is part of the SQL query, so `limit`/`offset` count only
-  messages the caller may read. Deleted messages are not indexed; edits
+- `400` (`{"error": "bad search modifier"}`) for an empty `in:`/`from:`/`has:`
+  or an unknown `has:` value (`has:image`, `has:links`); `400` also for an
+  impossible date, a bad `in:` value, a query over 1024 bytes, or a bad
+  `limit`/`offset`. `offset` is 0..10000.
+- Examples: `has:link`, `has:pin has:reaction`, `deploy has:file in:#lab`,
+  `has:link from:@bob after:2026-12-01`.
+- Visibility and the `has:` filters are part of the SQL query, so
+  `limit`/`offset` count only messages the caller may read and that match. Deleted messages are not indexed; edits
   re-index.
 - When the database is first upgraded, the index is built from existing
   messages.
@@ -823,10 +844,84 @@ These come from the event log, not from HTTP:
   the edit's text, `edited` becomes true, and the search index is updated.
 - **Delete**: a `TAGMSG` tagged `+dsc/delete=<msgid>`, with the same checks.
   The text is cleared, `deleted` becomes true, and the message's search
-  entry, reactions, pins, saves, activity items, and file link are removed.
+  entry, reactions, pins, saves, activity items, file link, and quote
+  (`+dsc/quote`) are removed. An edit keeps the quote.
 
 Anything else (another account, another conversation, an unknown or deleted
 target) is ignored. Reactions on a deleted message are ignored.
+
+## Forwarded messages
+
+A forward is an ordinary `PRIVMSG` to the target conversation carrying the
+client tag `+dsc/quote=<source msgid>`. Its text is the sender's note, or a
+fixed placeholder (the web client sends `Forwarded a message`) since IRC
+refuses an empty `PRIVMSG`. The quoted text, author, and source
+conversation are **never** in the body or the tags: only the msgid travels.
+
+- Ingest keeps a source msgid of 1 to 128 bytes of ASCII letters, digits,
+  and `-_.:+/=~` on a `PRIVMSG`; anything else (and a message quoting
+  itself) is ignored and the tag is dropped from `tags`.
+- An edit keeps the quote. Deleting the forwarding message drops it: a
+  deleted message has no `quoted`.
+- Search, mentions, Activity, and Web Push use only the forwarding
+  message's own text, so quoted text is never indexed or notified.
+
+Every route that returns message objects (pages, context, threads, the
+threads index, channel tags, pins, saves, search, the unread feed, sent,
+`GET /v1/dms`) adds `quoted`, decided **per caller at response time** with
+the same rule as `GET /v1/messages/{msgid}/context`: the caller must be able
+to see the source conversation now (a party to the DM, or a current member
+of the channel or group DM).
+
+Visible to the caller (`conv` is the caller's address for the source):
+
+```json
+"quoted": {
+  "msgid": "dse-1798470000000-12",
+  "conv": "#lab",
+  "account": "alice",
+  "ts": "2026-12-28T15:04:05.123Z",
+  "text": "the plan is ready",
+  "deleted": false
+}
+```
+
+If the source was deleted, `deleted` is `true` and `text` is `""`.
+
+Not visible to the caller, **or** no such message (the two are
+indistinguishable):
+
+```json
+"quoted": {"msgid": "dse-1798470000000-12", "unavailable": true}
+```
+
+To open the source, use `GET /v1/messages/{msgid}/context` (it answers
+`404` exactly when `quoted` is unavailable).
+
+### `GET /v1/quotes?msgids=a,b,c`
+
+The quotes of a few messages, for a client that saw them live (its own echo
+or an incoming line) before any page included them.
+
+- Up to 100 distinct msgids; more is `400`. A msgid that is empty after
+  trimming is skipped; one over 256 bytes or with control characters is
+  `400`.
+- Msgids that are not messages, or that the caller cannot see, are omitted
+  (ingest may simply not have reached them yet: ask again shortly).
+- `quoted` is `null` for a message that quotes nothing or was deleted.
+
+```json
+{
+  "messages": [
+    {"msgid": "dse-1798470000000-40",
+     "quoted": {"msgid": "dse-1798470000000-12", "conv": "@bob", "account": "bob",
+                "ts": "2026-12-28T15:04:05.123Z", "text": "see you at 3", "deleted": false}},
+    {"msgid": "dse-1798470000000-41",
+     "quoted": {"msgid": "dse-1798470000000-30", "unavailable": true}},
+    {"msgid": "dse-1798470000000-42", "quoted": null}
+  ]
+}
+```
 
 ## Pins
 
@@ -859,6 +954,63 @@ Pinned messages in a conversation, most recently pinned first.
   ]
 }
 ```
+
+## Bookmarks
+
+Titled links pinned to a conversation, shown in a bar under its tabs. Any
+account that can read the conversation lists and adds them (the same
+visibility as pins); a conversation it cannot read is `404`.
+
+### Bookmark object
+
+```json
+{
+  "id": 7,
+  "conv": "#lab",
+  "title": "Runbook",
+  "url": "https://wiki.example.com/runbook",
+  "added_by": "bob",
+  "created_at": "2026-12-28T15:04:09.870Z",
+  "can_delete": true
+}
+```
+
+- `conv` is labelled for the caller (`@peer` for a DM).
+- `can_delete`: the caller added it, or (channels only) is a channel
+  operator right now. In a DM only the adder.
+
+### `GET /v1/bookmarks?conv=<conv>`
+
+Bookmarks in a conversation, oldest first. `400` without a good `conv`.
+
+```json
+{"conv": "#lab", "bookmarks": [ { ...bookmark... } ]}
+```
+
+### `POST /v1/bookmarks`
+
+```json
+{"conv": "#lab", "title": "Runbook", "url": "https://wiki.example.com/runbook"}
+```
+
+`201` with the new bookmark object. Rules:
+
+- `title`: trimmed, 1 to 120 characters, no control or invisible formatting
+  characters.
+- `url`: trimmed, at most 2048 bytes, `http:` or `https:` followed by `//`
+  and a real host (DNS name, IPv4, or `[IPv6]`), with an optional numeric
+  port. Refused: any other scheme (`javascript:`, `data:`, `file:`,
+  `mailto:`, ...), whitespace, control or invisible (bidi, zero-width)
+  characters, backslashes, and userinfo (`https://user@host/`).
+- `400` for a bad `conv`, `title`, `url`, or JSON body; `404` if the caller
+  cannot read the conversation; `409` when it already has 50 bookmarks;
+  `413` for a body over 8 KiB.
+
+### `DELETE /v1/bookmarks/{id}`
+
+`204`. Allowed for whoever added it, or a current channel operator of its
+channel; in a DM only for the adder. `403` for another member; `404` for an
+unknown id or a conversation the caller cannot read.
 
 ## Saves
 
@@ -1383,15 +1535,15 @@ The caller's subscriptions, oldest first. Keys are never returned.
 | Code | When |
 |---|---|
 | 200 | OK (also: an existing unnamed group DM reused) |
-| 201 | File or custom emoji uploaded, push subscription saved, group DM created, message scheduled, user group created |
-| 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete, custom emoji delete, push unsubscribe, finished scheduled message removed, user group deleted |
-| 400 | Bad body, bad `limit`/`offset`/`before`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name, bad emoji form or name, bad or reserved user group handle, bad group members, bad sidebar sections |
+| 201 | File or custom emoji uploaded, push subscription saved, group DM created, message scheduled, user group created, bookmark added |
+| 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete, custom emoji delete, push unsubscribe, finished scheduled message removed, user group deleted, bookmark removed |
+| 400 | Bad body, bad `limit`/`offset`/`before`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name, bad emoji form or name, bad or reserved user group handle, bad group members, bad sidebar sections, bad bookmark title or URL, unknown `has:` search modifier |
 | 401 | Missing or invalid token, wrong login |
-| 403 | Channel tags for a non-member; deleting someone else's file or custom emoji; changing user groups without `group_admins` |
-| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message; unknown user group |
+| 403 | Channel tags for a non-member; deleting someone else's file or custom emoji; changing user groups without `group_admins`; removing someone else's bookmark without being a channel operator |
+| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message; unknown user group; unknown bookmark |
 | 405 | Known route, wrong method |
-| 409 | Too many push subscriptions; custom emoji name taken; account name cannot carry an IRC ticket; 50 pending scheduled messages; scheduled message already sent, canceled, or being sent; user group handle is an account name, a config group, or over 200 groups |
-| 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB; scheduled text over 8 KiB or 20 lines |
+| 409 | Too many push subscriptions; custom emoji name taken; account name cannot carry an IRC ticket; 50 pending scheduled messages; scheduled message already sent, canceled, or being sent; user group handle is an account name, a config group, or over 200 groups; 50 bookmarks in one conversation |
+| 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB; scheduled text over 8 KiB or 20 lines; bookmark body over 8 KiB |
 | 415 | Custom emoji upload not multipart, or the image is not PNG/JPEG/GIF/WebP |
 | 429 | Login rate limit |
 | 500 | Database error (details only in the service log) |

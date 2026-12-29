@@ -4,8 +4,9 @@ A history sidecar for [dsc-ircd](https://github.com/decisionsciencecorp/ircd). I
 daemon, reads dsc-ircd's local event log, and serves what an org-chat client
 needs beyond plain IRC over a small authenticated JSON API: direct-message
 history, thread replies, reactions, unread markers, an activity feed,
-full-text search, file uploads, message edits and deletes, pins, saved
-messages, and group-DM metadata.
+full-text search (with `has:file` / `has:link` / `has:pin` / `has:reaction`
+filters), file uploads, message edits and deletes, pins, conversation
+bookmarks, saved messages, and group-DM metadata.
 
 It is not an IRCd plugin and does not link against the ircd crate. The only
 interface is the event log file (`docs/EVENT-LOG.md` on the ircd `org-chat`
@@ -24,6 +25,7 @@ This tree lives in [ircd-org](https://github.com/decisionsciencecorp/ircd-org) u
 | `PRIVMSG` with `+draft/reply` (or `+reply`) | Thread reply, if the parent is in the same conversation. A reply to a reply joins the root's thread. |
 | `PRIVMSG` with `+dsc/edit=<msgid>` | Not a new message: replaces the target's text if the sender wrote it, in the same conversation |
 | `PRIVMSG` with `+dsc/file=<id>` | Message linked to an upload, if the sender uploaded that file to the same conversation |
+| `PRIVMSG` with `+dsc/quote=<msgid>` | A forward: the message quotes that msgid (a well-formed id only). Each reader gets the quote only if they can see the source conversation now (`docs/API.md`, "Forwarded messages") |
 | `TAGMSG` with `+draft/react` (or `+react`) and a reply tag | Reaction on the parent, if it is in the same conversation (at most 32 bytes, at most 20 distinct values per message) |
 | `TAGMSG` with `+dsc/delete=<msgid>` | Deletes the target if the sender wrote it, in the same conversation |
 | `TAGMSG` with `+draft/unreact` (or `+unreact`) and a reply tag | Removes that sender's reaction (all of them if the value is empty) |
@@ -117,8 +119,10 @@ read at startup; restart the sidecar after changing accounts.
   the message text. Endpoints must be `https://` on public hosts; redirects
   are not followed; endpoint URLs are never logged.
 - A DM is visible only to its two accounts. Channel messages, tags, threads,
-  search hits, files, pins, saves, activity, and group-DM metadata are
-  visible only to current members. Search applies visibility inside the SQL query.
+  search hits, files, pins, bookmarks, saves, activity, and group-DM metadata are
+  visible only to current members. Removing someone else's bookmark needs
+  channel operator status, read from org-mode `JOIN` (`dsc/op`) and
+  `OP` / `DEOP` records. Search applies visibility inside the SQL query.
 
 ### Event log rotation
 
@@ -146,6 +150,7 @@ GET    /v1/people
 GET    /v1/channels
 GET    /v1/messages?conv=<conv>&before=<msgid>&limit=N
 GET    /v1/messages/{msgid}/context?limit=N
+GET    /v1/quotes?msgids=a,b,c          (quotes of forwarded messages, per caller)
 GET    /v1/unread
 POST   /v1/read                         {"conv","msgid"?}
 POST   /v1/unread                       {"conv","msgid"}
@@ -161,6 +166,9 @@ DELETE /v1/files/{id}
 GET    /v1/pins?conv=<conv>
 PUT    /v1/pins/{msgid}
 DELETE /v1/pins/{msgid}
+GET    /v1/bookmarks?conv=<conv>
+POST   /v1/bookmarks                    {"conv","title","url"}
+DELETE /v1/bookmarks/{id}
 GET    /v1/saves?before=<id>&limit=N
 PUT    /v1/saves/{msgid}                {"done"?}
 DELETE /v1/saves/{msgid}

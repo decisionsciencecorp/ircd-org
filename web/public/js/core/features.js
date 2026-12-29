@@ -6,6 +6,11 @@
 // and custom sidebar sections (core/sections.js, `features.sections`;
 // GET / PUT /v1/sidebar/sections, loaded on each sidecar session start).
 //
+// Bookmarks (core/bookmarks.js, `features.bookmarks`): the open
+// conversation's bookmark bar, loaded when a conversation opens and
+// refreshed by the reconcile poll; hidden with the sidecar off or down, or
+// an older sidecar without /v1/bookmarks.
+//
 // Drafts (core/drafts.js) are written to Web Storage at once, per account,
 // and sent to the sidecar (PUT/DELETE /v1/drafts) after DRAFT_SYNC_MS of
 // quiet. On each sidecar session start, GET /v1/drafts is merged in and any
@@ -24,6 +29,13 @@
 // it, calls the sidecar API (api.js), and writes results back through
 // client.apply(action). With no API configured (config.apiEnabled false) or
 // with the sidecar down, every feature degrades to the plain shell.
+//
+// Forward (core/forward.js): a PRIVMSG tagged `+dsc/quote=<msgid>` with an
+// optional note. Quote cards come only from the sidecar, resolved for this
+// account: message objects and channel tags carry `quoted`; live forwards
+// (the client's 'quoted' event) and any still unresolved after a reconcile
+// ask GET /v1/quotes (retried while ingest catches up). Forward is offered
+// only while the sidecar session is up.
 //
 // Desktop notifications (opt-in): a DM or mention that arrives while the tab
 // is hidden, passes mute and do-not-disturb (notify-prefs.js alertFor), and
@@ -56,11 +68,13 @@ import { oldestMsgid } from './messages.js';
 import { activeConversation, getConversation } from './state.js';
 import { byteLength, createDraftStore, DRAFT_SYNC_MS, draftKey, MAX_DRAFT_BYTES } from './drafts.js';
 import { createBlobCache, fileMessageUrl, uploadName } from './files.js';
-import { isSearchable } from './search.js';
+import { isSearchable, searchQueryError } from './search.js';
 import { DEFAULT_BROADCAST_CONFIRM, groupIndex, isGroupHandle } from './text.js';
 import { alertFor, alertPreview, dndActive as prefsDndActive, dndPresetBody, muteOf, quietTzStale, tzOffset } from './notify-prefs.js';
 import { createTriage } from './triage.js';
 import { createSectionStore } from './sections.js';
+import { canForwardMessage, createQuoteResolver, forwardTargets } from './forward.js';
+import { createBookmarks } from './bookmarks.js';
 
 export const UNREAD_POLL_MS = 30_000;
 export const RECONCILE_MS = 15_000;
@@ -199,6 +213,47 @@ export function createFeatures({
     }),
   });
 
+  const quotes = createQuoteResolver({
+    fetch: (ids) => api.quotes(ids),
+    timers,
+    isOk: () => ok(),
+    onResult(hits) {
+      const byKey = new Map();
+      for (const { key, item } of hits) {
+        if (!byKey.has(key)) byKey.set(key, []);
+        byKey.get(key).push(item);
+      }
+      for (const [key, items] of byKey) {
+        const conv = state.conversations.get(key);
+        if (conv) client.apply({ type: 'tagInfo', target: conv.name, items });
+      }
+    },
+    onGiveUp(list) {
+      // Never guess: what the sidecar would not resolve reads as unavailable.
+      mutate(() => {
+        for (const { key, msgid } of list) {
+          const msg = state.conversations.get(key)?.log.byMsgid.get(msgid);
+          if (msg && msg.quoteId && !msg.quoted) {
+            msg.quoted = { msgid: msg.quoteId, unavailable: true };
+            state.conversations.get(key).log.rev++;
+          }
+        }
+      });
+    },
+    onError: (e) => handleError(e, 'quotes'),
+  });
+
+  /** Ask the sidecar for the quote card of a forward that has none yet. */
+  function requestQuote(conv, msg) {
+    if (conv && msg && msg.msgid && msg.quoteId && !msg.quoted && !msg.deleted && ok()) quotes.request(conv.key, msg.msgid);
+  }
+
+  /** Every forward in `conv` still without its quote card. */
+  function resolvePending(conv) {
+    if (!conv || !ok()) return;
+    for (const m of conv.log.items) requestQuote(conv, m);
+  }
+
   // Custom sidebar sections: optimistic, one PUT at a time, rolled back with
   // a toast when the sidecar refuses or is unreachable.
   const sections = createSectionStore({
@@ -213,6 +268,24 @@ export function createFeatures({
     },
     onLoadError: (e) => log('api sidebar sections failed', e && e.status),
   });
+
+  // The open conversation's bookmark bar.
+  const bookmarks = createBookmarks({
+    api: enabled ? api : null,
+    isOk: () => ok(),
+    // A channel's list waits until the sidecar has seen us join.
+    ready: (t) => (t.channel ? waitMember(t.name) : Promise.resolve(true)),
+    onChange: () => mutate((s) => {
+      s.side.bookmarksRev += 1;
+    }),
+    onError: (e) => handleError(e, 'bookmarks'),
+  });
+
+  /** Follow the active conversation's bookmarks (or none). */
+  function followBookmarks(conv) {
+    const shown = conv && ok() && (conv.type === 'channel' || isPerson(conv.name));
+    bookmarks.open(shown ? { key: conv.key, label: convLabel(conv), name: conv.name, channel: conv.type === 'channel' } : null);
+  }
 
   /** Network failures and 5xx mean the sidecar is down; 4xx are per-request. */
   function handleError(e, what = 'request') {
@@ -265,6 +338,8 @@ export function createFeatures({
     lastActive = null;
     triage.reset();
     sections.reset();
+    quotes.reset();
+    bookmarks.reset();
   }
 
   // ---------------------------------------------------------------- session
@@ -772,6 +847,9 @@ export function createFeatures({
         case 'history':
           onHistory(ev);
           break;
+        case 'quoted':
+          requestQuote(getConversation(state, ev.target), ev.msg);
+          break;
         case 'selfJoin':
           onSelfJoin(ev);
           break;
@@ -834,6 +912,7 @@ export function createFeatures({
     if (prev && prev !== conv && prev.type === 'dm' && state.side.people && !isPerson(prev.name) && !hasOthers(prev)) {
       client.leave(prev.name);
     }
+    followBookmarks(conv);
     if (!conv || !ok()) return;
     if (conv.type === 'dm') {
       if (!isPerson(conv.name)) return;
@@ -992,7 +1071,11 @@ export function createFeatures({
   }
 
   function onHistory(ev) {
-    if (!ok() || !isChannelName(ev.target) || !ev.msgids.length) return;
+    if (!ok() || !ev.msgids.length) return;
+    if (!isChannelName(ev.target)) {
+      resolvePending(getConversation(state, ev.target));
+      return;
+    }
     const gen = session;
     waitMember(ev.target).then((member) => {
       const conv = getConversation(state, ev.target);
@@ -1039,6 +1122,7 @@ export function createFeatures({
       const items = await api.channelTags(conv.name, msgids);
       if (gen !== session) return;
       client.apply({ type: 'tagInfo', target: conv.name, items });
+      resolvePending(conv);
     } catch (e) {
       handleError(e, 'tags');
     }
@@ -1049,6 +1133,7 @@ export function createFeatures({
     const data = await api.dmMessages(conv.name, { limit: DM_PAGE });
     if (gen !== session) return;
     client.apply({ type: 'apiPage', target: conv.name, kind: 'latest', messages: data?.messages || [], hasMore: Boolean(data?.has_more) });
+    resolvePending(conv);
   }
 
   async function reconcileOpen() {
@@ -1069,6 +1154,8 @@ export function createFeatures({
         if (openTab.tab === 'files') await loadFiles(conv.name, { quiet: true });
         if (openTab.tab === 'pins') await loadPins(conv.name, { quiet: true });
       }
+      if (bookmarks.key === conv.key) await bookmarks.refresh();
+      else followBookmarks(conv);
     } catch (e) {
       handleError(e, 'reconcile');
     }
@@ -1309,6 +1396,8 @@ export function createFeatures({
     state,
     /** Custom sidebar sections (core/sections.js createSectionStore). */
     sections,
+    /** The open conversation's bookmark bar (core/bookmarks.js). */
+    bookmarks,
 
     /**
      * Sign in to IRC with the password, holding it in memory for the sidecar
@@ -1502,6 +1591,37 @@ export function createFeatures({
     isOk: ok,
     isPerson,
     isOwn: (msg) => isAuthor(msg, self()),
+
+    // ---- forward
+    /** Forward is offered for a sent chat line while the sidecar is up. */
+    canForward: (msg) => ok() && canForwardMessage(msg),
+
+    /** Conversations to forward to, filtered by `query` (see forward.js). */
+    forwardTargets(query = '') {
+      const convs = [...state.conversations.values()];
+      // People without an open DM can receive a forward too.
+      const me = casefold(state.self.account || state.self.nick || '');
+      for (const name of state.side.people || []) {
+        const key = casefold(name);
+        if (key !== me && !state.conversations.has(key)) convs.push({ type: 'dm', name });
+      }
+      return forwardTargets(convs, { query, title: (c) => features.title(c) });
+    },
+
+    /**
+     * Forward `msg` to the conversation `label` (`#chan` or `@peer`) with an
+     * optional note. {ok: true, title} or {ok: false, error}.
+     */
+    forward(msg, label, note = '') {
+      if (!ok()) return { ok: false, error: NOTICES.needsApi };
+      if (!canForwardMessage(msg)) return { ok: false, error: 'That message cannot be forwarded.' };
+      const p = parseConvLabel(label);
+      if (!p) return { ok: false, error: 'Pick a conversation.' };
+      const conv = getConversation(state, p.name);
+      if (p.type === 'channel' && !(conv && conv.joined)) return { ok: false, error: `You are not in ${features.title(label)}.` };
+      if (!client.sendForward(conv ? conv.name : p.name, msg.msgid, note)) return { ok: false, error: 'Not connected to chat right now. Try again in a moment.' };
+      return { ok: true, title: features.title(label) };
+    },
 
     // ---- group DMs
     /** Group-DM metadata for a channel name, or null. */
@@ -1960,6 +2080,15 @@ export function createFeatures({
         });
         return;
       }
+      // An unknown has: value: the sidecar would answer 400; say which one.
+      const badFilter = searchQueryError(q);
+      if (badFilter) {
+        searchSeq += 1;
+        mutate((s) => {
+          s.side.search = { query: q, results: [], hasMore: false, loading: false, error: badFilter };
+        });
+        return;
+      }
       if (!ok()) {
         mutate((s) => {
           s.side.search = { query: q, results: [], hasMore: false, loading: false, error: NOTICES.needsApi };
@@ -1997,13 +2126,15 @@ export function createFeatures({
     },
 
     // ---- jumping to a message (search, Activity, Later, Pins)
-    async jumpTo(label, msgid) {
+    // `quiet`: no toasts (a permalink shows its own single error).
+    // `context`: a /context response already fetched for this msgid.
+    async jumpTo(label, msgid, { quiet = false, context = null } = {}) {
       const p = parseConvLabel(label);
       if (!p || !msgid) return false;
       let conv = state.conversations.get(p.key);
       if (p.type === 'channel') {
         if (!conv || !conv.joined) {
-          client.toast(`You are not in ${features.title(label)}.`);
+          if (!quiet) client.toast(`You are not in ${features.title(label)}.`);
           return false;
         }
         client.setActive(conv.name);
@@ -2024,10 +2155,13 @@ export function createFeatures({
         }
         return true;
       }
-      if (!needApi()) return false;
+      if (quiet ? !ok() : !needApi()) return false;
       const gen = session;
       try {
-        const data = await api.retrying(() => api.context(msgid, { limit: CONTEXT_LIMIT }), { statuses: [404] });
+        const data =
+          context && context.msgid === msgid && Array.isArray(context.messages)
+            ? context
+            : await api.retrying(() => api.context(msgid, { limit: CONTEXT_LIMIT }), { statuses: [404] });
         if (gen !== session) return false;
         const list = data?.messages || [];
         const at = list.findIndex((m) => m.msgid === msgid);
@@ -2053,9 +2187,23 @@ export function createFeatures({
         highlight(conv, msgid, 'main');
         return true;
       } catch (e) {
-        client.toast(e.status === 404 ? 'That message is no longer available.' : errorText(e));
+        if (!quiet) client.toast(e.status === 404 ? 'That message is no longer available.' : errorText(e));
         if (e.status !== 404) handleError(e, 'context');
         return false;
+      }
+    },
+
+    /**
+     * The context around a message, for a permalink: one request, no retry
+     * (a 404 is final). Throws the ApiError; rejects when the sidecar is off.
+     */
+    async messageContext(msgid) {
+      if (!ok()) throw new Error('sidecar unavailable');
+      try {
+        return await api.context(msgid, { limit: CONTEXT_LIMIT });
+      } catch (e) {
+        if (e && e.status !== 404 && e.status !== 403 && e.status !== 400) handleError(e, 'context');
+        throw e;
       }
     },
 
@@ -2148,7 +2296,7 @@ export function createFeatures({
 
   // Actions taken while the sidecar session is still opening wait for it.
   for (const name of ['openThread', 'setPinned', 'saveForLater', 'loadSaves', 'setSaveDone', 'removeSave',
-    'loadSent', 'markUnread', 'loadActivity', 'search', 'jumpTo', 'uploadFiles', 'deleteFile', 'setTab', 'openUnreads', 'openThreads']) {
+    'loadSent', 'markUnread', 'loadActivity', 'search', 'jumpTo', 'messageContext', 'uploadFiles', 'deleteFile', 'setTab', 'openUnreads', 'openThreads']) {
     const fn = features[name];
     features[name] = (...args) => {
       if (!starting || ok()) return fn.apply(features, args);
@@ -2169,6 +2317,7 @@ export function createFeatures({
       refreshUnread,
       waitMember,
       fileIndex,
+      quotes,
       blobs,
       drafts,
       draftKey,

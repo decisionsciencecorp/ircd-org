@@ -8,7 +8,9 @@
 //   and every other request go straight to the network, never to the cache.
 // - push: the sidecar's payload (sidecar docs/API.md, "Web Push") becomes a
 //   notification; a click focuses an open window and opens the conversation
-//   there, or opens a new window at /?conv=<conversation>. No permalinks yet.
+//   there, or opens a new window at /?conv=<conversation>. Message
+//   permalinks (#/c/<conv>/m/<msgid>, core/permalink.js) live in the hash of
+//   the cached '/' page and need nothing from this worker.
 // - Dead endpoints (404/410 from the push service) are dropped by the
 //   sidecar. When the browser replaces a subscription, open windows are told
 //   to register the new one (the bearer token lives only in the page).
@@ -30,6 +32,7 @@ const SHELL = [
   '/icons/icon-maskable-512.png',
   '/icons/apple-touch-icon.png',
   '/js/core/api.js',
+  '/js/core/bookmarks.js',
   '/js/core/caps.js',
   '/js/core/client.js',
   '/js/core/config.js',
@@ -39,6 +42,7 @@ const SHELL = [
   '/js/core/files.js',
   '/js/core/format_text.js',
   '/js/core/format.js',
+  '/js/core/forward.js',
   '/js/core/history.js',
   '/js/core/irc.js',
   '/js/core/messages.js',
@@ -46,6 +50,7 @@ const SHELL = [
   '/js/core/mobile.js',
   '/js/core/notify-prefs.js',
   '/js/core/pacer.js',
+  '/js/core/permalink.js',
   '/js/core/push.js',
   '/js/core/sasl.js',
   '/js/core/scheduled.js',

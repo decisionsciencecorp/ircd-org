@@ -996,7 +996,7 @@ def mobile_layout(c):
         expect(tid(a, "header-menu")).to_be_visible()
         expect(tid(a, "header-menu-leave")).to_be_visible()
         a.keyboard.press("Escape")
-        # Tapping a message opens the action sheet; Copy link and Forward are not there yet.
+        # Tapping a message opens the action sheet with Copy link and Forward.
         msgs = a.locator(
             '[data-testid="message-list"] [data-testid="message"][data-kind="privmsg"]:not([data-msgid=""])'
         ).filter(has=a.get_by_test_id("message-text"))
@@ -1004,16 +1004,33 @@ def mobile_layout(c):
         sheet = tid(a, "action-sheet")
         expect(sheet).to_be_visible()
         expect(sheet.get_by_test_id("sheet-reaction").first).to_be_visible()
-        for item in ("sheet-reply", "sheet-pin", "sheet-save", "sheet-unread"):
+        for item in ("sheet-reply", "sheet-pin", "sheet-save", "sheet-unread", "sheet-copy-link"):
             expect(sheet.get_by_test_id(item)).to_be_visible()
-        for item in ("sheet-copy-link", "sheet-forward"):
-            expect(sheet.get_by_test_id(item)).to_have_count(0)
-        expect(sheet).not_to_contain_text("Copy link")
-        expect(sheet).not_to_contain_text("Forward")
+        expect(sheet.get_by_test_id("sheet-copy-link")).to_contain_text("Copy link")
+        expect(sheet.get_by_test_id("sheet-forward")).to_be_visible()
+        expect(sheet.get_by_test_id("sheet-forward")).to_contain_text("Forward")
         assert_no_horizontal_overflow(a, "action sheet 390")
         shot(a, c.shots, "action-sheet-390x844.png")
         tid(a, "sheet-cancel").click()
         expect(sheet).to_be_hidden()
+        # Forward from the sheet: the dialog fits a phone screen.
+        msgs.last.locator('[data-testid="message-text"]').click()
+        expect(sheet).to_be_visible()
+        tid(a, "sheet-forward").click()
+        expect(sheet).to_be_hidden()
+        expect(tid(a, "forward-dialog")).to_be_visible()
+        expect(tid(a, "forward-target").first).to_be_visible()
+        assert_no_horizontal_overflow(a, "forward dialog 390")
+        shot(a, c.shots, "forward-dialog-390x844.png")
+        tid(a, "forward-cancel").click()
+        expect(tid(a, "forward-dialog")).to_be_hidden()
+        # Copy link closes the sheet and confirms with a toast (clipboard API,
+        # or the textarea fallback; on failure the toast shows the link).
+        msgs.last.locator('[data-testid="message-text"]').click()
+        expect(sheet).to_be_visible()
+        tid(a, "sheet-copy-link").click()
+        expect(sheet).to_be_hidden()
+        expect(tid(a, "toast").filter(has_text="link").last).to_be_visible()
         # Back to the Home list: bottom nav with Activity, Later, Search.
         tid(a, "conv-back").click()
         expect(tid(a, "bottom-nav")).to_be_visible()

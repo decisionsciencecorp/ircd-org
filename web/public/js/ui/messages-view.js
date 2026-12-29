@@ -5,6 +5,7 @@
 
 import { customReactionName, splitCustomEmoji } from '../core/emoji.js';
 import { formatSize, isInlineImage } from '../core/files.js';
+import { quoteView, showsBody } from '../core/forward.js';
 import { buildRows, formatFull, formatTime, initials, nickHue } from '../core/format.js';
 import { parseFormatted, parseInlines } from '../core/format_text.js';
 import { casefold } from '../core/irc.js';
@@ -222,6 +223,49 @@ function reactionsNode(msg, opts) {
   );
 }
 
+/**
+ * The quote card of a forward (core/forward.js quoteView): author, source
+ * conversation, time, and text, which opens the source; or a neutral
+ * loading or "Private message unavailable" box that does nothing.
+ */
+export function quoteCardNode(v, actions = {}) {
+  if (v.state === 'loading') {
+    return h('div', { class: 'quote-card quote-loading', 'aria-busy': 'true', dataset: { testid: 'quote-loading', quote: v.msgid } }, v.text);
+  }
+  if (v.state === 'unavailable') {
+    return h(
+      'div',
+      { class: 'quote-card quote-unavailable', dataset: { testid: 'quote-unavailable', quote: v.msgid } },
+      icon('lock', { size: 14 }),
+      h('span', {}, v.text),
+    );
+  }
+  const when = Number.isFinite(v.time) && v.time > 0 ? v.time : null;
+  return h(
+    'button',
+    {
+      type: 'button',
+      class: v.state === 'deleted' ? 'quote-card quote-deleted' : 'quote-card',
+      title: `Open in ${v.convTitle}`,
+      'aria-label': `Forwarded message from ${v.author} in ${v.convTitle}. Open it.`,
+      dataset: { testid: 'quote-card', quote: v.msgid, conv: v.conv, state: v.state },
+      // The message's own tap handler ignores clicks inside buttons.
+      onclick: () => {
+        if (actions.openQuote) actions.openQuote(v);
+      },
+    },
+    h(
+      'span',
+      { class: 'quote-meta' },
+      icon('forward', { size: 12 }),
+      h('span', { class: 'quote-author', dataset: { testid: 'quote-author' } }, v.author),
+      h('span', { class: 'quote-conv', dataset: { testid: 'quote-conv' } }, v.convTitle),
+      when ? h('time', { class: 'quote-time', datetime: new Date(when).toISOString(), title: formatFull(when), dataset: { testid: 'quote-time' } }, formatTime(when)) : null,
+    ),
+    h('span', { class: 'quote-text', dataset: { testid: 'quote-text' } }, v.action ? `${v.author} ${v.text}` : v.text),
+  );
+}
+
 /** True when the text of a file message is just its URL (shown as the attachment instead). */
 function textIsFileUrl(msg) {
   return Boolean(msg.fileId && /^https?:\/\/\S+$/.test(msg.text) && msg.text.endsWith(msg.fileId));
@@ -253,6 +297,9 @@ export function messageNode(msg, header, opts) {
     textNode = h('div', { class: 'msg-text msg-deleted', dataset: { testid: 'message-deleted' } }, 'This message was deleted.');
   } else if (editing) {
     textNode = opts.editor;
+  } else if (!showsBody(msg)) {
+    // A forward without a note: the quote card is the whole message.
+    textNode = msg.edited ? h('span', { class: 'msg-edited', dataset: { testid: 'message-edited' } }, '(edited)') : null;
   } else if (!(textIsFileUrl(msg) && (msg.file || msg.pending))) {
     const fromSelf = Boolean(selfNick && msg.author && casefold(msg.author) === casefold(selfNick));
     const mentionCtx = {
@@ -280,6 +327,9 @@ export function messageNode(msg, header, opts) {
   else if (!msg.deleted && msg.fileId && !msg.pending) {
     attachment = h('div', { class: 'file-pending muted', dataset: { testid: 'file-pending' } }, 'Loading attachment…');
   }
+
+  const qv = kind === 'system' ? null : quoteView(msg, { live: opts.quotesLive !== false, title: opts.convTitle || ((label) => label) });
+  const quote = qv ? quoteCardNode(qv, actions) : null;
 
   const time = h('time', { class: 'msg-time', datetime: new Date(msg.time).toISOString(), title: formatFull(msg.time) }, formatTime(msg.time));
   const state = msg.pending
@@ -323,6 +373,7 @@ export function messageNode(msg, header, opts) {
     pinned,
     showHeader ? h('div', { class: 'msg-meta' }, h('span', { class: 'msg-author', dataset: { testid: 'message-author' } }, msg.author || ''), time, state) : null,
     textNode,
+    quote,
     attachment,
     !showHeader && state ? state : null,
     reactionsNode(msg, { ...opts, toolsOn: actionable }),
@@ -345,6 +396,7 @@ export function messageNode(msg, header, opts) {
         deleted: String(msg.deleted),
         pinned: String(msg.pinned),
         replyCount: String(msg.replyCount),
+        forward: msg.quoteId && !msg.deleted ? 'true' : 'false',
         highlighted: String(highlighted),
       },
     },

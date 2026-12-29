@@ -3,7 +3,7 @@
 // objects of messages.js.
 
 import { casefold } from './irc.js';
-import { addMessage } from './messages.js';
+import { addMessage, isQuoteId, QUOTE_TAG, quoteIdOf } from './messages.js';
 import { parseAction } from './text.js';
 
 export const TAGS = Object.freeze({
@@ -13,6 +13,7 @@ export const TAGS = Object.freeze({
   edit: '+dsc/edit',
   del: '+dsc/delete',
   file: '+dsc/file',
+  quote: QUOTE_TAG,
 });
 
 // Older spellings the sidecar also accepts.
@@ -59,6 +60,26 @@ function copyReactions(list) {
     }));
 }
 
+/**
+ * A sidecar `quoted` object -> {msgid, unavailable: true} or
+ * {msgid, conv, account, time, text, deleted}; null when malformed. A
+ * visible quote missing its conversation counts as unavailable.
+ */
+export function normalizeQuoted(q) {
+  if (!q || typeof q !== 'object' || !isQuoteId(q.msgid)) return null;
+  if (q.unavailable || typeof q.conv !== 'string' || !parseConvLabel(q.conv)) return { msgid: q.msgid, unavailable: true };
+  const time = Date.parse(q.ts);
+  const deleted = Boolean(q.deleted);
+  return {
+    msgid: q.msgid,
+    conv: q.conv,
+    account: typeof q.account === 'string' && q.account ? q.account : null,
+    time: Number.isFinite(time) ? time : 0,
+    text: deleted ? '' : String(q.text ?? ''),
+    deleted,
+  };
+}
+
 /** A sidecar message object -> fields for messages.addMessage(). */
 export function fromApiMessage(m, { detached = false } = {}) {
   const { kind, text } = m.command === 'NOTICE' ? { kind: 'notice', text: String(m.text || '') } : lineText(m.text);
@@ -79,6 +100,8 @@ export function fromApiMessage(m, { detached = false } = {}) {
     pinned: Boolean(m.pinned) && !m.deleted,
     file: m.deleted ? null : m.file || null,
     fileId: m.file?.id || (m.tags && m.tags[TAGS.file]) || null,
+    quoteId: m.deleted ? null : normalizeQuoted(m.quoted)?.msgid || quoteIdOf(m.tags),
+    quoted: m.deleted ? null : normalizeQuoted(m.quoted),
     detached,
   };
 }
@@ -105,11 +128,20 @@ export function applyInfo(msg, info, { fullText = false } = {}) {
       msg.file = null;
     }
   }
+  if ('quoted' in info) {
+    // `null` (GET /v1/quotes): the message quotes nothing.
+    const q = normalizeQuoted(info.quoted);
+    msg.quoted = q;
+    if (q) msg.quoteId = q.msgid;
+    else if (info.quoted === null) msg.quoteId = null;
+  }
   if (msg.deleted) {
     msg.text = '';
     msg.reactions = [];
     msg.file = null;
     msg.pinned = false;
+    msg.quoteId = null;
+    msg.quoted = null;
   } else if (typeof info.text === 'string' && (fullText || msg.edited)) {
     msg.text = msg.kind === 'action' ? lineText(info.text).text : info.text;
   }
@@ -199,6 +231,8 @@ export function applyDelete(log, msgid, sender) {
   m.reactions = [];
   m.file = null;
   m.pinned = false;
+  m.quoteId = null;
+  m.quoted = null;
   log.rev++;
   return m;
 }

@@ -23,6 +23,7 @@ const ICONS = {
   ],
   pin: [['path', { d: 'M9 3h6l-1 6 3 3v2H7v-2l3-3z' }], ['path', { d: 'M12 14v7' }]],
   edit: [['path', { d: 'M4 20h4L19 9l-4-4L4 16z' }], ['path', { d: 'm13.5 6.5 4 4' }]],
+  forward: [['path', { d: 'm14 5 6 6-6 6' }], ['path', { d: 'M20 11H10a6 6 0 0 0-6 6v2' }]],
   trash: [['path', { d: 'M4 7h16' }], ['path', { d: 'M9 7V4h6v3' }], ['path', { d: 'm6 7 1 13h10l1-13' }]],
   unread: [['circle', { cx: 12, cy: 12, r: 9 }], ['circle', { cx: 12, cy: 12, r: 3.5, fill: 'currentColor' }]],
   attach: [['path', { d: 'm16 7-7.5 7.5a2.1 2.1 0 0 0 3 3L19 10a4.2 4.2 0 0 0-6-6l-7.5 7.5a6.4 6.4 0 0 0 9 9L20 15' }]],
@@ -36,6 +37,7 @@ const ICONS = {
     ['path', { d: 'M16.5 14c2.5 0 4.5 1.5 4.5 5' }],
   ],
   menu: [['path', { d: 'M4 6h16M4 12h16M4 18h16' }]],
+  hash: [['path', { d: 'M9 4 7 20M17 4l-2 16M4 9h16M3 15h16' }]],
   plus: [['path', { d: 'M12 5v14M5 12h14' }]],
   lock: [['rect', { x: 5, y: 11, width: 14, height: 9, rx: 2 }], ['path', { d: 'M8 11V8a4 4 0 0 1 8 0v3' }]],
   file: [['path', { d: 'M6 3h8l5 5v13H6z' }], ['path', { d: 'M14 3v5h5' }]],
@@ -49,6 +51,7 @@ const ICONS = {
   chevronDown: [['path', { d: 'm6 9 6 6 6-6' }]],
   chevronRight: [['path', { d: 'm9 6 6 6-6 6' }]],
   folder: [['path', { d: 'M3 6h6l2 2h10v11H3z' }]],
+  link: [['path', { d: 'M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7L11.5 6.8' }], ['path', { d: 'M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.5-1.5' }]],
 };
 
 /** An <svg> icon. `size` in px; decorative (aria-hidden) unless `label` is given. */

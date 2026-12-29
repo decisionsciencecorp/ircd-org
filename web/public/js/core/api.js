@@ -410,6 +410,20 @@ export function createApi({
       return out;
     },
 
+    /**
+     * GET /v1/quotes: the forwarded-message quotes of `msgids`, resolved for
+     * the caller ([{msgid, quoted}]). Unknown and invisible ids are omitted.
+     */
+    async quotes(msgids) {
+      const ids = [...new Set((msgids || []).filter(Boolean))];
+      const out = [];
+      for (const part of chunks(ids, TAGS_CHUNK)) {
+        const data = await get('/v1/quotes', { msgids: part.join(',') });
+        out.push(...(data?.messages || []));
+      }
+      return out;
+    },
+
     // ---------------------------------------------------------------- unread
     unread: () => get('/v1/unread'),
     read: (conv, msgid) => request('POST', '/v1/read', { json: msgid ? { conv, msgid } : { conv } }),
@@ -485,6 +499,18 @@ export function createApi({
       request('PUT', `/v1/saves/${seg(msgid)}`, done === undefined ? {} : { json: { done: Boolean(done) } }),
     unsave: (msgid) => request('DELETE', `/v1/saves/${seg(msgid)}`),
     saves: ({ before, limit } = {}) => get('/v1/saves', { before, limit }),
+
+    // ---------------------------------------------------------------- bookmarks
+    /** {conv, bookmarks: [{id, conv, title, url, added_by, created_at, can_delete}]}, oldest first. */
+    bookmarks: (conv) => get('/v1/bookmarks', { conv }),
+    /** Add a bookmark to `conv`; returns it (201). */
+    addBookmark: ({ conv, title, url } = {}) =>
+      request('POST', '/v1/bookmarks', { json: { conv, title: String(title ?? ''), url: String(url ?? '') } }),
+    /** Remove a bookmark (204 → null): the adder, or a channel operator. */
+    deleteBookmark(id) {
+      if (!Number.isSafeInteger(id) || id <= 0) return Promise.reject(new ApiError(400, 'bad bookmark id'));
+      return request('DELETE', `/v1/bookmarks/${id}`);
+    },
 
     // ---------------------------------------------------------------- drafts and sent
     /** {drafts: [{conv, reply_to, text, updated_at}]}: the caller's own drafts only. */

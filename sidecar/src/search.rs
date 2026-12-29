@@ -4,7 +4,9 @@
 //! `messages.seq`. Deleted and empty messages are not indexed. Every user
 //! term is sent to FTS5 as a quoted phrase, so query syntax in the input
 //! cannot cause an error. Visibility is part of the SQL, so `limit` and
-//! `offset` count only messages the caller may read.
+//! `offset` count only messages the caller may read. The `has:` filters
+//! (`file`, `link`, `pin`, `reaction`) are SQL conditions beside it for the
+//! same reason.
 
 use anyhow::Result;
 use axum::extract::{Query, State};
@@ -72,6 +74,28 @@ pub struct SearchQuery {
     pub since: Option<i64>,
     /// Exclusive upper bound, days since the epoch (UTC).
     pub until: Option<i64>,
+    /// `has:` filters; every one set must hold.
+    pub has: Has,
+}
+
+/// `has:` filters. Repeating one is harmless; different ones combine (AND).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Has {
+    /// An attached file that still exists.
+    pub file: bool,
+    /// An `http://` or `https://` URL in the text, other than the automatic
+    /// URL of an upload.
+    pub link: bool,
+    /// Currently pinned.
+    pub pin: bool,
+    /// At least one reaction.
+    pub reaction: bool,
+}
+
+impl Has {
+    pub fn any(&self) -> bool {
+        self.file || self.link || self.pin || self.reaction
+    }
 }
 
 impl SearchQuery {
@@ -82,6 +106,7 @@ impl SearchQuery {
             && self.from.is_none()
             && self.since.is_none()
             && self.until.is_none()
+            && !self.has.any()
     }
 
     /// The FTS5 `MATCH` expression: every phrase must match.
@@ -149,8 +174,10 @@ fn phrase(term: &str) -> Option<String> {
 }
 
 /// Parse `q`. Modifiers: `in:#channel`, `in:@peer`, `from:account`,
-/// `from:@account`, `on:`, `before:`, `after:` (`YYYY-MM-DD`, UTC).
-/// Repeated modifiers narrow (dates) or replace (`in:`, `from:`).
+/// `from:@account`, `on:`, `before:`, `after:` (`YYYY-MM-DD`, UTC), and
+/// `has:file`, `has:link`, `has:pin`, `has:reaction`.
+/// Repeated modifiers narrow (dates, `has:`) or replace (`in:`, `from:`).
+/// An unknown `has:` value is a bad modifier.
 pub fn parse_query(q: &str) -> Result<SearchQuery, QueryError> {
     if q.trim().is_empty() {
         return Err(QueryError::Empty);
@@ -161,7 +188,7 @@ pub fn parse_query(q: &str) -> Result<SearchQuery, QueryError> {
     for (tok, quoted) in tokens(q) {
         let modifier = if quoted { None } else { tok.split_once(':') };
         let Some((key, value)) = modifier.filter(|(k, _)| {
-            ["in", "from", "on", "before", "after"]
+            ["in", "from", "on", "before", "after", "has"]
                 .iter()
                 .any(|m| m.eq_ignore_ascii_case(k))
         }) else {
@@ -183,6 +210,13 @@ pub fn parse_query(q: &str) -> Result<SearchQuery, QueryError> {
                 }
                 out.from = Some(who.to_ascii_lowercase());
             }
+            "has" => match value.to_ascii_lowercase().as_str() {
+                "file" => out.has.file = true,
+                "link" => out.has.link = true,
+                "pin" => out.has.pin = true,
+                "reaction" => out.has.reaction = true,
+                _ => return Err(QueryError::BadModifier),
+            },
             _ => {
                 let day = clock::parse_date(value).ok_or(QueryError::BadDate)?;
                 match key.as_str() {
@@ -204,6 +238,50 @@ pub fn parse_query(q: &str) -> Result<SearchQuery, QueryError> {
 pub struct Hit {
     pub conv: String,
     pub message: Message,
+}
+
+/// `'/v1/files/' || <the message's file tag>`, or NULL without one.
+fn file_url_suffix() -> String {
+    format!(
+        "('/v1/files/' || CASE WHEN json_valid(m.tags) \
+         THEN json_extract(m.tags, '$.\"{}\"') END)",
+        crate::ingest::FILE_TAG
+    )
+}
+
+/// SQL condition for `has:link`: the text holds an `http://` or `https://`
+/// URL (`LIKE` is ASCII case-insensitive), and it is not just the automatic
+/// URL of an upload: the client posts a file as one URL ending in
+/// `/v1/files/<id>` for the message's own file tag.
+fn link_sql() -> String {
+    let s = file_url_suffix();
+    format!(
+        "(m.text LIKE '%http://%' OR m.text LIKE '%https://%') AND NOT ( \
+         {s} IS NOT NULL \
+         AND substr(m.text, -length({s})) = {s} \
+         AND instr(m.text, ' ') = 0 AND instr(m.text, char(9)) = 0 \
+         AND (m.text LIKE 'http://%' OR m.text LIKE 'https://%') \
+         AND instr(lower(substr(m.text, 2)), 'http://') = 0 \
+         AND instr(lower(substr(m.text, 2)), 'https://') = 0)"
+    )
+}
+
+/// SQL conditions (each starting with ` AND`) for the `has:` filters.
+fn has_sql(has: &Has) -> String {
+    let mut out = String::new();
+    if has.file {
+        out.push_str(" AND EXISTS (SELECT 1 FROM files f WHERE f.id = m.file_id)");
+    }
+    if has.link {
+        out.push_str(&format!(" AND {}", link_sql()));
+    }
+    if has.pin {
+        out.push_str(" AND EXISTS (SELECT 1 FROM pins p WHERE p.msgid = m.msgid)");
+    }
+    if has.reaction {
+        out.push_str(" AND EXISTS (SELECT 1 FROM reactions r WHERE r.msgid = m.msgid)");
+    }
+    out
 }
 
 fn bind(args: &mut Vec<SqlValue>, v: SqlValue) -> String {
@@ -246,6 +324,7 @@ pub fn search(
         let p = bind(&mut args, SqlValue::Text(clock::date_string(d)));
         tail.push_str(&format!(" AND m.ts < {p}"));
     }
+    tail.push_str(&has_sql(&q.has));
     let lim = bind(&mut args, SqlValue::Integer(i64::from(limit) + 1));
     let off = bind(&mut args, SqlValue::Integer(i64::from(offset)));
     tail.push_str(&format!(" ORDER BY m.seq DESC LIMIT {lim} OFFSET {off}"));
@@ -389,6 +468,33 @@ mod tests {
     }
 
     #[test]
+    fn parses_has_modifiers() {
+        let q = parse_query("has:FILE HAS:link has:pin has:reaction has:pin").unwrap();
+        assert_eq!(
+            q.has,
+            Has {
+                file: true,
+                link: true,
+                pin: true,
+                reaction: true
+            }
+        );
+        assert!(q.terms.is_empty());
+        assert!(!q.is_unrestricted(), "has: alone is a real query");
+        let q = parse_query("deploy has:link in:#lab").unwrap();
+        assert!(q.has.link && !q.has.file && !q.has.pin && !q.has.reaction);
+        assert_eq!(q.terms, vec!["\"deploy\""]);
+        // Quoted, it is a plain phrase.
+        let q = parse_query(r#""has:file""#).unwrap();
+        assert!(!q.has.any());
+        assert_eq!(q.terms.len(), 1);
+        for bad in ["has:", "has:files", "has:image", "x has:nope", "has:pin has:bogus"] {
+            assert_eq!(parse_query(bad), Err(QueryError::BadModifier), "{bad}");
+        }
+        assert_eq!(has_sql(&Has::default()), "");
+    }
+
+    #[test]
     fn offsets() {
         assert_eq!(parse_offset(None).unwrap(), 0);
         assert_eq!(parse_offset(Some("")).unwrap(), 0);
@@ -471,6 +577,160 @@ mod tests {
             .unwrap()
             .0
             .is_empty());
+    }
+
+    /// `seed`, plus files, links, pins, and reactions. Two files exist in
+    /// `#lab` (A and B); B is removed again by the test.
+    fn seed_has(fx: &Fx) -> (String, String) {
+        seed(fx);
+        let (a, b) = ("a".repeat(32), "b".repeat(32));
+        {
+            let conn = fx.state.db.lock().unwrap();
+            for id in [&a, &b] {
+                conn.execute(
+                    "INSERT INTO files (id, conv, name, size, mime, uploader, uploader_key, ts)
+                     VALUES (?1, 'c:#lab', 'f.png', 1, 'image/png', 'alice', 'alice',
+                             '2026-12-28T15:00:00.000Z')",
+                    params![id],
+                )
+                .unwrap();
+            }
+        }
+        // An upload as the client posts it: the file's own URL as the text.
+        let auto = format!("https://chat.example/api/v1/files/{a}");
+        fx.feed(rec("f1", "PRIVMSG", "alice", "#lab", &auto, json!({"+dsc/file": a})));
+        let both = format!("see HTTPS://docs.example/x https://chat.example/api/v1/files/{b}");
+        fx.feed(rec("f2", "PRIVMSG", "alice", "#lab", &both, json!({"+dsc/file": b})));
+        fx.feed(rec(
+            "l1",
+            "PRIVMSG",
+            "carol",
+            "#lab",
+            "build log at Http://ci.example/42",
+            json!({}),
+        ));
+        fx.feed(rec("l2", "PRIVMSG", "bob", "alice", "https://secret.example", json!({})));
+        fx.feed(rec("l3", "PRIVMSG", "bob", "#ops", "https://ops.example/build", json!({})));
+        fx.feed(rec(
+            "n1",
+            "PRIVMSG",
+            "carol",
+            "#lab",
+            "talk about https and ftp://x",
+            json!({}),
+        ));
+        fx.feed(rec(
+            "r1",
+            "TAGMSG",
+            "carol",
+            "#lab",
+            "",
+            json!({"+draft/react": "👍", "+draft/reply": "c0"}),
+        ));
+        fx.feed(rec(
+            "r2",
+            "TAGMSG",
+            "bob",
+            "#ops",
+            "",
+            json!({"+draft/react": "👍", "+draft/reply": "o1"}),
+        ));
+        let conn = fx.state.db.lock().unwrap();
+        crate::pins::pin(&conn, "c1", "c:#lab", "alice").unwrap();
+        crate::pins::pin(&conn, "o1", "c:#ops", "bob").unwrap();
+        (a, b)
+    }
+
+    #[test]
+    fn has_filters_inside_sql() {
+        let fx = Fx::new();
+        let (_, b) = seed_has(&fx);
+        let conn = fx.state.db.lock().unwrap();
+        let find = |me: &str, q: &str| -> Vec<String> {
+            let q = parse_query(q).unwrap();
+            search(&conn, me, &q, None, 50, 0)
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|h| h.message.msgid)
+                .collect()
+        };
+        assert_eq!(find("alice", "has:file"), ["f2", "f1"]);
+        assert_eq!(find("alice", "has:link"), ["l2", "l1", "f2"], "no upload URL");
+        assert_eq!(find("alice", "has:pin"), ["c1"], "#ops pin is not visible");
+        assert_eq!(find("alice", "has:reaction"), ["c0"]);
+        assert_eq!(find("bob", "has:pin"), Vec::<String>::new(), "bob is in no channel");
+        assert_eq!(find("carol", "has:link"), ["l1", "f2"], "no DM of others");
+
+        // Combined with each other (AND), with text, and with modifiers.
+        assert_eq!(find("alice", "has:file has:link"), ["f2"]);
+        assert_eq!(find("alice", "has:pin has:reaction"), Vec::<String>::new());
+        assert_eq!(find("alice", "has:link build"), ["l1"]);
+        assert_eq!(find("alice", "has:link from:carol"), ["l1"]);
+        assert_eq!(find("alice", "has:reaction on:2026-12-01"), ["c0"]);
+        assert_eq!(find("alice", "has:reaction after:2026-12-01"), Vec::<String>::new());
+        assert_eq!(find("alice", "has:link before:2026-12-01"), Vec::<String>::new());
+        let lab = Conv::channel("#lab");
+        let q = parse_query("has:link").unwrap();
+        let (hits, more) = search(&conn, "alice", &q, Some(&lab), 1, 1).unwrap();
+        assert_eq!(hits[0].message.msgid, "f2");
+        assert!(!more);
+        let (hits, more) = search(&conn, "alice", &q, None, 1, 1).unwrap();
+        assert_eq!(hits[0].message.msgid, "l1", "paging counts only matches");
+        assert!(more);
+
+        // A pin and a reaction on the same message; then unpin.
+        crate::pins::pin(&conn, "c0", "c:#lab", "carol").unwrap();
+        assert_eq!(find("alice", "has:pin has:reaction"), ["c0"]);
+        crate::pins::unpin(&conn, "c0").unwrap();
+        assert_eq!(find("alice", "has:pin"), ["c1"]);
+
+        // A removed file no longer counts; its text still has a link.
+        crate::files::remove(&conn, &fx.state.files_dir, &b).unwrap();
+        assert_eq!(find("alice", "has:file"), ["f1"]);
+        assert_eq!(find("alice", "has:link"), ["l2", "l1", "f2"]);
+        // A file id left behind without its row does not count either.
+        conn.execute("DELETE FROM files", []).unwrap();
+        assert_eq!(find("alice", "has:file"), Vec::<String>::new());
+        // Deleted messages never match.
+        conn.execute("UPDATE messages SET deleted = 1 WHERE msgid = 'l1'", [])
+            .unwrap();
+        assert_eq!(find("alice", "has:link"), ["l2", "f2"]);
+    }
+
+    #[tokio::test]
+    async fn has_handler() {
+        let fx = Fx::new();
+        seed_has(&fx);
+        let alice = fx.login("alice").await;
+        let (s, b) = fx.get("/v1/search?q=has%3Apin", Some(&alice)).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b["results"][0]["message"]["msgid"], "c1");
+        assert_eq!(b["results"][0]["message"]["pinned"], true);
+        assert_eq!(b["has_more"], false);
+        let (_, b) = fx
+            .get("/v1/search?q=has%3Alink+has%3Afile&limit=5", Some(&alice))
+            .await;
+        assert_eq!(b["results"].as_array().unwrap().len(), 1);
+        assert_eq!(b["results"][0]["message"]["msgid"], "f2");
+        assert!(b["results"][0]["message"]["file"].is_object());
+        // `in:` is resolved by the handler.
+        let (s, b) = fx
+            .get("/v1/search?q=has%3Alink+in%3A%23lab", Some(&alice))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let ids: Vec<&str> = b["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["message"]["msgid"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["l1", "f2"]);
+        for bad in ["/v1/search?q=has%3Anope", "/v1/search?q=x+has%3A"] {
+            let (s, b) = fx.get(bad, Some(&alice)).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+            assert_eq!(b["error"], "bad search modifier");
+        }
     }
 
     #[test]

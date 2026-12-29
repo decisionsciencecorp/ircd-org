@@ -14,8 +14,12 @@ This runs:
   truncation, replacement, partial lines, thread rooting, reaction limits),
   clock (dates), and every feature module with its HTTP handlers (through
   `tower::ServiceExt::oneshot`, using the fixture in `src/testutil.rs`):
-  `messages`, `unread`, `activity`, `search`, `files`, `edits`, `pins`,
-  `saves`;
+  `messages`, `unread`, `activity`, `search` (including every `has:`
+  filter alone, combined, with visibility and paging), `files`, `edits`,
+  `pins`, `saves`, `ops` (the `dsc/op` JOIN tag, `OP` / `DEOP`, an ignored
+  `OP` for a non-member, `PART` / `KICK`, `+dsc/op` never trusted), and
+  `bookmarks` (URL and title rules, member-only access, delete by the adder,
+  an operator, or nobody else, the per-conversation cap);
 - `tests/e2e.rs`, which starts the service on an ephemeral loopback port with
   a temp event log and database, appends fixture records for alice and bob
   (JOIN, channel PRIVMSG, DM, thread reply, reactions, typing), logs in over
@@ -32,7 +36,18 @@ This runs:
   pins and saves; unread counts, `POST /v1/read`, and `POST /v1/unread`;
   then a restart, after which all of it is still there. A separate restart
   test covers the threads index (`GET /v1/threads`), per-thread read
-  markers, the unread feed, and `POST /v1/read/all`.
+  markers, the unread feed, and `POST /v1/read/all`. Another covers
+  forwarded messages (`+dsc/quote`): a third party's DM, a private channel,
+  a group DM, an unknown id, and a member who left all answer the same
+  `unavailable` quote, the raw bytes of every route carry none of the
+  private text, and deleting the forward drops its quote across a restart
+  (unit tests in `src/quotes.rs` cover every message route per caller).
+  Another covers bookmarks and operator status: add with URL validation,
+  `can_delete` per caller, `403` for a member who is not an operator, `OP`
+  and `DEOP` records changing that, the operator removing someone else's,
+  `has:link` / `has:file` / `has:pin` / `has:reaction` alone and combined
+  (the upload's own URL is not a link), a restart, and `PART` ending both
+  operator status and access.
 
 ## Coverage
 

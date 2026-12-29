@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use crate::activity::{self, Event};
 use crate::edits::{self, DELETE_TAG, EDIT_TAG};
 use crate::store::{self, Conv, NewMessage};
-use crate::{files, push, unread};
+use crate::{files, ops, push, quotes, unread};
 
 /// Most bytes read from the log per poll. A record is far smaller.
 pub const MAX_CHUNK: usize = 4 * 1024 * 1024;
@@ -73,6 +73,8 @@ pub enum Applied {
     Deleted,
     Joined,
     Left,
+    /// `OP` / `DEOP` changed (or confirmed) a member's operator status.
+    OpChanged,
     Duplicate,
     /// Valid record the sidecar does not keep (typing, unauthenticated DM,
     /// orphan or cross-conversation reaction, reaction over the limits,
@@ -139,10 +141,32 @@ pub fn apply_line(conn: &Connection, line: &[u8]) -> Result<Applied> {
             if command == "JOIN" {
                 store::join(conn, &rec.target, &account)?;
                 unread::on_join(conn, &rec.target, &account)?;
+                // Org mode: the server-set `dsc/op` tag states the status.
+                ops::on_join(conn, &rec.target, &account, &rec.tags)?;
                 Ok(Applied::Joined)
             } else {
                 store::leave(conn, &rec.target, &account)?;
+                ops::on_leave(conn, &rec.target, &account)?;
                 Ok(Applied::Left)
+            }
+        }
+        // Org-mode operator records (section 4.3): not membership changes.
+        "OP" | "DEOP" => {
+            let Some(account) = account else {
+                return Ok(Applied::Dropped);
+            };
+            if !is_channel(&rec.target) {
+                return Ok(Applied::Dropped);
+            }
+            // Marked seen before the membership check, so a replay never
+            // applies an `OP` that was ignored the first time.
+            if !rec.msgid.is_empty() && !store::mark_seen(conn, &rec.msgid)? {
+                return Ok(Applied::Duplicate);
+            }
+            if ops::on_mode(conn, &rec.target, &account, command == "OP")? {
+                Ok(Applied::OpChanged)
+            } else {
+                Ok(Applied::Dropped)
             }
         }
         "PRIVMSG" | "NOTICE" => apply_message(
@@ -192,6 +216,15 @@ fn apply_message(
     }
     let mut tags = rec.tags.clone();
     tags.remove(TYPING_TAG);
+    // A forward keeps only a well-formed source msgid; anything else is dropped.
+    let quote = if command == "PRIVMSG" {
+        quotes::source_of(&rec.msgid, tag(&rec.tags, &[quotes::QUOTE_TAG]))
+    } else {
+        None
+    };
+    if quote.is_none() {
+        tags.remove(quotes::QUOTE_TAG);
+    }
     let tags = Value::Object(tags).to_string();
     let seq = store::insert_message(
         conn,
@@ -213,6 +246,9 @@ fn apply_message(
             reply_to: reply_to.as_deref(),
         },
     )?;
+    if let (Some(seq), Some(source)) = (seq, quote) {
+        quotes::attach(conn, seq, source)?;
+    }
     if let (Some(seq), Some(sender)) = (seq, account) {
         if command == "PRIVMSG" {
             if let Some(file) = tag(&rec.tags, &[FILE_TAG]) {

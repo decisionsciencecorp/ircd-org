@@ -3,11 +3,13 @@
 // user intent.
 
 import { createApi } from '../core/api.js';
+import { bookmarkHost } from '../core/bookmarks.js';
 import { createClient } from '../core/client.js';
 import { normalizeConfig } from '../core/config.js';
 import { createCustomEmoji, createRecents, searchEmoji } from '../core/emoji.js';
 import { createFeatures, NOTICES } from '../core/features.js';
 import { formatTime } from '../core/format.js';
+import { chosenTarget } from '../core/forward.js';
 import { casefold } from '../core/irc.js';
 import { COMMON_REACTIONS, convLabel, dividerBefore, GROUP_DM_MAX_OTHERS, isGroupDmName, parseConvLabel, threadItems } from '../core/meta.js';
 import {
@@ -22,6 +24,17 @@ import {
 } from '../core/mobile.js';
 import { DND_PRESETS, dndStatusText, sidebarFlags, sideItemClass } from '../core/notify-prefs.js';
 import { displayOrder, layoutSidebar, MAX_SECTION_NAME } from '../core/sections.js';
+import {
+  COPY_DONE,
+  COPY_FAILED,
+  copyText,
+  createPermalinkRouter,
+  messagePermalink,
+  openPermalink,
+  PERMALINK_ERROR,
+  permalinkDeps,
+  withoutHash,
+} from '../core/permalink.js';
 import { createPush } from '../core/push.js';
 import { createScheduled, describeSendAt } from '../core/scheduled.js';
 import { highlightTerms, SEARCH_HINTS } from '../core/search.js';
@@ -409,6 +422,40 @@ async function main() {
       }
     });
   }
+  // ---------------------------------------------------------------- permalinks
+  // #/c/<conv>[/m/<msgid> | /t/<root>[/m/<reply>]] (core/permalink.js). The
+  // link waits in the URL until signed in with the sidecar session settled,
+  // then the hash is cleared (replaceState keeps the history.state the mobile
+  // history sync owns) and the message is opened.
+  const permalinks = createPermalinkRouter({
+    readHash: () => window.location.hash,
+    clearHash: () => window.history.replaceState(window.history.state, '', withoutHash(window.location)),
+    isReady: () =>
+      state.registeredOnce && (!features.enabled || side().status === 'ok' || side().status === 'down'),
+    open: openLink,
+  });
+  const linkDeps = permalinkDeps({ features, client, openThread: (conv, root) => openThread(conv, root) });
+  async function openLink(link) {
+    const from = openedFrom();
+    const res = await openPermalink(link, linkDeps);
+    if (!res.ok) {
+      client.toast(res.reason === 'needs-api' ? NOTICES.needsApi : PERMALINK_ERROR);
+      schedule();
+      return;
+    }
+    stopEdit();
+    closePopover();
+    if (res.thread && NARROW.matches) ui.membersOpen = false;
+    ui.tab = 'messages';
+    if (ui.view === 'search') app.classList.remove('search-open');
+    showConversation(from);
+    schedule();
+  }
+  window.addEventListener('hashchange', () => permalinks.capture());
+  client.subscribe(() => {
+    if (permalinks.pending) permalinks.tick();
+  });
+
   // "Enable notifications" in the user menu: the only place permission is
   // asked (Web Push when the sidecar has it, else in-page notifications).
   const pushButton = h(
@@ -525,7 +572,165 @@ async function main() {
   function wireDialog(dialog) {
     for (const b of dialog.querySelectorAll('[data-close]')) b.addEventListener('click', () => dialog.close());
   }
-  for (const id of ['create-dialog', 'invite-dialog', 'dm-dialog', 'topic-dialog', 'rename-dialog', 'schedule-dialog']) wireDialog($(id));
+  for (const id of ['create-dialog', 'invite-dialog', 'dm-dialog', 'topic-dialog', 'rename-dialog', 'schedule-dialog', 'forward-dialog', 'bookmark-dialog']) wireDialog($(id));
+
+  // ---------------------------------------------------------------- bookmarks
+  // core/bookmarks.js holds the list, the URL rules, and the requests; this
+  // is the bar under the conversation tabs and the add dialog.
+  let bookmarksSig = null;
+  function renderBookmarks(conv) {
+    const bar = $('bookmarks-bar');
+    const view = conv && features.enabled && ui.view === 'conversation' ? features.bookmarks.view(conv.key) : null;
+    bar.hidden = !view;
+    if (!view) {
+      bookmarksSig = null;
+      return;
+    }
+    const sig = `${conv.key}|${side().bookmarksRev}`;
+    if (sig === bookmarksSig) return;
+    bookmarksSig = sig;
+    const add = $('bookmark-add');
+    add.disabled = view.full;
+    add.title = view.full ? 'This conversation has as many bookmarks as it can hold' : 'Add a bookmark';
+    $('bookmarks-list').replaceChildren(...view.items.map(bookmarkItem));
+  }
+  function bookmarkItem(b) {
+    // Only a link that passed core/bookmarks.js safeBookmarkUrl gets an href.
+    const link = b.href
+      ? h('a', { class: 'bookmark-link', href: b.href, target: '_blank', rel: 'noopener noreferrer', title: `${b.title} (${bookmarkHost(b.href)})`, dataset: { testid: 'bookmark-link' } }, b.title)
+      : h('span', { class: 'bookmark-link bookmark-unsafe', title: 'This link cannot be opened', dataset: { testid: 'bookmark-link' } }, b.title);
+    const remove = b.canDelete
+      ? h(
+          'button',
+          {
+            type: 'button',
+            class: 'bookmark-remove',
+            title: 'Remove bookmark',
+            'aria-label': `Remove bookmark ${b.title}`,
+            dataset: { testid: 'bookmark-remove' },
+            onclick: async () => {
+              const res = await features.bookmarks.remove(b.id);
+              if (!res.ok) client.toast(res.error);
+            },
+          },
+          '×',
+        )
+      : null;
+    return h('li', { class: 'bookmark', dataset: { testid: 'bookmark', id: String(b.id) } }, link, remove);
+  }
+  function showBookmarkError(text) {
+    setText($('bookmark-error'), text || '');
+    $('bookmark-error').hidden = !text;
+  }
+  $('bookmark-add').addEventListener('click', () => {
+    if (!features.isOk()) {
+      client.toast(NOTICES.needsApi);
+      return;
+    }
+    $('bookmark-url').value = '';
+    $('bookmark-title').value = '';
+    showBookmarkError('');
+    $('bookmark-save').disabled = false;
+    $('bookmark-dialog').showModal();
+    $('bookmark-url').focus();
+  });
+  $('bookmark-cancel').addEventListener('click', () => $('bookmark-dialog').close());
+  $('bookmark-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const save = $('bookmark-save');
+    if (save.disabled) return;
+    save.disabled = true;
+    const res = await features.bookmarks.add($('bookmark-title').value, $('bookmark-url').value);
+    save.disabled = false;
+    if (res.ok) {
+      $('bookmark-dialog').close();
+      return;
+    }
+    showBookmarkError(res.error);
+    if (res.field) $(`bookmark-${res.field}`).focus();
+  });
+
+  // ---------------------------------------------------------------- forward
+  // core/forward.js decides targets and wire format; this is the dialog.
+  let forwardFor = null; // {msg, picked: conv label or null}
+  const FORWARD_KIND_ICON = { channel: 'hash', group: 'members', dm: 'dms' };
+
+  function forwardError(text) {
+    setText($('forward-error'), text || '');
+    $('forward-error').hidden = !text;
+  }
+
+  function renderForwardTargets() {
+    if (!forwardFor) return;
+    const list = features.forwardTargets($('forward-filter').value);
+    const target = chosenTarget(list, forwardFor.picked);
+    const ul = $('forward-targets');
+    ul.replaceChildren(
+      ...list.map((t) =>
+        h(
+          'li',
+          { role: 'presentation' },
+          h(
+            'button',
+            {
+              type: 'button',
+              role: 'option',
+              class: t.conv === target ? 'forward-target picked' : 'forward-target',
+              'aria-selected': String(t.conv === target),
+              dataset: { testid: 'forward-target', conv: t.conv, kind: t.kind, picked: String(t.conv === target) },
+              onclick: () => {
+                forwardFor.picked = t.conv;
+                forwardError('');
+                renderForwardTargets();
+              },
+            },
+            icon(FORWARD_KIND_ICON[t.kind], { size: 16 }),
+            h('span', { class: 'forward-target-name' }, t.kind === 'channel' ? t.title.replace(/^#/, '') : t.title),
+          ),
+        ),
+      ),
+    );
+    if (!list.length) ul.appendChild(h('li', { class: 'muted forward-empty', dataset: { testid: 'forward-empty' } }, 'No conversations match.'));
+    $('forward-send').disabled = !target;
+  }
+
+  function openForward(msg) {
+    if (!features.canForward(msg)) {
+      client.toast(NOTICES.needsApi);
+      return false;
+    }
+    closePopover();
+    forwardFor = { msg, picked: null };
+    $('forward-filter').value = '';
+    $('forward-note').value = '';
+    forwardError('');
+    renderForwardTargets();
+    $('forward-dialog').showModal();
+    $('forward-filter').focus();
+    return true;
+  }
+
+  $('forward-filter').addEventListener('input', () => renderForwardTargets());
+  $('forward-cancel').addEventListener('click', () => $('forward-dialog').close());
+  $('forward-dialog').addEventListener('close', () => {
+    forwardFor = null;
+  });
+  $('forward-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (!forwardFor) return;
+    const target = chosenTarget(features.forwardTargets($('forward-filter').value), forwardFor.picked);
+    if (!target) {
+      forwardError('Pick a conversation to forward to.');
+      return;
+    }
+    const r = features.forward(forwardFor.msg, target, $('forward-note').value);
+    if (!r.ok) {
+      forwardError(r.error);
+      return;
+    }
+    $('forward-dialog').close();
+    client.toast(`Forwarded to ${r.title}.`, 'info');
+  });
 
   // ---------------------------------------------------------------- scheduled send
   const scheduleDialog = createScheduleDialog({
@@ -1070,12 +1275,23 @@ async function main() {
         reply: () => openThread(conv, msg.msgid),
         edit: () => startEdit(conv, msg, where),
         remove: () => confirmDelete(conv, msg),
+        copyLink: () => copyMessageLink(conv, msg),
+        forward: () => openForward(msg),
       },
     });
   }
 
+  /** Copy link: the message's permalink (a reply links into its thread). */
+  async function copyMessageLink(conv, msg) {
+    const url = messagePermalink(window.location, convLabel(conv), msg);
+    if (!url) return false;
+    const done = await copyText(url, { clipboard: navigator.clipboard || null, doc: document });
+    client.toast(done ? COPY_DONE : `${COPY_FAILED} ${url}`, done ? 'info' : 'error');
+    return done;
+  }
+
   function actionsFor(msg, where, { sheet = false } = {}) {
-    return messageActions({ own: features.isOwn(msg), where, pinned: msg.pinned, threads: features.threadsOn(), sheet });
+    return messageActions({ own: features.isOwn(msg), where, pinned: msg.pinned, threads: features.threadsOn(), sheet, forward: features.canForward(msg) });
   }
 
   function openMessageMenu(conv, msg, anchor, where) {
@@ -1334,7 +1550,6 @@ async function main() {
   // ---------------------------------------------------------------- search
   const searchInput = $('search-input');
   const hints = $('search-hints');
-  const HINT_INSERT = { 'in:#channel': 'in:#', 'in:@person': 'in:@', 'from:@person': 'from:@', 'on:YYYY-MM-DD': 'on:', 'before:YYYY-MM-DD': 'before:', 'after:YYYY-MM-DD': 'after:' };
   hints.replaceChildren(
     h('div', { class: 'hints-title muted' }, 'Narrow your search'),
     ...SEARCH_HINTS.map((hint) =>
@@ -1347,7 +1562,7 @@ async function main() {
           onmousedown: (e) => {
             e.preventDefault(); // keep focus in the input
             const v = searchInput.value;
-            searchInput.value = `${v}${v && !v.endsWith(' ') ? ' ' : ''}${HINT_INSERT[hint.token]}`;
+            searchInput.value = `${v}${v && !v.endsWith(' ') ? ' ' : ''}${hint.insert}`;
             searchInput.focus();
           },
         },
@@ -1562,8 +1777,11 @@ async function main() {
         download: (file) => downloadFile(file),
         blobUrl: (file) => features.blobUrl(file),
         blobFailed: (file) => features.blobFailed(file),
+        openQuote: (q) => jump(q.conv, q.msgid),
       },
       customEmoji: emojiView(),
+      convTitle: (l) => features.title(l),
+      quotesLive: features.isOk(),
     });
   }
 
@@ -1817,6 +2035,7 @@ async function main() {
       more: (msg, anchor) => openMessageMenu(conv, msg, anchor, where),
       toggleReaction: (msg, emoji) => features.toggleReaction(conv.name, msg, emoji),
       openThread: (msg) => openThread(conv, msg.msgid),
+      openQuote: (q) => jump(q.conv, q.msgid),
       download: (file) => downloadFile(file),
       blobUrl: (file) => features.blobUrl(file),
       blobFailed: (file) => features.blobFailed(file),
@@ -2305,6 +2524,8 @@ async function main() {
       editor: editingId ? ui.editor : null,
       toolsFor: ui.toolsFor,
       customEmoji: emojiView(),
+      convTitle: (l) => features.title(l),
+      quotesLive: features.isOk(),
     });
     if ((editorFocused || ui.focusEditor) && editingId && ui.editorInput) {
       ui.focusEditor = false;
@@ -2395,6 +2616,8 @@ async function main() {
       editor: editingId ? ui.editor : null,
       toolsFor: ui.toolsFor,
       customEmoji: emojiView(),
+      convTitle: (l) => features.title(l),
+      quotesLive: features.isOk(),
     });
     if (root) {
       const rootEl = tlist.querySelector(`[data-msgid="${CSS.escape(root.msgid)}"]`);
@@ -2783,6 +3006,7 @@ async function main() {
     renderDnd();
     renderView();
     renderHeader(conv);
+    renderBookmarks(conv);
     const threadShown = renderThread(conv);
     renderMembers(conv, threadShown);
     renderInvites();
@@ -2821,6 +3045,8 @@ async function main() {
   trackViewport(app, { panes: [list, $('thread-list')] });
 
   setMode('home');
+  // A permalink in the URL waits for sign-in (any path: form, stored session).
+  permalinks.capture();
   // A stored session (ticket mode) signs back in without the password.
   ui.resuming = features.enabled;
   render();

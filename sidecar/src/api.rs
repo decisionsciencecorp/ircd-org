@@ -135,6 +135,8 @@ pub fn router(state: Shared) -> Router {
         .merge(crate::groups::routes())
         .merge(crate::prefs::routes())
         .merge(crate::sections::routes())
+        .merge(crate::quotes::routes())
+        .merge(crate::bookmarks::routes())
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(Arc::clone(&state), cors))
         .with_state(state)
@@ -462,7 +464,7 @@ async fn channel_tags(
         if !store::is_member(c, &chan, &me)? {
             return Ok(None);
         }
-        store::channel_tags(c, &chan, &ids).map(Some)
+        store::channel_tags(c, &chan, &ids, &me).map(Some)
     })
     .await?;
     let Some(items) = result else {

@@ -163,11 +163,37 @@ working. The client retries every 30 s.
   and reactions, with paging. Clicking one jumps to the message (or opens its
   thread). Opening the pane marks Activity read.
 - **Search (7)**: top-bar search (an icon on mobile) with hints for `in:`,
-  `from:`, `on:`, `before:`, `after:`. Results show author, conversation, time,
+  `from:`, `on:`, `before:`, `after:`, and the filters `has:file`, `has:link`
+  (a web link in the text; an upload's own URL does not count), `has:pin`, and
+  `has:reaction`. Filters combine with each other and with words and the other
+  modifiers, and a query of only filters works (`has:pin has:reaction`). An
+  unknown filter (`has:image`) is named without searching. Results show author, conversation, time,
   and highlighted matches, with "Load more". Errors are shown plainly. Clicking
   a result jumps to it and highlights it, loading `/v1/messages/{msgid}/context`
   when it is not loaded ("Jump to latest" returns). Thread replies open their
   thread.
+- **Message links**: "Copy link" in a message's More menu (and the mobile
+  action sheet) copies `https://<host>/#/c/<conv>/m/<msgid>`; a thread reply
+  copies `#/c/<conv>/t/<root>/m/<reply>`, and `#/c/<conv>` / `#/c/<conv>/t/<root>`
+  open a conversation or thread. Opening a link (fresh load, after signing in,
+  after a reload, or a later hash change) waits for sign-in and the sidecar,
+  then selects the conversation, loads the context if needed, opens the thread
+  for replies, and scrolls to and highlights the message (the conversation
+  sheet on a phone). The conversation comes from the sidecar, so a DM link
+  works for both people. A link that cannot be opened (missing, deleted, not
+  yours to see, or malformed) shows one plain error that does not say which.
+  The hash is cleared once handled, so a reload does not repeat it. Without
+  the sidecar only an already-loaded message can be opened.
+- **Forward**: "Forward" in a message's More menu (and the mobile action
+  sheet) opens a dialog to pick a joined channel, DM, or group DM (with a
+  filter) and add an optional note. It sends one PRIVMSG tagged
+  `+dsc/quote=<msgid>` with the note as its text (or "Forwarded a message",
+  hidden under the card). Only the msgid travels; the quoted text never does.
+  The timeline shows a quote card (author, source conversation, time, text)
+  that jumps to the source. Its content comes from the sidecar for each
+  viewer: someone who cannot see the source conversation sees "Private
+  message unavailable". A live forward shows a neutral loading state until
+  the sidecar answers. Forward is hidden while the sidecar is unavailable.
 - **Files (8)**: attach button, drag and drop, and pasted images. Files are
   uploaded with `POST /v1/files`, then posted as a PRIVMSG with the URL and
   `+dsc/file=<id>`. Upload progress and a clear "too large" (413) error are
@@ -181,6 +207,16 @@ working. The client retries every 30 s.
   but the author are ignored. Pins (`PUT`/`DELETE /v1/pins`) show a marker and
   a Pins tab, reconciled every 15 s. "Save for later" adds to the Later rail
   item, with done checkboxes, remove, and jump.
+- **Bookmarks**: a bar under the conversation tabs holds the conversation's
+  bookmarked links (`/v1/bookmarks`), oldest first, opening in a new tab.
+  "+ Bookmark" asks for a link and a title (empty: the site name; a link
+  without `http://` gets `https://`). Only `http:` and `https:` links with a
+  host are accepted, and the client checks each link again before showing it
+  as one. Everyone in the conversation sees them; whoever added one, or a
+  channel operator, gets a remove button (in a DM only the adder). The bar
+  loads when a conversation opens, refreshes every 15 s, and is hidden when
+  the sidecar is off, down, or too old to have bookmarks. On a phone it
+  scrolls sideways inside itself.
 - **Drafts & sent**: unsent composer text (main composer and each thread's
   reply box) is kept per conversation. It is written to `localStorage` at
   once, under a key per account (text only, never credentials), and sent to
@@ -249,8 +285,10 @@ as a separate message after a reload.
 | `public/js/core/triage.js` | Home Unreads (with Catch Up) and Threads: feed and thread lists, mark read, live merges |
 | `public/js/core/scheduled.js` | Scheduled send: the caller's `/v1/scheduled` list and actions, time presets, local date-time helpers |
 | `public/js/core/meta.js` | Message metadata: reply/react tags, reactions, edits, deletes, sidecar merges, timeline selectors |
-| `public/js/core/files.js`, `search.js` | File helpers and blob-URL cache; search hints and safe highlighting |
+| `public/js/core/files.js`, `search.js` | File helpers and blob-URL cache; search hints, `has:` filters, and safe highlighting |
+| `public/js/core/bookmarks.js` | Conversation bookmarks: URL and title rules, the open conversation's list, add and remove |
 | `public/js/core/mobile.js` | Mobile shell decisions: bottom nav, sheet stack, message actions, viewport box, connection banner |
+| `public/js/core/permalink.js` | Message links: hash routes, building and copying links, opening a link once signed in |
 | `public/js/core/switcher.js` | Quick switcher and shortcuts: candidates, fuzzy matching and ranking, recent visits, unread cycling, key mapping |
 | `public/js/ui/` | Thin DOM rendering and event wiring (`app.js`, `messages-view.js`, `panels.js`, `icons.js`, `mobile-shell.js`, `schedule-dialog.js`, `switcher.js`) |
 | `public/manifest.webmanifest`, `public/sw.js`, `public/icons/` | PWA install: manifest, shell-only service worker, icons |
