@@ -73,6 +73,7 @@ export function createApi({
   let ticketMode = false; // the sidecar mints IRC tickets; the token is stored for reloads
   let loginPromise = null;
   let generation = 0; // bumps on clear(): late logins from an old session are dropped
+  let clientId = null; // X-Dsc-Client on writes, once the sidecar has the change feed
 
   // ------------------------------------------------------------ stored session
 
@@ -145,10 +146,12 @@ export function createApi({
     return u;
   }
 
-  async function send(method, path, { query, json, body, form, auth = true, as = 'json', keepalive = false, bearer = null } = {}) {
+  async function send(method, path, { query, json, body, form, auth = true, as = 'json', keepalive = false, bearer = null, signal } = {}) {
     const headers = {};
     const t = bearer || token;
     if (auth && t) headers.authorization = `Bearer ${t}`;
+    // Names this tab on writes so its own change-feed poll skips the echo.
+    if (auth && clientId && method !== 'GET') headers['x-dsc-client'] = clientId;
     let payload;
     if (json !== undefined) {
       headers['content-type'] = 'application/json';
@@ -169,6 +172,7 @@ export function createApi({
         credentials: 'same-origin',
         cache: 'no-store',
         keepalive,
+        ...(signal ? { signal } : {}),
       });
     } catch (e) {
       throw new ApiError(0, 'network error', null);
@@ -294,6 +298,17 @@ export function createApi({
       creds = { account: String(acct), password: String(password), remember: Boolean(remember) };
     },
     hasToken: () => token !== null,
+    /**
+     * Send `id` as X-Dsc-Client on writes (null: stop). Only set once the
+     * sidecar answered /v1/changes: an older one may not allow the header
+     * cross-origin.
+     */
+    setClientId(id) {
+      clientId = typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : null;
+    },
+    get clientId() {
+      return clientId;
+    },
     /** True while a password is held in memory (password mode, or before the login answers). */
     hasPassword: () => creds !== null,
     get account() {
@@ -358,6 +373,7 @@ export function createApi({
       account = null;
       ticketMode = false;
       loginPromise = null;
+      clientId = null;
     },
 
     /** Remove the stored session (no network). */
@@ -436,6 +452,14 @@ export function createApi({
       }
       return out;
     },
+
+    // ---------------------------------------------------------------- change feed
+    /**
+     * GET /v1/changes: {cursor, changes: [{topic, conv?}]} or {cursor, reset: true}.
+     * Long polls up to `wait` seconds; `signal` aborts it (ApiError 0).
+     */
+    changes: ({ since, wait, client, signal } = {}) =>
+      request('GET', '/v1/changes', { query: { since, wait, client }, signal }),
 
     // ---------------------------------------------------------------- unread
     unread: () => get('/v1/unread'),
@@ -546,9 +570,11 @@ export function createApi({
     /** {scheduled: [...], max_pending}: the caller's own rows; 404 when the sidecar has no irc_upstream. */
     scheduled: ({ status } = {}) => get('/v1/scheduled', { status }),
     /** Queue a message; `sendAt` is an RFC 3339 string. Returns the row (201). */
-    schedule: ({ conv, text, sendAt, replyTo = null } = {}) => {
+    schedule: ({ conv, text, sendAt, replyTo = null, broadcast = false } = {}) => {
       const json = { conv, text: String(text ?? ''), send_at: sendAt };
       if (replyTo) json.reply_to = replyTo;
+      // A thread reply also sent to the conversation ("Also send to #channel").
+      if (replyTo && broadcast) json.broadcast = true;
       return request('POST', '/v1/scheduled', { json });
     },
     /** Edit, reschedule, or send now: {text?, sendAt?, sendNow?}. Returns the row. */
@@ -561,6 +587,38 @@ export function createApi({
     },
     /** Cancel a pending row (returns it, now `canceled`) or remove a finished one (204 → null). */
     cancelScheduled: (id) => request('DELETE', `/v1/scheduled/${seg(id)}`),
+
+    // ---------------------------------------------------------------- link previews
+    /** {enabled, available}: the caller's "show link previews" setting; 404 from an older sidecar. */
+    linkPreviewPrefs: () => get('/v1/preferences/link-previews'),
+    putLinkPreviewPrefs: (enabled) => request('PUT', '/v1/preferences/link-previews', { json: { enabled: Boolean(enabled) } }),
+    /** The author removes the link previews of their message (204 → null). */
+    removePreviews: (msgid) => request('DELETE', `/v1/messages/${seg(msgid)}/previews`),
+    /** A preview image as a Blob (fetched with the bearer token; the linked site is never contacted). */
+    previewImage(id) {
+      if (!FILE_ID_RE.test(String(id))) return Promise.reject(new ApiError(400, 'bad preview image id'));
+      return request('GET', `/v1/previews/images/${id}`, { as: 'blob' });
+    },
+
+    // ---------------------------------------------------------------- reminders
+    /** {reminders: [...], due_count, max_open}: the caller's own; 404 from an older sidecar. */
+    reminders: ({ state } = {}) => get('/v1/reminders', { state }),
+    /** New reminder: `text` and/or `msgid`, `dueAt` an RFC 3339 string. Returns it (201). */
+    createReminder: ({ text = '', msgid = null, dueAt } = {}) => {
+      const json = { text: String(text ?? ''), due_at: dueAt };
+      if (msgid) json.msgid = msgid;
+      return request('POST', '/v1/reminders', { json });
+    },
+    /** Complete ({done: true}), reschedule ({dueAt}), or change {text}. Returns it. */
+    updateReminder: (id, { text, dueAt, done } = {}) => {
+      const json = {};
+      if (text !== undefined) json.text = String(text);
+      if (dueAt !== undefined) json.due_at = dueAt;
+      if (done) json.state = 'done';
+      return request('PATCH', `/v1/reminders/${seg(id)}`, { json });
+    },
+    /** Delete a reminder (204 → null). */
+    deleteReminder: (id) => request('DELETE', `/v1/reminders/${seg(id)}`),
 
     // ---------------------------------------------------------------- group DMs
     /** {group_dms: [...]}: the caller's visible group DMs. */

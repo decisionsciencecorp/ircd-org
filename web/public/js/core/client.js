@@ -24,7 +24,7 @@ import {
   serializeLine,
   splitFrame,
 } from './irc.js';
-import { isQuoteId, oldestSelector, QUOTE_TAG } from './messages.js';
+import { BROADCAST_TAG, isQuoteId, oldestSelector, QUOTE_TAG } from './messages.js';
 import { FORWARD_PLACEHOLDER, forwardBody } from './forward.js';
 import { isGroupDmName, reactTag, replyTag, TAGS, unreactTag } from './meta.js';
 import {
@@ -1101,6 +1101,12 @@ export function createClient({
     return false;
   }
 
+  /** Tags of a thread reply (null for a top-level message); `wide` adds `+dsc/broadcast`. */
+  function replyTagsFor(replyTo, wide) {
+    if (!replyTo) return null;
+    return wide ? { [TAGS.reply]: replyTo, [BROADCAST_TAG]: '' } : { [TAGS.reply]: replyTo };
+  }
+
   function requireTags() {
     if (hasCap('message-tags')) return true;
     dispatch({ type: 'toast', text: MESSAGES.noTags });
@@ -1223,9 +1229,10 @@ export function createClient({
      * Send composer text to a conversation. Returns the number of messages
      * queued (0 when nothing was sent). With draft/multiline, text with a
      * line break or longer than one line is one batch (1); without it, one
-     * PRIVMSG per line as before. With `replyTo` (a msgid) it is a thread reply.
+     * PRIVMSG per line as before. With `replyTo` (a msgid) it is a thread reply;
+     * `broadcast` also sends that reply to the conversation (`+dsc/broadcast`).
      */
-    sendMessage(target, text, { replyTo = null } = {}) {
+    sendMessage(target, text, { replyTo = null, broadcast = false } = {}) {
       if (!target) return 0;
       if (!requireReady()) return 0;
       if (replyTo && !requireTags()) return 0;
@@ -1235,18 +1242,19 @@ export function createClient({
         return 0;
       }
       const echo = hasCap('echo-message');
-      const tags = replyTo ? { [TAGS.reply]: replyTo } : null;
+      const wide = Boolean(replyTo && broadcast);
+      const tags = replyTagsFor(replyTo, wide);
       if (out.plan) {
         // One message: the local copy holds exactly the value the echo carries.
         localSeq += 1;
-        dispatch({ type: 'localEcho', id: `local-${localSeq}`, target, text: out.plan.text, time: now(), pending: echo, replyTo });
+        dispatch({ type: 'localEcho', id: `local-${localSeq}`, target, text: out.plan.text, time: now(), pending: echo, replyTo, broadcast: wide });
         sendBatch(target, out.plan, tags, 'message');
         return 1;
       }
       const parts = out.parts;
       for (const part of parts) {
         localSeq += 1;
-        dispatch({ type: 'localEcho', id: `local-${localSeq}`, target, text: part, time: now(), pending: echo, replyTo });
+        dispatch({ type: 'localEcho', id: `local-${localSeq}`, target, text: part, time: now(), pending: echo, replyTo, broadcast: wide });
         sendLine(serializeLine('PRIVMSG', [target, part], tags, { trailing: true }));
       }
       return parts.length;
@@ -1257,7 +1265,7 @@ export function createClient({
      * text is the unwrapped action), so it renders like an incoming one and the
      * echo-message copy reconciles with it. Returns the number of lines queued.
      */
-    sendAction(target, text, { replyTo = null } = {}) {
+    sendAction(target, text, { replyTo = null, broadcast = false } = {}) {
       if (!target) return 0;
       const body = composerLines(text).join(' ').trim();
       if (!body) return 0;
@@ -1267,11 +1275,12 @@ export function createClient({
       // "\x01ACTION " + "\x01" wraps every line.
       const room = Math.max(1, maxMessageBytes({ nick, user: nick, target }) - 9);
       const echo = hasCap('echo-message');
-      const tags = replyTo ? { [TAGS.reply]: replyTo } : null;
+      const wide = Boolean(replyTo && broadcast);
+      const tags = replyTagsFor(replyTo, wide);
       const parts = splitByBytes(body, room);
       for (const part of parts) {
         localSeq += 1;
-        const action = { type: 'localEcho', id: `local-${localSeq}`, target, text: part, time: now(), pending: echo, replyTo };
+        const action = { type: 'localEcho', id: `local-${localSeq}`, target, text: part, time: now(), pending: echo, replyTo, broadcast: wide };
         reduce(state, action);
         if (action.result && action.result.msg) action.result.msg.kind = 'action';
         emit();
@@ -1337,11 +1346,11 @@ export function createClient({
     },
 
     /** Post an uploaded file: a PRIVMSG whose text is `url`, tagged with the file id. */
-    sendFile(target, file, url, { replyTo = null } = {}) {
+    sendFile(target, file, url, { replyTo = null, broadcast = false } = {}) {
       if (!target || !file || !file.id) return false;
       if (!requireReady() || !requireTags()) return false;
-      const tags = { [TAGS.file]: file.id };
-      if (replyTo) tags[TAGS.reply] = replyTo;
+      const wide = Boolean(replyTo && broadcast);
+      const tags = { [TAGS.file]: file.id, ...replyTagsFor(replyTo, wide) };
       localSeq += 1;
       dispatch({
         type: 'localEcho',
@@ -1351,6 +1360,7 @@ export function createClient({
         time: now(),
         pending: hasCap('echo-message'),
         replyTo,
+        broadcast: wide,
         file,
         fileId: file.id,
       });

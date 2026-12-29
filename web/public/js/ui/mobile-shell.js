@@ -14,7 +14,7 @@ import { icon } from './icons.js';
  * Draw the bottom nav. Buttons are rebuilt only when the set of tabs changes,
  * so focus and taps survive re-renders.
  */
-export function renderBottomNav(nav, { items, active, activityCount = 0, onSelect }) {
+export function renderBottomNav(nav, { items, active, activityCount = 0, laterCount = 0, onSelect }) {
   const sig = items.map((t) => t.id).join(',');
   if (nav.dataset.sig !== sig) {
     nav.dataset.sig = sig;
@@ -31,7 +31,7 @@ export function renderBottomNav(nav, { items, active, activityCount = 0, onSelec
           },
           h('span', { class: 'bnav-icon' }, icon(t.icon, { size: 22 })),
           h('span', { class: 'bnav-label' }, t.label),
-          t.id === 'activity' ? h('span', { class: 'bnav-badge', dataset: { testid: 'bnav-activity-badge' }, hidden: true }) : null,
+          t.id === 'activity' || t.id === 'later' ? h('span', { class: 'bnav-badge', dataset: { testid: `bnav-${t.id}-badge`, tab: t.id }, hidden: true }) : null,
         ),
       ),
     );
@@ -42,11 +42,12 @@ export function renderBottomNav(nav, { items, active, activityCount = 0, onSelec
     if (on) b.setAttribute('aria-current', 'page');
     else b.removeAttribute('aria-current');
   }
-  const badge = nav.querySelector('.bnav-badge');
-  if (badge) {
-    badge.hidden = !(activityCount > 0);
-    setText(badge, activityCount > 99 ? '99+' : String(activityCount));
-    badge.dataset.count = String(activityCount);
+  // Activity: unread items; Later: reminders that came due.
+  for (const badge of nav.querySelectorAll('.bnav-badge')) {
+    const n = badge.dataset.tab === 'later' ? laterCount : activityCount;
+    badge.hidden = !(n > 0);
+    setText(badge, n > 99 ? '99+' : String(n));
+    badge.dataset.count = String(n);
   }
 }
 

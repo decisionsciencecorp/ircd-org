@@ -3010,3 +3010,101 @@ test('Android delivery: absent outside the app; Standard unavailable is reported
   assert.equal(u.features.pushDelivery().mode, 'private');
   assert.equal(u.features.pushDelivery().error, null);
 });
+
+test('also send to channel: a broadcast reply joins the timeline, counts as unread, alerts once; replyInThread sends the tag', async () => {
+  const N = fakeNotification({ permission: 'granted' });
+  const t = await boot({
+    Notification: N,
+    hidden: true,
+    setup(sc) {
+      sc.channels = ['#general', '#random'];
+    },
+  });
+  const { features, clock, s } = t;
+  await t.recv('@account=alice :alice!alice@dsc.local JOIN #random');
+  historyBatch(t.s, '#random', []);
+  await settle(clock, 100);
+  const random = t.conv('#random');
+  await t.recv('@msgid=bc1;account=bob :bob!bob@dsc.local PRIVMSG #random :root');
+  const before = random.unread;
+  await t.recv('@msgid=bc2;account=bob;+draft/reply=bc1 :bob!bob@dsc.local PRIVMSG #random :quiet reply');
+  assert.equal(random.unread, before, 'a plain reply is not unread');
+  await t.recv('@msgid=bc3;account=bob;+draft/reply=bc1;+dsc/broadcast :bob!bob@dsc.local PRIVMSG #random :loud reply');
+  assert.equal(random.unread, before + 1, 'a broadcast reply counts as top-level');
+  const m = random.log.byMsgid.get('bc3');
+  assert.equal(m.broadcast, true);
+  assert.equal(m.replyTo, 'bc1');
+  assert.equal(random.log.byMsgid.get('bc2').broadcast, false);
+  assert.deepEqual(features.timeline(random).map((x) => x.msgid), ['bc1', 'bc3']);
+
+  // Level "all": a broadcast reply alerts as a message, exactly once.
+  await t.features.setNotifyLevel(random, "all");
+  await settle(clock, 100);
+  const shown = N.shown.length;
+  await t.recv('@msgid=bc4;account=carol;+draft/reply=bc1;+dsc/broadcast :carol!carol@dsc.local PRIVMSG #random :also here');
+  await t.recv('@msgid=bc5;account=carol;+draft/reply=bc1 :carol!carol@dsc.local PRIVMSG #random :not here');
+  const fresh = N.shown.slice(shown);
+  {
+    assert.equal(fresh.length, 1);
+    assert.equal(fresh[0].options.data.root, 'bc1');
+  }
+
+  // Sending: the tag goes with the reply, and the local echo is marked.
+  features.openThread('#random', 'bc1');
+  await settle(clock, 500);
+  const n = s.sent.length;
+  assert.equal(features.replyInThread('to everyone', { broadcast: true }), 1);
+  assert.equal(sent(s, n)[0], '@+draft/reply=bc1;+dsc/broadcast PRIVMSG #random :to everyone');
+  assert.equal(features.replyInThread('just the thread'), 1);
+  assert.equal(sent(s, n)[1], '@+draft/reply=bc1 PRIVMSG #random :just the thread');
+  const echoes = random.log.items.filter((x) => x.pending);
+  assert.deepEqual(echoes.map((x) => x.broadcast), [true, false]);
+});
+
+test('reminder notifications: shown while push is off, opening the message or Later', async () => {
+  const N = fakeNotification({ permission: 'granted' });
+  const t = await boot({ Notification: N, hidden: true });
+  const note = { title: 'Reminder', body: 'bob: deploy', tag: 'reminder:7', target: { conv: '#general', msgid: 'dsc2', root: null } };
+  assert.equal(t.features.showReminderNotification(note), true);
+  const [n] = N.shown;
+  assert.equal(n.title, 'Reminder');
+  assert.deepEqual([n.options.body, n.options.tag], ['bob: deploy', 'reminder:7']);
+  let prevented = 0;
+  n.onclick({ preventDefault: () => (prevented += 1) });
+  assert.equal(prevented, 1);
+  assert.equal(n.closed, true);
+  assert.deepEqual(t.focus.opened.at(-1), ['#general', true]);
+
+  let later = 0;
+  assert.equal(t.features.showReminderNotification({ ...note, tag: 'reminder:8', target: null }, { onOpenLater: () => (later += 1) }), true);
+  const focused = t.focus.count;
+  N.shown.at(-1).close = () => {
+    throw new Error('gone');
+  };
+  N.shown.at(-1).onclick();
+  assert.equal(later, 1);
+  assert.equal(t.focus.count, focused + 1);
+  assert.equal(t.features.showReminderNotification({ ...note, target: null }), true);
+  N.shown.at(-1).onclick(null);
+
+  assert.equal(t.features.showReminderNotification(null), false);
+  // Not allowed, or Web Push shows it, or paused: nothing.
+  const D = fakeNotification({ permission: 'denied' });
+  const u = await boot({ Notification: D });
+  assert.equal(u.features.showReminderNotification(note), false);
+  t.state.side.push = 'on';
+  assert.equal(t.features.showReminderNotification(note), false);
+  t.state.side.push = null;
+  await t.features.pauseNotifications('1h');
+  assert.equal(t.features.showReminderNotification(note), false);
+  // A constructor that throws (Android Chrome): logged, not shown.
+  class Throwing {
+    static permission = 'granted';
+    static requestPermission() {}
+    constructor() {
+      throw new Error('Illegal constructor');
+    }
+  }
+  const v = await boot({ Notification: Throwing });
+  assert.equal(v.features.showReminderNotification(note), false);
+});

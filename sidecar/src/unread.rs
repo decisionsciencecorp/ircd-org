@@ -109,7 +109,8 @@ pub fn marker(conn: &Connection, account: &str, conv: &str) -> Result<i64> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConvUnread {
     pub conv: String,
-    /// Top-level messages from other people after the marker.
+    /// Top-level messages (and thread replies also sent to the
+    /// conversation) from other people after the marker.
     pub unread: i64,
     /// Messages after the marker that mention the account (Activity
     /// `mention` or `keyword`).
@@ -129,7 +130,7 @@ pub fn summary(conn: &Connection, me: &str, conv: &Conv) -> Result<ConvUnread> {
     let mark = marker(conn, &me_key, &key)?;
     let unread: i64 = conn.query_row(
         "SELECT COUNT(*) FROM messages
-          WHERE conv = ?1 AND seq > ?2 AND reply_to IS NULL AND deleted = 0
+          WHERE conv = ?1 AND seq > ?2 AND (reply_to IS NULL OR broadcast = 1) AND deleted = 0
             AND (account IS NULL OR lower(account) <> ?3)",
         params![key, mark, me_key],
         |r| r.get(0),
@@ -227,7 +228,8 @@ pub fn feed(
         let mut messages = store::select_messages(
             conn,
             "WHERE conv = ?1 AND seq > ?2 AND deleted = 0
-               AND ((reply_to IS NULL AND (account IS NULL OR lower(account) <> ?3))
+               AND (((reply_to IS NULL OR broadcast = 1)
+                     AND (account IS NULL OR lower(account) <> ?3))
                     OR msgid IN (SELECT msgid FROM activity
                                   WHERE account = ?3 AND kind IN ('mention', 'keyword')
                                     AND conv = ?1))
@@ -485,6 +487,30 @@ mod tests {
         on_join(&conn, "#LAB", "Alice").unwrap();
         assert_eq!(summary(&conn, "alice", &lab).unwrap().unread, 1);
         assert_eq!(marker(&conn, "carol", &lab.key()).unwrap(), 0);
+    }
+
+    #[test]
+    fn broadcast_replies_count_as_top_level() {
+        let fx = Fx::new();
+        fx.feed(rec("j1", "JOIN", "alice", "#lab", "", json!({})));
+        fx.feed(rec("j2", "JOIN", "bob", "#lab", "", json!({})));
+        fx.feed(rec("c1", "PRIVMSG", "alice", "#lab", "root", json!({})));
+        fx.feed(rec("c2", "PRIVMSG", "bob", "#lab", "quiet", json!({"+draft/reply": "c1"})));
+        fx.feed(rec(
+            "c3",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "loud",
+            json!({"+draft/reply": "c1", "+dsc/broadcast": ""}),
+        ));
+        let conn = fx.state.db.lock().unwrap();
+        let s = summary(&conn, "alice", &Conv::channel("#lab")).unwrap();
+        assert_eq!(s.unread, 1, "only the broadcast reply");
+        let f = feed(&conn, "alice", false, 50).unwrap();
+        let ids: Vec<&str> = f[0].messages.iter().map(|m| m.msgid.as_str()).collect();
+        assert_eq!(ids, ["c3"]);
+        assert!(f[0].messages[0].broadcast);
     }
 
     #[test]

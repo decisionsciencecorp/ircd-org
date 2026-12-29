@@ -88,6 +88,10 @@ pub const KIND_DM: &str = "dm";
 pub const KIND_MENTION: &str = "mention";
 /// Outbox kind: a reply in a thread the recipient follows.
 pub const KIND_REPLY: &str = "reply";
+/// Outbox kind: one of the recipient's own reminders came due
+/// (`crate::reminders`). Its outbox row names no message; the payload is
+/// built from the reminder when it is sent.
+pub const KIND_REMINDER: &str = "reminder";
 /// Outbox kind: a top-level message in a channel or group DM whose level
 /// is `all`.
 pub const KIND_MESSAGE: &str = "message";
@@ -573,6 +577,8 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
     // The thread root of a `reply` push.
     crate::store::add_column(conn, "push_outbox", "root", "TEXT")?;
+    // The reminder of a `reminder` push (no message behind it).
+    crate::store::add_column(conn, "push_outbox", "reminder_id", "INTEGER")?;
     Ok(())
 }
 
@@ -761,6 +767,9 @@ pub struct AlertInput<'a> {
     pub mention: bool,
     /// The message is a thread reply.
     pub reply: bool,
+    /// A thread reply also sent to the conversation (`+dsc/broadcast`):
+    /// it alerts like a top-level message too.
+    pub broadcast: bool,
     /// The recipient follows the thread (replies only).
     pub follows: bool,
     /// The recipient's `notify_threads` preference.
@@ -778,8 +787,11 @@ pub struct AlertInput<'a> {
 /// 1. mention-like Activity item: `mention`;
 /// 2. a reply in a followed thread, with `notify_threads`: `reply`;
 /// 3. a 1:1 DM, unless it is a reply in a thread the recipient does not
-///    follow: `dm`;
-/// 4. a top-level channel or group DM message at level `all`: `message`.
+///    follow (and was not also sent to the conversation): `dm`;
+/// 4. a top-level channel or group DM message (or a reply also sent to the
+///    conversation) at level `all`: `message`.
+///
+/// One kind per recipient, so a broadcast reply never alerts twice.
 ///
 /// Anything else (in particular a reply in an unfollowed thread) is quiet.
 pub fn alert_kind(i: &AlertInput<'_>) -> Option<&'static str> {
@@ -789,10 +801,11 @@ pub fn alert_kind(i: &AlertInput<'_>) -> Option<&'static str> {
     if i.reply && i.follows && i.notify_threads {
         return Some(KIND_REPLY);
     }
+    let top_level = !i.reply || i.broadcast;
     if i.dm {
-        return (!i.reply || i.follows).then_some(KIND_DM);
+        return (top_level || i.follows).then_some(KIND_DM);
     }
-    (!i.reply && i.level == crate::prefs::LEVEL_ALL).then_some(KIND_MESSAGE)
+    (top_level && i.level == crate::prefs::LEVEL_ALL).then_some(KIND_MESSAGE)
 }
 
 /// First column of every row, lowercased.
@@ -806,7 +819,7 @@ fn names<P: rusqlite::Params>(conn: &Connection, sql: &str, p: P) -> Result<Vec<
 
 /// Ingest: queue pushes for a new PRIVMSG `msgid` by `actor` in `conv`,
 /// after its Activity items were written. `root` is the thread root of a
-/// reply. A fixed set of indexed queries per message, whatever the size of
+/// reply; `broadcast` marks a reply also sent to the conversation. A fixed set of indexed queries per message, whatever the size of
 /// the organization; recipients are subscribed accounts only.
 pub fn on_message(
     conn: &Connection,
@@ -815,6 +828,7 @@ pub fn on_message(
     actor: &str,
     ts: &str,
     root: Option<&str>,
+    broadcast: bool,
 ) -> Result<()> {
     let now = now_ms();
     match parse_ts(ts) {
@@ -886,6 +900,7 @@ pub fn on_message(
         let input = AlertInput {
             mention: mention_like.contains(&account),
             reply: root.is_some(),
+            broadcast: broadcast && root.is_some(),
             follows: followers.contains(&account),
             notify_threads: p.notify_threads,
             dm: matches!(conv, Conv::Dm(..)),
@@ -907,6 +922,32 @@ pub fn on_message(
         )?;
     }
     Ok(())
+}
+
+/// Queue a `reminder` push to every subscription of `account` for its
+/// reminder `id` firing at `now`. `fire_key` makes the row unique per
+/// firing (a rescheduled reminder may fire again). Returns rows queued.
+pub fn queue_reminder(
+    conn: &Connection,
+    account: &str,
+    id: i64,
+    fire_key: &str,
+    now: i64,
+) -> Result<usize> {
+    Ok(conn.execute(
+        "INSERT OR IGNORE INTO push_outbox
+                (sub_id, kind, conv, actor, msgid, ts, queued_ms, next_ms, reminder_id)
+         SELECT id, ?2, '', '', ?3, ?4, ?5, ?5, ?6 FROM push_subscriptions
+          WHERE account = ?1 ORDER BY rowid",
+        params![
+            account.to_ascii_lowercase(),
+            KIND_REMINDER,
+            fire_key,
+            clock::format_ts(now),
+            now,
+            id
+        ],
+    )?)
 }
 
 // ---------------------------------------------------------------- outbox
@@ -997,7 +1038,8 @@ pub fn due_jobs(conn: &Connection, now: i64, limit: usize, preview: bool) -> Res
     )?;
     let mut stmt = conn.prepare(
         "SELECT o.id, o.sub_id, o.attempts, o.kind, o.conv, o.actor, o.msgid, o.ts,
-                s.account, s.endpoint, s.p256dh, s.auth, m.text, m.deleted, o.root
+                s.account, s.endpoint, s.p256dh, s.auth, m.text, m.deleted, o.root,
+                o.reminder_id
            FROM push_outbox o
            JOIN push_subscriptions s ON s.id = o.sub_id
            LEFT JOIN messages m ON m.msgid = o.msgid
@@ -1015,6 +1057,7 @@ pub fn due_jobs(conn: &Connection, now: i64, limit: usize, preview: bool) -> Res
             let text: Option<String> = r.get(12)?;
             let deleted: Option<bool> = r.get(13)?;
             let root: Option<String> = r.get(14)?;
+            let reminder: Option<i64> = r.get(15)?;
             let body = match (text, deleted) {
                 (Some(text), Some(false)) => {
                     let mut v = payload(
@@ -1034,7 +1077,7 @@ pub fn due_jobs(conn: &Connection, now: i64, limit: usize, preview: bool) -> Res
                 }
                 _ => None,
             };
-            Ok(Job {
+            let job = Job {
                 id: r.get(0)?,
                 sub_id: r.get(1)?,
                 attempts: r.get(2)?,
@@ -1042,10 +1085,24 @@ pub fn due_jobs(conn: &Connection, now: i64, limit: usize, preview: bool) -> Res
                 p256dh: r.get(10)?,
                 auth: r.get(11)?,
                 payload: body,
-            })
+            };
+            let reminder = (kind == KIND_REMINDER).then_some((reminder, account));
+            Ok((job, reminder))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(jobs)
+    let mut out = Vec::with_capacity(jobs.len());
+    for (mut job, reminder) in jobs {
+        if let Some((id, account)) = reminder {
+            // Built now, so a reminder completed or deleted meanwhile (or
+            // whose message went away) is dropped or sent without it.
+            job.payload = match id {
+                Some(id) => crate::reminders::push_payload(conn, &account, id, preview)?,
+                None => None,
+            };
+        }
+        out.push(job);
+    }
+    Ok(out)
 }
 
 /// What became of one delivery attempt.
@@ -1765,6 +1822,7 @@ mod tests {
         let base = AlertInput {
             mention: false,
             reply: false,
+            broadcast: false,
             follows: false,
             notify_threads: true,
             dm: false,
@@ -1797,6 +1855,13 @@ mod tests {
         );
         assert_eq!(k(AlertInput { reply: true, ..dm }), None, "an unfollowed DM thread is quiet");
         assert_eq!(k(AlertInput { reply: true, mention: true, ..dm }), Some(KIND_MENTION));
+        // Also sent to the conversation: alerts like a top-level message, once.
+        let wide = AlertInput { broadcast: true, ..reply };
+        assert_eq!(k(wide), None, "at level mentions");
+        assert_eq!(k(AlertInput { level: "all", ..wide }), Some(KIND_MESSAGE));
+        assert_eq!(k(AlertInput { level: "all", follows: true, ..wide }), Some(KIND_REPLY));
+        assert_eq!(k(AlertInput { level: "all", mention: true, ..wide }), Some(KIND_MENTION));
+        assert_eq!(k(AlertInput { broadcast: true, ..AlertInput { reply: true, ..dm } }), Some(KIND_DM));
     }
 
     #[test]

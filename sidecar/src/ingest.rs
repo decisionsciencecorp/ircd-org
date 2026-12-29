@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use crate::activity::{self, Event};
 use crate::edits::{self, DELETE_TAG, EDIT_TAG};
 use crate::store::{self, Conv, NewMessage};
-use crate::{channel_meta, files, ops, push, quotes, threads, unread};
+use crate::{changes, channel_meta, files, ops, push, quotes, threads, unread};
 
 /// Most bytes read from the log per poll. A record is far smaller.
 pub const MAX_CHUNK: usize = 4 * 1024 * 1024;
@@ -32,6 +32,9 @@ pub const MAX_REACTION_BYTES: usize = 32;
 pub const MAX_DISTINCT_REACTIONS: i64 = 20;
 /// Links a message to an upload (`files` module).
 pub const FILE_TAG: &str = "+dsc/file";
+/// A thread reply also sent to the conversation ("Also send to #channel").
+/// Present (any value, usually empty) on the reply itself.
+pub const BROADCAST_TAG: &str = "+dsc/broadcast";
 
 const REPLY_TAGS: &[&str] = &["+draft/reply", "+reply"];
 const REACT_TAGS: &[&str] = &["+draft/react", "+react"];
@@ -243,6 +246,11 @@ fn apply_message(
     if quote.is_none() {
         tags.remove(quotes::QUOTE_TAG);
     }
+    // Only a real thread reply can also go to the conversation.
+    let broadcast = reply_to.is_some() && rec.tags.contains_key(BROADCAST_TAG);
+    if !broadcast {
+        tags.remove(BROADCAST_TAG);
+    }
     let tags = Value::Object(tags).to_string();
     let seq = store::insert_message(
         conn,
@@ -262,6 +270,7 @@ fn apply_message(
             text: &rec.text,
             tags: &tags,
             reply_to: reply_to.as_deref(),
+            broadcast,
         },
     )?;
     if let (Some(seq), Some(source)) = (seq, quote) {
@@ -303,6 +312,7 @@ fn apply_message(
                 sender,
                 &rec.ts,
                 reply_to.as_deref(),
+                broadcast,
             )?;
         }
     }
@@ -388,11 +398,44 @@ pub struct Poll {
     pub more: bool,
 }
 
+/// The channel of a record (for change hints).
+#[derive(Deserialize)]
+struct TargetOnly {
+    target: String,
+}
+
+/// The change hint a record that `applied` makes, if any: membership,
+/// operator, and archive changes are `channel-meta` (and, for a group DM,
+/// `group-dms`) for that channel.
+pub fn change_hints(applied: Applied, line: &[u8]) -> Vec<(&'static str, Conv)> {
+    if !matches!(
+        applied,
+        Applied::Joined | Applied::Left | Applied::OpChanged | Applied::Archived
+    ) {
+        return Vec::new();
+    }
+    let Ok(rec) = serde_json::from_slice::<TargetOnly>(line) else {
+        return Vec::new();
+    };
+    if !is_channel(&rec.target) {
+        return Vec::new();
+    }
+    let conv = Conv::channel(&rec.target);
+    let mut out = vec![(changes::topic::CHANNEL_META, conv.clone())];
+    if crate::group_dms::is_group_dm_name(&rec.target) {
+        out.push((changes::topic::GROUP_DMS, conv));
+    }
+    out
+}
+
 /// Reads new complete lines from the event log into the store.
 pub struct Tailer {
     path: PathBuf,
     conn: Connection,
     max_chunk: usize,
+    changes: Option<Arc<changes::Hub>>,
+    /// Link previews are on: queue jobs and wake the worker.
+    previews: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Tailer {
@@ -401,7 +444,22 @@ impl Tailer {
             path,
             conn,
             max_chunk: MAX_CHUNK,
+            changes: None,
+            previews: None,
         }
+    }
+
+    /// Queue link preview jobs for fresh messages with links (in the same
+    /// transaction) and wake the worker after each commit.
+    pub fn with_previews(mut self, wake: Option<Arc<tokio::sync::Notify>>) -> Self {
+        self.previews = wake;
+        self
+    }
+
+    /// Publish change hints for what each poll applied, after it commits.
+    pub fn with_changes(mut self, hub: Option<Arc<changes::Hub>>) -> Self {
+        self.changes = hub;
+        self
     }
 
     /// Override the per-poll read size (tests).
@@ -463,7 +521,10 @@ impl Tailer {
         };
 
         let tx = self.conn.transaction()?;
+        let now = crate::push::now_ms();
+        let mut queued = false;
         let mut lines = 0;
+        let mut hints: Vec<(&'static str, Conv)> = Vec::new();
         let mut line_start = offset;
         for line in buf[..consumed].split(|&b| b == b'\n') {
             let line_offset = line_start;
@@ -472,7 +533,21 @@ impl Tailer {
                 continue;
             }
             lines += 1;
-            match apply_line(&tx, line)? {
+            let applied = apply_line(&tx, line)?;
+            if self.previews.is_some() {
+                // Only a queue row: ingest never waits on a fetch.
+                if let Some(msgid) = crate::previews::job_for(applied, line, now) {
+                    queued |= crate::previews::enqueue(&tx, &msgid, now)?;
+                }
+            }
+            if self.changes.is_some() {
+                for h in change_hints(applied, line) {
+                    if !hints.contains(&h) {
+                        hints.push(h);
+                    }
+                }
+            }
+            match applied {
                 Applied::Malformed => {
                     tracing::debug!(offset = line_offset, "skipping malformed event log line")
                 }
@@ -486,6 +561,15 @@ impl Tailer {
         offset += consumed as u64;
         store::save_state(&tx, offset, inode)?;
         tx.commit()?;
+        // Hints only after the commit, so a refetch sees the new state.
+        if let Some(hub) = &self.changes {
+            for (topic, conv) in hints {
+                hub.publish(topic, changes::Scope::Conv(conv));
+            }
+        }
+        if let (true, Some(wake)) = (queued, &self.previews) {
+            wake.notify_one();
+        }
         Ok(Poll { lines, more })
     }
 }
@@ -507,12 +591,36 @@ impl IngestHandle {
 
 /// Start tailing `path` on a dedicated thread, polling every `poll`.
 pub fn spawn(path: PathBuf, conn: Connection, poll: Duration) -> Result<IngestHandle> {
+    spawn_with_changes(path, conn, poll, None)
+}
+
+/// Like [`spawn`], publishing change hints to `changes`.
+pub fn spawn_with_changes(
+    path: PathBuf,
+    conn: Connection,
+    poll: Duration,
+    changes: Option<Arc<changes::Hub>>,
+) -> Result<IngestHandle> {
+    spawn_with(path, conn, poll, changes, None)
+}
+
+/// Like [`spawn_with_changes`], also queueing link preview jobs and waking
+/// `previews` (the preview worker) when link previews are on.
+pub fn spawn_with(
+    path: PathBuf,
+    conn: Connection,
+    poll: Duration,
+    changes: Option<Arc<changes::Hub>>,
+    previews: Option<Arc<tokio::sync::Notify>>,
+) -> Result<IngestHandle> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
     let thread = std::thread::Builder::new()
         .name("ircd-history-ingest".into())
         .spawn(move || {
-            let mut tailer = Tailer::new(path, conn);
+            let mut tailer = Tailer::new(path, conn)
+                .with_changes(changes)
+                .with_previews(previews);
             while !flag.load(Ordering::SeqCst) {
                 match tailer.poll_once() {
                     Ok(p) if p.more => continue,
@@ -708,6 +816,56 @@ mod tests {
         );
         assert_eq!(apply(&conn, &notice), Applied::Message);
         assert_eq!(store::reply_count(&conn, "c1").unwrap(), 1);
+    }
+
+    #[test]
+    fn broadcast_replies_also_reach_the_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db(dir.path());
+        apply(&conn, &rec("c1", "PRIVMSG", Some("alice"), "#lab"));
+        let b = with_tags(
+            rec("c2", "PRIVMSG", Some("bob"), "#lab"),
+            json!({"+draft/reply": "c1", "+dsc/broadcast": ""}),
+        );
+        assert_eq!(apply(&conn, &b), Applied::Reply);
+        apply(
+            &conn,
+            &with_tags(rec("c3", "PRIVMSG", Some("bob"), "#lab"), json!({"+draft/reply": "c1"})),
+        );
+        // On a top-level message the tag means nothing and is not kept.
+        let top = with_tags(
+            rec("c4", "PRIVMSG", Some("bob"), "#lab"),
+            json!({"+dsc/broadcast": ""}),
+        );
+        assert_eq!(apply(&conn, &top), Applied::Message);
+        let got = store::get_message(&conn, "c2").unwrap().unwrap();
+        assert!(got.broadcast);
+        assert_eq!(got.reply_to.as_deref(), Some("c1"));
+        assert_eq!(got.tags["+dsc/broadcast"], "");
+        let plain = store::get_message(&conn, "c4").unwrap().unwrap();
+        assert!(!plain.broadcast);
+        assert!(plain.tags.get("+dsc/broadcast").is_none());
+        assert!(!store::get_message(&conn, "c3").unwrap().unwrap().broadcast);
+
+        // The main timeline (top-level page) shows the broadcast reply only.
+        let page = store::conv_page(&conn, &Conv::channel("#lab"), "alice", None, 50, true)
+            .unwrap()
+            .unwrap();
+        let ids: Vec<&str> = page.messages.iter().map(|m| m.msgid.as_str()).collect();
+        assert_eq!(ids, ["c1", "c2", "c4"]);
+        let tags = store::channel_tags(&conn, "#lab", &["c2".into(), "c3".into()], "alice").unwrap();
+        assert!(tags[0].broadcast);
+        assert!(!tags[1].broadcast);
+
+        // An edit (which carries no broadcast tag) keeps the flag.
+        let mut edit = with_tags(
+            rec("dse-9", "PRIVMSG", Some("bob"), "#lab"),
+            json!({"+dsc/edit": "c2"}),
+        );
+        edit["text"] = Value::from("fixed");
+        assert_eq!(apply(&conn, &edit), Applied::Edited);
+        let got = store::get_message(&conn, "c2").unwrap().unwrap();
+        assert_eq!((got.text.as_str(), got.edited, got.broadcast), ("fixed", true, true));
     }
 
     #[test]
@@ -953,6 +1111,85 @@ mod tests {
         let mut s = v.to_string().into_bytes();
         s.push(b'\n');
         s
+    }
+
+    #[test]
+    fn tailer_queues_link_previews_for_fresh_messages_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.ndjson");
+        let dbp = dir.path().join("db").join("h.sqlite3");
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let mut t = Tailer::new(log.clone(), store::open(&dbp).unwrap())
+            .with_previews(Some(Arc::clone(&wake)));
+        let fresh = crate::clock::format_ts(crate::push::now_ms());
+        let mut link = rec("m1", "PRIVMSG", Some("alice"), "#lab");
+        link["text"] = Value::from("see https://example.com/");
+        link["ts"] = Value::from(fresh.clone());
+        let mut old = rec("m2", "PRIVMSG", Some("alice"), "#lab");
+        old["text"] = Value::from("replayed https://example.com/old");
+        let mut plain = rec("m3", "PRIVMSG", Some("alice"), "#lab");
+        plain["ts"] = Value::from(fresh);
+        let mut bytes = Vec::new();
+        for v in [&link, &old, &plain, &link] {
+            bytes.extend(line(v));
+        }
+        append(&log, &bytes);
+        assert_eq!(t.poll_once().unwrap().lines, 4);
+        let jobs: Vec<String> = t
+            .conn
+            .prepare("SELECT msgid FROM preview_jobs")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(jobs, ["m1"], "fresh, with a link, once");
+        // The worker was woken (a stored permit).
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(1), wake.notified()).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn tailer_publishes_change_hints_after_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.ndjson");
+        let dbp = dir.path().join("db").join("h.sqlite3");
+        let hub = Arc::new(changes::Hub::new());
+        let mut t = Tailer::new(log.clone(), store::open(&dbp).unwrap())
+            .with_changes(Some(Arc::clone(&hub)));
+        let mut bytes = Vec::new();
+        for v in [
+            rec("j1", "JOIN", Some("alice"), "#Lab"),
+            rec("j2", "JOIN", Some("bob"), "#lab"),
+            rec("m1", "PRIVMSG", Some("alice"), "#lab"),
+            rec("g1", "JOIN", Some("alice"), "#gdm-abc"),
+            rec("a1", "ARCHIVE", Some("alice"), "#old"),
+            rec("j1", "JOIN", Some("alice"), "#other"),
+        ] {
+            bytes.extend(line(&v));
+        }
+        append(&log, &bytes);
+        assert_eq!(t.poll_once().unwrap().lines, 6);
+        let lab = changes::Scope::Conv(Conv::channel("#lab"));
+        let gdm = changes::Scope::Conv(Conv::channel("#gdm-abc"));
+        assert_eq!(
+            hub.topics_since(0),
+            vec![
+                ("channel-meta", lab),
+                ("channel-meta", gdm.clone()),
+                ("group-dms", gdm),
+                ("channel-meta", changes::Scope::Conv(Conv::channel("#old"))),
+            ],
+            "one per channel and topic; nothing for messages or duplicates"
+        );
+        assert!(change_hints(Applied::Duplicate, br##"{"target":"#a"}"##).is_empty());
+        assert!(change_hints(Applied::Joined, b"not json").is_empty());
+        assert!(change_hints(Applied::Joined, br#"{"target":"bob"}"#).is_empty());
+        // Without a hub nothing is collected.
+        let mut quiet = Tailer::new(log.clone(), store::open(&dir.path().join("q").join("h.sqlite3")).unwrap());
+        assert_eq!(quiet.poll_once().unwrap().lines, 6);
     }
 
     #[test]

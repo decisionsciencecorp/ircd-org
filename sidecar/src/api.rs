@@ -58,6 +58,12 @@ pub struct AppState {
     pub scheduled: Option<Arc<crate::scheduled::Scheduler>>,
     /// User group admins and the broadcast confirm threshold.
     pub groups: crate::groups::Settings,
+    /// The change feed (`GET /v1/changes`); also handed to ingest and the
+    /// scheduled-send worker.
+    pub changes: Arc<crate::changes::Hub>,
+    /// `[link_previews] enabled`: reported as `available` by
+    /// `GET /v1/preferences/link-previews`.
+    pub link_previews: bool,
 }
 
 /// A JSON error response: `{"error": "..."}`.
@@ -134,6 +140,7 @@ pub fn router(state: Shared) -> Router {
         .merge(crate::emoji::routes())
         .merge(crate::drafts::routes())
         .merge(crate::scheduled::routes())
+        .merge(crate::reminders::routes())
         .merge(crate::groups::routes())
         .merge(crate::prefs::routes())
         .merge(crate::sections::routes())
@@ -141,6 +148,13 @@ pub fn router(state: Shared) -> Router {
         .merge(crate::bookmarks::routes())
         .merge(crate::channel_meta::routes())
         .merge(crate::profiles::routes())
+        .merge(crate::previews::routes())
+        .merge(crate::changes::routes())
+        // After a successful mutating route: publish its change hint.
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            crate::changes::hook,
+        ))
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(Arc::clone(&state), cors))
         .with_state(state)
@@ -174,7 +188,7 @@ async fn cors(State(st): State<Shared>, req: Request, next: Next) -> Response {
             );
             h.insert(
                 ACCESS_CONTROL_ALLOW_HEADERS,
-                HeaderValue::from_static("authorization, content-type"),
+                HeaderValue::from_static("authorization, content-type, x-dsc-client"),
             );
             h.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
         }
@@ -628,6 +642,8 @@ mod tests {
             irc_ticket_ttl_secs: 300,
             scheduled: None,
             groups: Default::default(),
+            changes: Arc::new(crate::changes::Hub::new()),
+            link_previews: true,
         });
         Fx {
             _dir: dir,
@@ -864,6 +880,8 @@ mod tests {
             irc_ticket_ttl_secs: 300,
             scheduled: None,
             groups: Default::default(),
+            changes: Arc::new(crate::changes::Hub::new()),
+            link_previews: true,
         });
         let app = router(state);
         let (s, _, b) = call(

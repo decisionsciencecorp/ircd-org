@@ -97,6 +97,9 @@ class FeatureStack(Stack):
         # Slice 13: scheduled-send worker talks WSS to this ircd.
         self.scheduled_send = False
         self.session_secret = None
+        # Slice 21: let link previews fetch a local test site (127.0.0.1, any
+        # port). Off by default; the sidecar's own default then applies.
+        self.link_previews_allow_private = False
 
     def start(self):
         os.umask(0o077)
@@ -212,6 +215,8 @@ max_upload_bytes = {MAX_UPLOAD}
                 "push_preview = false\n"
                 "allow_insecure_endpoints = true\n"
             )
+        if self.link_previews_allow_private:
+            sidecar_cfg += "\n[link_previews]\nenabled = true\nallow_private = true\n"
         path = os.path.join(self.tmp, "ircd-history.toml")
         with open(path, "w") as f:
             f.write(sidecar_cfg)

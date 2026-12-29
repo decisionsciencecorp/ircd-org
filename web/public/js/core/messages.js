@@ -2,13 +2,14 @@
 //
 // Messages are plain objects:
 //   {id, msgid, author, account, text, time, tags, pending, failed, kind,
-//    replyTo, replyCount, reactions, edited, deleted, pinned, file, fileId,
-//    quoteId, quoted, detached}
+//    replyTo, broadcast, replyCount, reactions, edited, deleted, pinned, file,
+//    fileId, quoteId, quoted, detached}
 // kind: 'privmsg' | 'action' | 'notice' | 'system'
 //
 // Thread replies live in the same log as everything else (replyTo set) so
 // echo reconciliation, edits, deletes, and reactions find them by msgid. The
-// main timeline leaves them out (see meta.js timelineItems).
+// main timeline leaves them out (see meta.js timelineItems), except a reply
+// also sent to the conversation (`broadcast`, client tag `+dsc/broadcast`).
 //
 // `detached` marks a message loaded out of band (a thread, a search context)
 // that is not part of the contiguous history: it is not shown in the
@@ -31,6 +32,14 @@ export function quoteIdOf(tags) {
   return isQuoteId(v) ? v : null;
 }
 
+/** Client tag of a thread reply also sent to the conversation ("Also send to #channel"). */
+export const BROADCAST_TAG = '+dsc/broadcast';
+
+/** Whether `tags` mark a reply as also sent to the conversation (the key alone counts). */
+export function hasBroadcastTag(tags) {
+  return Boolean(tags) && typeof tags === 'object' && Object.prototype.hasOwnProperty.call(tags, BROADCAST_TAG);
+}
+
 /** Make a message object with defaults. */
 export function makeMessage(fields) {
   seq += 1;
@@ -48,6 +57,8 @@ export function makeMessage(fields) {
     failed: Boolean(fields.failed),
     kind,
     replyTo: fields.replyTo || null,
+    // Only a thread reply can also be in the main timeline.
+    broadcast: Boolean(fields.replyTo) && (Boolean(fields.broadcast) || hasBroadcastTag(fields.tags)),
     replyCount: Number(fields.replyCount) > 0 ? Number(fields.replyCount) : 0,
     reactions: Array.isArray(fields.reactions)
       ? fields.reactions.map((r) => ({ reaction: r.reaction, count: r.count, accounts: [...(r.accounts || [])] }))
@@ -61,6 +72,8 @@ export function makeMessage(fields) {
     // account ({msgid, unavailable} or {msgid, conv, account, ...}).
     quoteId: quotes ? (isQuoteId(fields.quoteId) ? fields.quoteId : quoteIdOf(fields.tags)) : null,
     quoted: quotes && fields.quoted ? fields.quoted : null,
+    // Link previews (core/previews.js view entries); the sidecar adds them later.
+    previews: quotes && Array.isArray(fields.previews) ? fields.previews : [],
     detached: Boolean(fields.detached),
   };
 }
@@ -132,6 +145,10 @@ export function addMessage(log, fields) {
     }
     if (msg.replyTo && !existing.replyTo) {
       existing.replyTo = msg.replyTo;
+      changed = true;
+    }
+    if (msg.broadcast && !existing.broadcast && existing.replyTo) {
+      existing.broadcast = true;
       changed = true;
     }
     if (changed) log.rev++;

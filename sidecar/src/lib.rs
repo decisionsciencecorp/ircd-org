@@ -16,7 +16,11 @@
 //! session secret it also mints IRC session tickets, so a reloaded browser
 //! signs back in without a password,
 //! and (with `irc_upstream`) posts scheduled messages as an ordinary IRC
-//! client signed in with such a ticket.
+//! client signed in with such a ticket. A long-poll change feed tells
+//! signed-in clients which shared data to refetch. Personal reminders fire
+//! from a background worker (held back by do-not-disturb and quiet hours).
+//! Link previews are fetched by another background worker behind an SSRF
+//! guard and served from the sidecar, so browsers never contact linked sites.
 //! It never writes to the event log and never reads dsc-ircd's own history
 //! database.
 
@@ -24,6 +28,7 @@ pub mod activity;
 pub mod api;
 pub mod auth;
 pub mod bookmarks;
+pub mod changes;
 pub mod channel_meta;
 pub mod clock;
 pub mod config;
@@ -38,9 +43,11 @@ pub mod messages;
 pub mod ops;
 pub mod pins;
 pub mod prefs;
+pub mod previews;
 pub mod profiles;
 pub mod push;
 pub mod quotes;
+pub mod reminders;
 pub mod saves;
 pub mod scheduled;
 pub mod search;
@@ -72,6 +79,9 @@ pub struct Running {
     ingest: ingest::IngestHandle,
     push: Option<push::Worker>,
     scheduled: Option<scheduled::Worker>,
+    reminders: reminders::Worker,
+    previews: Option<previews::Worker>,
+    changes: Arc<changes::Hub>,
 }
 
 impl Running {
@@ -83,12 +93,19 @@ impl Running {
     /// Stop accepting requests, finish in-flight ones, and stop ingest and
     /// push delivery.
     pub async fn stop(self) -> Result<()> {
+        // Answer every waiting change poll now so graceful shutdown is not
+        // held up by long polls.
+        self.changes.close();
         let _ = self.shutdown.send(());
         let served = self.server.await.context("join http server")?;
         if let Some(worker) = self.push {
             worker.stop().await;
         }
         if let Some(worker) = self.scheduled {
+            worker.stop().await;
+        }
+        self.reminders.stop().await;
+        if let Some(worker) = self.previews {
             worker.stop().await;
         }
         let ingest = self.ingest;
@@ -154,19 +171,49 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         }
         None => None,
     };
+    // Reminders fire whether or not push is configured (in-app first).
+    let reminders_conn = store::open(&cfg.db)?;
     let push_conn = if push.is_some() {
         Some(store::open(&cfg.db)?)
     } else {
         None
     };
+    // Link previews: a worker with its own connection, woken by ingest.
+    let previews_on = cfg.link_previews.enabled;
+    let previews_conn = if previews_on {
+        Some(store::open(&cfg.db)?)
+    } else {
+        // Nothing would ever run what an earlier setup queued.
+        previews::clear_jobs(&api_conn)?;
+        None
+    };
+    if cfg.link_previews.allow_private {
+        tracing::warn!("link_previews.allow_private is on: previews may fetch private addresses (testing only)");
+    }
+    let previews_wake = previews_on.then(|| Arc::new(tokio::sync::Notify::new()));
     let listener = TcpListener::bind(cfg.bind.as_str())
         .await
         .with_context(|| format!("bind {}", cfg.bind))?;
     let addr = listener.local_addr()?;
-    let ingest = ingest::spawn(
+    let changes = Arc::new(changes::Hub::new());
+    let previews_worker = match (&previews_wake, previews_conn) {
+        (Some(wake), Some(conn)) => Some(previews::spawn_worker(
+            conn,
+            previews::Settings {
+                allow_private: cfg.link_previews.allow_private,
+                own_origin: cfg.cors_origin.clone(),
+            },
+            Arc::clone(&changes),
+            Arc::clone(wake),
+        )?),
+        _ => None,
+    };
+    let ingest = ingest::spawn_with(
         cfg.event_log.clone(),
         ingest_conn,
         Duration::from_millis(cfg.poll_ms),
+        Some(Arc::clone(&changes)),
+        previews_wake,
     )?;
     let push_worker = match (&push, push_conn) {
         (Some(p), Some(conn)) => Some(push::spawn_worker(
@@ -176,8 +223,11 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         )),
         _ => None,
     };
+    let reminders_worker =
+        reminders::spawn_worker(reminders_conn, Arc::clone(&changes), push.is_some());
     let (scheduler, scheduled_worker) = match scheduled_parts {
         Some((sched, ctx)) => {
+            let ctx = ctx.with_changes(Arc::clone(&changes));
             let worker = scheduled::spawn_worker(ctx, Arc::clone(&sched));
             (Some(sched), Some(worker))
         }
@@ -197,6 +247,8 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         irc_ticket_ttl_secs: cfg.irc_ticket_ttl_secs,
         scheduled: scheduler,
         groups: groups::Settings::from_config(cfg),
+        changes: Arc::clone(&changes),
+        link_previews: previews_on,
     });
     let state_tickets = state.tickets.is_some();
     let app = api::router(state);
@@ -215,6 +267,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         tickets = state_tickets,
         scheduled = scheduled_worker.is_some(),
         persist_sessions = cfg.persist_sessions,
+        link_previews = previews_worker.is_some(),
         "ircd-history listening"
     );
     Ok(Running {
@@ -224,6 +277,9 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         ingest,
         push: push_worker,
         scheduled: scheduled_worker,
+        reminders: reminders_worker,
+        previews: previews_worker,
+        changes,
     })
 }
 
@@ -262,6 +318,63 @@ mod tests {
         let avatars = dir.path().join("db").join("avatars");
         let mode = std::fs::metadata(avatars).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "avatar directory is private");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_answers_waiting_change_polls() {
+        use serde_json::Value;
+        let dir = tempfile::tempdir().unwrap();
+        let running = start(&cfg(dir.path())).await.unwrap();
+        let base = format!("http://{}", running.addr());
+        let http = reqwest::Client::new();
+        let text = http
+            .post(format!("{base}/v1/session"))
+            .header("content-type", "application/json")
+            .body(r#"{"account":"alice","password":"pw"}"#)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let login: Value = serde_json::from_str(&text).unwrap();
+        let auth = format!("Bearer {}", login["token"].as_str().unwrap());
+        let text = http
+            .get(format!("{base}/v1/changes"))
+            .header("authorization", auth.clone())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let first: Value = serde_json::from_str(&text).unwrap();
+        let url = format!(
+            "{base}/v1/changes?since={}&wait=25",
+            first["cursor"].as_str().unwrap()
+        );
+        let poll = tokio::spawn({
+            let http = http.clone();
+            async move {
+                http.get(url)
+                    .header("authorization", auth)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap()
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = std::time::Instant::now();
+        running.stop().await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a waiting long poll does not hold up shutdown"
+        );
+        let body: Value = serde_json::from_str(&poll.await.unwrap()).unwrap();
+        assert_eq!(body["changes"], serde_json::json!([]));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -298,6 +298,7 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
       account: req.account,
       conv: lc(b.conv),
       reply_to: b.reply_to || null,
+      broadcast: Boolean(b.reply_to && b.broadcast),
       text: b.text,
       send_at: iso(when.t),
       status: 'pending',
@@ -356,6 +357,100 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
       r.error = error;
       r.updated_at = iso(sc.now());
       if (!error) r.sent_at = r.updated_at;
+    }
+  };
+
+  // Reminders (sidecar docs/API.md "Reminders"). On by default; turn
+  // remindersOn off to act like an older sidecar (404). Keyed by account.
+  sc.remindersOn = true;
+  /** Stored: {id, account, text, due_at, state, msgid, conv, message, message_gone, held, fired_at, completed_at, created_at, updated_at}. */
+  sc.reminders = [];
+  /** Messages a reminder may link: msgid -> {conv, from, text, ts, reply_to}. Others are 404. */
+  sc.reminderMessages = new Map();
+  let remSeq = 0;
+  const remOff = { status: 404, body: { error: 'not found' } };
+  const remMissing = { status: 404, body: { error: 'unknown reminder' } };
+  const remView = ({ account, ...r }) => ({ ...r });
+  const remOwn = (req) => sc.reminders.find((r) => String(r.id) === req.params[0] && r.account === req.account) || null;
+  const remDue = (v) => {
+    const t = Date.parse(v);
+    if (typeof v !== 'string' || !Number.isFinite(t)) return { error: { status: 400, body: { error: 'due_at must be an RFC 3339 time such as 2026-12-29T15:00:00Z' } } };
+    if (t <= sc.now()) return { error: { status: 400, body: { error: 'due_at must be in the future' } } };
+    return { t };
+  };
+  const remOrder = { due: 0, pending: 1, done: 2 };
+  sc.on('GET', '/v1/reminders', (req) => {
+    if (!sc.remindersOn) return remOff;
+    const mine = sc.reminders
+      .filter((r) => r.account === req.account)
+      .sort((a, b) => remOrder[a.state] - remOrder[b.state] || (a.state === 'pending' ? Date.parse(a.due_at) - Date.parse(b.due_at) : b.id - a.id));
+    return { reminders: mine.map(remView), due_count: mine.filter((r) => r.state === 'due').length, max_open: 200 };
+  });
+  sc.on('POST', '/v1/reminders', (req) => {
+    if (!sc.remindersOn) return remOff;
+    const b = req.body || {};
+    const when = remDue(b.due_at);
+    if (when.error) return when.error;
+    const text = typeof b.text === 'string' ? b.text.trim() : '';
+    if (!text && !b.msgid) return { status: 400, body: { error: 'a reminder needs text or a msgid' } };
+    const msg = b.msgid ? sc.reminderMessages.get(b.msgid) : null;
+    if (b.msgid && !msg) return { status: 404, body: { error: 'unknown message' } };
+    if (sc.reminders.filter((r) => r.account === req.account && r.state !== 'done').length >= 200) {
+      return { status: 409, body: { error: 'too many open reminders (at most 200)' } };
+    }
+    remSeq += 1;
+    const now = iso(sc.now());
+    const row = {
+      id: remSeq,
+      account: req.account,
+      text,
+      due_at: iso(when.t),
+      state: 'pending',
+      msgid: b.msgid || null,
+      conv: msg ? msg.conv : null,
+      message: msg ? { msgid: b.msgid, reply_to: null, ...msg } : null,
+      message_gone: false,
+      held: false,
+      fired_at: null,
+      completed_at: null,
+      created_at: now,
+      updated_at: now,
+    };
+    sc.reminders.push(row);
+    return { status: 201, body: remView(row) };
+  });
+  sc.on('PATCH', '/v1/reminders/([^/]+)', (req) => {
+    if (!sc.remindersOn) return remOff;
+    const row = remOwn(req);
+    if (!row) return remMissing;
+    const b = req.body || {};
+    if (Object.keys(b).some((k) => !['text', 'due_at', 'state'].includes(k))) return { status: 400, body: { error: 'bad JSON body' } };
+    const now = iso(sc.now());
+    if (b.text !== undefined) row.text = String(b.text).trim();
+    if (b.state === 'done') {
+      row.state = 'done';
+      row.completed_at = now;
+    } else if (b.due_at !== undefined) {
+      const when = remDue(b.due_at);
+      if (when.error) return when.error;
+      Object.assign(row, { due_at: iso(when.t), state: 'pending', fired_at: null, completed_at: null });
+    }
+    row.updated_at = now;
+    return remView(row);
+  });
+  sc.on('DELETE', '/v1/reminders/([^/]+)', (req) => {
+    if (!sc.remindersOn) return remOff;
+    const row = remOwn(req);
+    if (!row) return remMissing;
+    sc.reminders.splice(sc.reminders.indexOf(row), 1);
+    return { status: 204 };
+  });
+  /** Play the reminder worker: due pending reminders fire. */
+  sc.fireReminders = () => {
+    for (const r of sc.reminders) {
+      if (r.state !== 'pending' || Date.parse(r.due_at) > sc.now()) continue;
+      r.state = 'due';
+      r.fired_at = iso(sc.now());
     }
   };
 
@@ -725,6 +820,30 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
     sc.mutes = sc.mutes.filter((x) => !(x.account === req.account && x.conv === conv));
     return { status: 204 };
   });
+  // Link previews (sidecar docs/API.md "Link previews"): the per-account
+  // setting, author-only removal, and bearer-only preview images.
+  /** "Show link previews" by account (default on); `previewsAvailable` is the server switch. */
+  sc.previewPrefs = new Map();
+  sc.previewsAvailable = true;
+  /** Message authors for DELETE /v1/messages/{msgid}/previews (msgid -> account). */
+  sc.previewAuthors = new Map();
+  sc.on('GET', '/v1/preferences/link-previews', (req) => ({
+    enabled: sc.previewPrefs.get(req.account) ?? true,
+    available: sc.previewsAvailable,
+  }));
+  sc.on('PUT', '/v1/preferences/link-previews', (req) => {
+    const b = req.body || {};
+    if (typeof b.enabled !== 'boolean' || Object.keys(b).length !== 1) return { status: 400, body: { error: 'bad JSON body' } };
+    sc.previewPrefs.set(req.account, b.enabled);
+    return { enabled: b.enabled, available: sc.previewsAvailable };
+  });
+  sc.on('DELETE', '/v1/messages/([^/]+)/previews', (req) => {
+    const author = sc.previewAuthors.get(req.params[0]);
+    if (!author) return { status: 404, body: { error: 'not found' } };
+    if (author !== req.account) return { status: 403, body: { error: 'only the author can remove link previews' } };
+    return { status: 204 };
+  });
+  sc.on('GET', '/v1/previews/images/([0-9a-f]{32})', (req) => ({ id: req.params[0], type: 'image/png' }));
   // Custom sidebar sections (sidecar docs/API.md "Sidebar sections"): the
   // caller's whole ordered list, replaced by each PUT.
   /** Stored sections by account: [{id, name, collapsed, convs}]. */

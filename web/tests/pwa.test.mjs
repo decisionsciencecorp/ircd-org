@@ -463,3 +463,52 @@ test('Notification settings (#slice19): the dialog, header menu, and follow butt
   ]) assert.match(html, new RegExp(`data-testid="${id}"`), id);
   assert.match(read('sw.js'), /'\/js\/ui\/notify-settings\.js'/);
 });
+
+test('service worker: reminder pushes say "Reminder"; a click opens the message or the Later view', async () => {
+  const w = loadWorker();
+  await w.fire('push', pushEvent({ v: 1, kind: 'reminder', reminder: 7, conv: '#lab', from: '', msgid: 'dsc-9', root: 'dsc-1', ts: '2026-12-29T15:00:00Z' }));
+  await w.fire('push', pushEvent({ v: 1, kind: 'reminder', reminder: 8, conv: '', from: '', msgid: '', body: 'Call Bob' }));
+  await w.fire('push', pushEvent({ v: 1, kind: 'reminder', reminder: 9, conv: '', from: '', msgid: '' }));
+  await w.fire('push', pushEvent({ v: 1, kind: 'reminder', reminder: 'x', conv: '#gdm-0a1b2c3d4e5f', msgid: 'dsc-3', root: 'bad root!' }));
+  const shown = w.plain(w.shown);
+  assert.deepEqual(shown[0], {
+    title: 'Reminder',
+    options: {
+      body: 'About a message in #lab',
+      tag: 'reminder:7',
+      renotify: true,
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      data: { conv: '#lab', msgid: 'dsc-9', kind: 'reminder', root: 'dsc-1' },
+    },
+  });
+  assert.deepEqual([shown[1].options.body, shown[1].options.tag], ['Call Bob', 'reminder:8']);
+  assert.deepEqual(shown[1].options.data, { conv: '', msgid: '', kind: 'reminder', view: 'later' });
+  assert.equal(shown[2].options.body, 'You asked to be reminded');
+  assert.deepEqual([shown[3].options.body, shown[3].options.tag], ['About a message in a group message', 'reminder']);
+  assert.deepEqual(shown[3].options.data, { conv: '#gdm-0a1b2c3d4e5f', msgid: 'dsc-3', kind: 'reminder' });
+
+  // A window open: it is told to open Later; none open: /?view=later.
+  const front = clientWindow('https://chat.test/', { focused: true });
+  const w2 = loadWorker({ windows: [front] });
+  await w2.fire('notificationclick', clickEvent(shown[1].options.data));
+  await w2.fire('notificationclick', clickEvent(shown[0].options.data));
+  assert.deepEqual(front.messages, [
+    { type: 'push-open', view: 'later' },
+    { type: 'push-open', conv: '#lab', msgid: 'dsc-9', root: 'dsc-1' },
+  ]);
+  const w3 = loadWorker({ windows: [] });
+  await w3.fire('notificationclick', clickEvent(shown[1].options.data));
+  assert.deepEqual(w3.opened, ['/?view=later']);
+});
+
+test('Reminders and "also send" (#slice21): markup, test ids, and shell files', () => {
+  const html = read('index.html');
+  for (const id of [
+    'remind-dialog', 'remind-title', 'remind-about', 'remind-text', 'remind-presets', 'remind-when', 'remind-error', 'remind-submit',
+    'later-badge', 'reminder-notices', 'thread-broadcast-row', 'thread-broadcast', 'thread-broadcast-label',
+  ]) assert.match(html, new RegExp(`data-testid="${id}"`), id);
+  const sw = read('sw.js');
+  assert.match(sw, /'\/js\/core\/reminders\.js'/);
+  assert.match(sw, /'\/js\/ui\/remind-dialog\.js'/);
+});

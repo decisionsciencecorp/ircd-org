@@ -717,6 +717,42 @@ button.view-item:hover, .view-item:hover { background: var(--hover); }
 .toast .toast-text { flex: 1; overflow-wrap: anywhere; }
 .toast .icon-btn { color: #fff; width: 22px; height: 22px; }
 
+/* ------------------------------------------------ reminders */
+.reminder-notices {
+  position: fixed; right: 16px; top: 104px; display: flex; flex-direction: column; gap: 8px; z-index: 101;
+  width: min(420px, calc(100vw - 32px));
+}
+.reminder-notice {
+  display: flex; align-items: center; gap: 8px; background: var(--bg, #fff); color: var(--text); border: 1px solid var(--border);
+  border-left: 4px solid var(--accent); border-radius: 8px; padding: 8px 10px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18); min-width: 0;
+}
+.reminder-notice-icon { color: var(--accent); flex: 0 0 auto; }
+.reminder-notice-text { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
+.reminder-notice .btn, .reminder-notice .icon-btn { flex: 0 0 auto; }
+.later-section { margin-bottom: 12px; }
+.later-section-head { display: flex; align-items: center; gap: 8px; padding: 4px 16px 8px; }
+.later-section-title { margin: 0; font-size: 15px; font-weight: 700; }
+.later-section-head .btn { margin-left: auto; }
+.later-saved-title { padding: 8px 16px; }
+.reminders-due {
+  min-width: 18px; height: 18px; border-radius: 9px; padding: 0 5px; background: #e01e5a; color: #fff;
+  font-size: 11px; font-weight: 700; line-height: 18px; text-align: center;
+}
+.reminder-item .scheduled-when { display: block; font-size: 12px; margin-top: 2px; }
+.reminder-item.state-due { background: #fff8e1; }
+.reminder-item.state-done .view-item-text { text-decoration: line-through; color: var(--muted); }
+.remind-about { overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.remind-dialog textarea { width: 100%; resize: vertical; }
+
+/* ------------------------------------------------ also send to the conversation */
+.msg-broadcast { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; font-size: 12px; color: var(--muted); }
+.msg-broadcast .broadcast-root-link {
+  border: none; background: transparent; padding: 0 0 0 4px; color: var(--accent); font: inherit; cursor: pointer;
+}
+.msg-broadcast .broadcast-root-link:hover { text-decoration: underline; }
+.thread-broadcast { display: flex; align-items: center; gap: 6px; margin: -6px 12px 12px; font-size: 13px; color: var(--muted); min-width: 0; }
+.thread-broadcast span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
 /* ------------------------------------------------ bottom nav (narrow screens only) */
 .bottom-nav { display: none; }
 .bnav-btn {
@@ -822,6 +858,18 @@ button.view-item:hover, .view-item:hover { background: var(--hover); }
   .triage-actions .btn-small { min-height: 36px; padding: 6px 10px; }
   .threads-earlier { margin-left: 8px; }
   .toasts { right: 8px; left: 8px; bottom: calc(8px + env(safe-area-inset-bottom, 0px)); max-width: none; }
+  .reminder-notices { right: 8px; left: 8px; top: calc(68px + env(safe-area-inset-top, 0px)); width: auto; }
+  .reminder-notice { flex-wrap: wrap; }
+  .reminder-notice-text { flex-basis: calc(100% - 60px); }
+  .later-section-head { padding: 4px 12px 8px; }
+  .reminder-item { flex-wrap: wrap; }
+  .reminder-item .view-item-main { flex: 1 1 calc(100% - 40px); }
+  .reminder-item .scheduled-actions { margin-left: 28px; }
+  .reminder-item { flex-wrap: wrap; }
+  .reminder-item .view-item-main { flex: 1 1 calc(100% - 40px); }
+  .reminder-item .scheduled-actions { margin-left: 28px; }
+  .thread-broadcast { margin: -4px 12px calc(8px + env(safe-area-inset-bottom, 0px)); min-height: 32px; }
+  .thread-broadcast input { width: 20px; height: 20px; }
   .app.m-top ~ .toasts { bottom: calc(68px + env(safe-area-inset-bottom, 0px)); }
 
   .jump-btn { min-height: 40px; }
@@ -1031,4 +1079,28 @@ mark.keyword-hit { background: var(--mention-self-bg); color: inherit; border-ra
 .menu-item[data-checked="true"] { font-weight: 700; }
 @media (max-width: 768px) {
   .paused-note { margin: 0 8px 6px; }
+}
+
+/* Link previews: compact cards under a message (text via textContent; the
+   image is the sidecar's copy as a blob: URL). */
+.link-previews { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; max-width: 520px; }
+.link-preview {
+  display: flex; gap: 10px; align-items: flex-start; min-width: 0;
+  border: 1px solid var(--border, #d0d4da); border-left: 3px solid var(--accent, #4a6ee0);
+  border-radius: 6px; padding: 8px 10px; background: var(--surface-2, rgba(127, 127, 127, 0.06));
+}
+.link-preview-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.link-preview-site { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.link-preview-title { font-weight: 600; overflow-wrap: anywhere; text-decoration: none; }
+.link-preview-title:hover { text-decoration: underline; }
+.link-preview-desc {
+  font-size: 13px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical; overflow: hidden;
+}
+.link-preview-thumb { flex: 0 0 auto; width: 72px; height: 72px; border-radius: 4px; overflow: hidden; background: rgba(127, 127, 127, 0.12); }
+.link-preview-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.user-menu-check { display: flex; align-items: center; gap: 8px; padding: 6px 8px; font-weight: 400; cursor: pointer; }
+@media (max-width: 640px) {
+  .link-previews { max-width: 100%; }
+  .link-preview-thumb { width: 56px; height: 56px; }
 }

@@ -5,6 +5,7 @@
 import { casefold } from './irc.js';
 import { addMessage, isQuoteId, QUOTE_TAG, quoteIdOf } from './messages.js';
 import { parseAction } from './text.js';
+import { normalizePreviews } from './previews.js';
 
 export const TAGS = Object.freeze({
   reply: '+draft/reply',
@@ -93,6 +94,7 @@ export function fromApiMessage(m, { detached = false } = {}) {
     tags: m.tags && typeof m.tags === 'object' ? { ...m.tags } : {},
     kind,
     replyTo: m.reply_to || null,
+    broadcast: Boolean(m.broadcast) && Boolean(m.reply_to),
     replyCount: m.reply_count || 0,
     reactions: m.deleted ? [] : copyReactions(m.reactions),
     edited: Boolean(m.edited),
@@ -102,6 +104,7 @@ export function fromApiMessage(m, { detached = false } = {}) {
     fileId: m.file?.id || (m.tags && m.tags[TAGS.file]) || null,
     quoteId: m.deleted ? null : normalizeQuoted(m.quoted)?.msgid || quoteIdOf(m.tags),
     quoted: m.deleted ? null : normalizeQuoted(m.quoted),
+    previews: m.deleted ? [] : normalizePreviews(m.previews),
     detached,
   };
 }
@@ -114,6 +117,7 @@ export function fromApiMessage(m, { detached = false } = {}) {
 export function applyInfo(msg, info, { fullText = false } = {}) {
   if (!msg || !info) return false;
   if ('reply_to' in info) msg.replyTo = info.reply_to || null;
+  if ('broadcast' in info) msg.broadcast = Boolean(info.broadcast) && Boolean(msg.replyTo);
   if ('reply_count' in info) msg.replyCount = Number(info.reply_count) || 0;
   if (Array.isArray(info.reactions)) msg.reactions = copyReactions(info.reactions);
   if ('edited' in info) msg.edited = Boolean(info.edited);
@@ -135,6 +139,9 @@ export function applyInfo(msg, info, { fullText = false } = {}) {
     if (q) msg.quoteId = q.msgid;
     else if (info.quoted === null) msg.quoteId = null;
   }
+  // Link previews: only an entry that carries them (partial updates such as
+  // pin marks or quotes leave them alone).
+  if (Array.isArray(info.previews)) msg.previews = normalizePreviews(info.previews);
   if (msg.deleted) {
     msg.text = '';
     msg.reactions = [];
@@ -142,6 +149,7 @@ export function applyInfo(msg, info, { fullText = false } = {}) {
     msg.pinned = false;
     msg.quoteId = null;
     msg.quoted = null;
+    msg.previews = [];
   } else if (typeof info.text === 'string' && (fullText || msg.edited)) {
     msg.text = msg.kind === 'action' ? lineText(info.text).text : info.text;
   }
@@ -218,6 +226,8 @@ export function applyEdit(log, msgid, text, sender) {
   if (!m || m.deleted || !isAuthor(m, sender)) return null;
   m.text = m.kind === 'action' ? lineText(text).text : String(text);
   m.edited = true;
+  // The links may have changed: the sidecar fetches again and says so.
+  m.previews = [];
   log.rev++;
   return m;
 }
@@ -233,13 +243,34 @@ export function applyDelete(log, msgid, sender) {
   m.pinned = false;
   m.quoteId = null;
   m.quoted = null;
+  m.previews = [];
   log.rev++;
   return m;
 }
 
-/** Messages for the main timeline. With threads on, replies stay in their thread. */
+/**
+ * Messages for the main timeline. With threads on, replies stay in their
+ * thread, except those also sent to the conversation (`broadcast`).
+ */
 export function timelineItems(log, { threads = true } = {}) {
-  return log.items.filter((m) => !m.detached && !(threads && m.replyTo));
+  return log.items.filter((m) => !m.detached && !(threads && m.replyTo && !m.broadcast));
+}
+
+/** A thread reply that also belongs to the main timeline ("replied to a thread"). */
+export function isBroadcastReply(m) {
+  return Boolean(m && m.replyTo && m.broadcast);
+}
+
+/**
+ * The thread composer's "also send" checkbox label for a conversation
+ * ({type, name}) shown as `title`: "Also send to #general", "Also send as
+ * direct message", or "Also send to the group" (a group DM).
+ */
+export function broadcastLabel(conv, title) {
+  if (!conv) return 'Also send to the conversation';
+  if (conv.type === 'dm') return 'Also send as direct message';
+  if (isGroupDmName(conv.name)) return 'Also send to the group';
+  return `Also send to ${title || conv.name}`;
 }
 
 /** Replies of a thread, oldest first. */

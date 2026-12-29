@@ -77,6 +77,9 @@ export function createSide() {
     bookmarksRev: 0, // core/bookmarks.js revision (the open conversation's bookmark bar)
     moderationRev: 0, // core/moderation.js revision (channel details, offline members)
     profilesRev: 0, // core/profiles.js revision (display names, avatars, statuses)
+    previewsRev: 0, // link previews: the "show link previews" setting and preview images
+    // Change feed (core/changes.js): 'off' | 'live' | 'paused' (page hidden).
+    changeFeed: 'off',
     // Mutes (GET /v1/mutes and the `muted` flags of GET /v1/unread):
     // conversation key -> {muteMentions}. See core/notify-prefs.js.
     mutes: new Map(),
@@ -504,6 +507,7 @@ export function reduce(state, action) {
         time: a.time,
         pending: a.pending,
         replyTo: a.replyTo,
+        broadcast: a.broadcast,
         file: a.file,
         fileId: a.fileId,
         quoteId: a.quoteId,

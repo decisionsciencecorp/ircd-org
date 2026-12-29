@@ -192,6 +192,11 @@ pub struct Message {
     /// (not `null`) on ordinary and deleted messages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quoted: Option<Quoted>,
+    /// A thread reply also sent to the conversation (`+dsc/broadcast`): it
+    /// shows in the main timeline too and counts as a top-level message.
+    pub broadcast: bool,
+    /// Link previews (`previews` module), in link order; empty when none.
+    pub previews: Vec<crate::previews::Preview>,
 }
 
 /// One reaction value on a message with who added it.
@@ -216,6 +221,8 @@ pub struct NewMessage<'a> {
     pub text: &'a str,
     pub tags: &'a str,
     pub reply_to: Option<&'a str>,
+    /// Only meaningful with `reply_to` (see [`Message::broadcast`]).
+    pub broadcast: bool,
 }
 
 /// A DM conversation in the caller's list.
@@ -249,6 +256,10 @@ pub struct TagInfo {
     /// As in [`Message::quoted`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quoted: Option<Quoted>,
+    /// As in [`Message::broadcast`].
+    pub broadcast: bool,
+    /// As in [`Message::previews`].
+    pub previews: Vec<crate::previews::Preview>,
 }
 
 /// A thread root and its replies, oldest first.
@@ -328,6 +339,8 @@ fn migrate(conn: &Connection) -> Result<()> {
     add_column(conn, "messages", "edited", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(conn, "messages", "deleted", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(conn, "messages", "file_id", "TEXT")?;
+    // A thread reply also sent to the conversation (`+dsc/broadcast`).
+    add_column(conn, "messages", "broadcast", "INTEGER NOT NULL DEFAULT 0")?;
     conn.execute_batch("CREATE INDEX IF NOT EXISTS messages_file ON messages (file_id);")?;
     // Before any backfill below: they read rows with `MSG_COLS`.
     crate::quotes::migrate(conn)?;
@@ -346,12 +359,14 @@ fn migrate(conn: &Connection) -> Result<()> {
     crate::emoji::migrate(conn)?;
     crate::drafts::migrate(conn)?;
     crate::scheduled::migrate(conn)?;
+    crate::reminders::migrate(conn)?;
     crate::prefs::migrate(conn)?;
     crate::sections::migrate(conn)?;
     crate::ops::migrate(conn)?;
     crate::bookmarks::migrate(conn)?;
     crate::channel_meta::migrate(conn)?;
     crate::profiles::migrate(conn)?;
+    crate::previews::migrate(conn)?;
     sessions_migrate(conn)?;
     Ok(())
 }
@@ -553,8 +568,8 @@ pub fn insert_message(conn: &Connection, m: &NewMessage<'_>) -> Result<Option<i6
     conn.execute(
         "INSERT OR IGNORE INTO messages
             (msgid, conv, dm_a, dm_b, command, ts, prefix, account, target,
-             target_account, text, tags, reply_to)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             target_account, text, tags, reply_to, broadcast)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             m.msgid,
             m.conv.key(),
@@ -569,6 +584,7 @@ pub fn insert_message(conn: &Connection, m: &NewMessage<'_>) -> Result<Option<i6
             m.text,
             m.tags,
             m.reply_to,
+            m.broadcast && m.reply_to.is_some(),
         ],
     )?;
     let changed = conn.changes() == 1;
@@ -723,7 +739,8 @@ pub fn visible_sql(me: &str) -> String {
 
 /// Columns read by [`row_to_message`], in order.
 pub const MSG_COLS: &str = "seq, conv, msgid, ts, command, prefix, account, target, \
-                            target_account, text, tags, reply_to, edited, deleted, file_id, quote_msgid";
+                            target_account, text, tags, reply_to, edited, deleted, file_id, quote_msgid, \
+                            broadcast";
 
 /// Build a [`Message`] from a row selected with [`MSG_COLS`].
 pub fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
@@ -750,6 +767,8 @@ pub fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         file_id: r.get(14)?,
         quote_msgid: r.get(15)?,
         quoted: None,
+        broadcast: r.get(16)?,
+        previews: Vec::new(),
     })
 }
 
@@ -801,7 +820,7 @@ pub fn reply_count(conn: &Connection, msgid: &str) -> Result<i64> {
     )?)
 }
 
-/// Fill reply count, reactions, pin state, file, and quote. `viewer` is the
+/// Fill reply count, reactions, pin state, file, quote, and link previews. `viewer` is the
 /// caller: it decides how the file's `conv` is labelled and whether a quoted
 /// message is visible (`quotes`). Always the account the response goes to.
 pub fn decorate(conn: &Connection, m: &mut Message, viewer: &str) -> Result<()> {
@@ -813,6 +832,7 @@ pub fn decorate(conn: &Connection, m: &mut Message, viewer: &str) -> Result<()> 
         None => None,
     };
     m.quoted = crate::quotes::decorate(conn, m.quote_msgid.as_deref(), m.deleted, viewer)?;
+    m.previews = crate::previews::for_message(conn, &m.msgid, m.deleted)?;
     Ok(())
 }
 
@@ -903,7 +923,7 @@ pub fn dm_page(
 
 /// A page of any conversation, oldest first, ending before `before`
 /// (exclusive) or at the newest message. With `top_level`, thread replies
-/// are left out. `None` when `before` is not a message in this
+/// are left out, except those also sent to the conversation (`broadcast`). `None` when `before` is not a message in this
 /// conversation. Does not check visibility.
 pub fn conv_page(
     conn: &Connection,
@@ -922,7 +942,8 @@ pub fn conv_page(
         None => i64::MAX,
     };
     let tail = if top_level {
-        "WHERE conv = ?1 AND seq < ?2 AND reply_to IS NULL ORDER BY seq DESC LIMIT ?3"
+        "WHERE conv = ?1 AND seq < ?2 AND (reply_to IS NULL OR broadcast = 1)
+         ORDER BY seq DESC LIMIT ?3"
     } else {
         "WHERE conv = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3"
     };
@@ -1022,6 +1043,8 @@ pub fn channel_tags(
             pinned: m.pinned,
             file: m.file,
             quoted: m.quoted,
+            broadcast: m.broadcast,
+            previews: m.previews,
         });
     }
     Ok(out)
@@ -1095,6 +1118,7 @@ mod tests {
                 text: msgid,
                 tags: "{}",
                 reply_to,
+                broadcast: false,
             },
         )
         .unwrap();
@@ -1282,6 +1306,8 @@ mod tests {
             file_id: None,
             quote_msgid: None,
             quoted: None,
+            broadcast: false,
+            previews: Vec::new(),
         };
         assert_eq!(peer_name(&m, "alice"), "bob");
         assert_eq!(peer_name(&m, "bob"), "alice");
@@ -1355,6 +1381,7 @@ mod tests {
                 text: "hi",
                 tags: "not json",
                 reply_to: None,
+                broadcast: false,
             },
         )
         .unwrap();
@@ -1463,6 +1490,7 @@ mod tests {
             text: "x",
             tags: "{}",
             reply_to: None,
+            broadcast: false,
         };
         assert_eq!(insert_message(&conn, &dup).unwrap(), None);
         add_reaction(&conn, "c1", "bob", "+1").unwrap();

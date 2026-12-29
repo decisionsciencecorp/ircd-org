@@ -11,7 +11,7 @@ import { createFeatures, NOTICES } from '../core/features.js';
 import { formatTime } from '../core/format.js';
 import { chosenTarget } from '../core/forward.js';
 import { casefold } from '../core/irc.js';
-import { COMMON_REACTIONS, convLabel, dividerBefore, GROUP_DM_MAX_OTHERS, isGroupDmName, parseConvLabel, threadItems } from '../core/meta.js';
+import { broadcastLabel, COMMON_REACTIONS, convLabel, dividerBefore, GROUP_DM_MAX_OTHERS, isGroupDmName, parseConvLabel, threadItems } from '../core/meta.js';
 import {
   bottomNavItems,
   connectionBanner,
@@ -41,6 +41,8 @@ import { browseSections, confirmText, isModeratable, maskLabel, messageMenuActio
 import { presenceOf, shownName } from '../core/profiles.js';
 import { createPush } from '../core/push.js';
 import { createScheduled, describeSendAt } from '../core/scheduled.js';
+import { createReminders, noticeText, reminderLabel, reminderNotification } from '../core/reminders.js';
+import { createRerunner } from '../core/changes.js';
 import { highlightTerms, SEARCH_HINTS } from '../core/search.js';
 import { runSlash } from '../core/slash.js';
 import {
@@ -72,6 +74,7 @@ import { renderMessages } from './messages-view.js';
 import { avatarNode, createProfileEditor, createStatusEditor, profileCard, statusBadge } from './profile-ui.js';
 import { createNotifySettings } from './notify-settings.js';
 import { createScheduleDialog } from './schedule-dialog.js';
+import { createRemindDialog } from './remind-dialog.js';
 import { createShortcutsDialog, createSwitcher } from './switcher.js';
 import {
   createHistorySync,
@@ -88,6 +91,8 @@ import {
   renderDraftsSent,
   renderFiles,
   renderPins,
+  renderReminderNotices,
+  renderReminders,
   renderSaves,
   renderSearch,
   renderThreads,
@@ -174,6 +179,9 @@ async function main() {
   const side = () => state.side;
   // Scheduled send (sidecar /v1/scheduled; the sidecar posts due rows itself).
   const scheduled = api ? createScheduled({ api, onChange: () => schedule() }) : null;
+  // Reminders (sidecar /v1/reminders; the sidecar fires them, this lists
+  // again on its `reminders` change and shortly after the soonest due time).
+  const reminders = api ? createReminders({ api, onChange: () => schedule(), onDue: (items) => remindersDue(items) }) : null;
 
   // ---------------------------------------------------------------- emoji
   // Recently used emoji (values only) in localStorage; custom emoji images
@@ -196,8 +204,20 @@ async function main() {
   const emojiOn = () => Boolean(customEmoji && features.enabled && side().status === 'ok');
   /** Schedule for later is offered: the sidecar is up and has scheduled send. */
   const scheduleOn = () => Boolean(scheduled && features.enabled && side().status === 'ok' && scheduled.available === true);
+  /** Reminders are offered: the sidecar is up and has them. */
+  const remindersOn = () => Boolean(reminders && features.enabled && side().status === 'ok' && reminders.available === true);
   /** The registry for rendering, once its list is known. */
   const emojiView = () => (customEmoji && customEmoji.loaded ? customEmoji : null);
+  // Instant updates (core/changes.js via features): reload custom emoji and
+  // scheduled messages when another tab or person changed them, if loaded.
+  const emojiRefresh = createRerunner(() => (emojiOn() && customEmoji.loaded ? customEmoji.refresh() : null));
+  const scheduledRefresh = createRerunner(() => (scheduled && scheduled.loaded ? scheduled.refresh() : null));
+  const remindersRefresh = createRerunner(() => (reminders && reminders.loaded ? reminders.refresh() : null));
+  features.onChanges((groups) => {
+    if (groups.has('emoji')) emojiRefresh.run();
+    if (groups.has('scheduled')) scheduledRefresh.run();
+    if (groups.has('reminders')) remindersRefresh.run();
+  });
   const composerEmoji = {
     search: (q) => searchEmoji(q, { custom: emojiView() ? customEmoji.names() : [], limit: 8 }),
     imageFor: (name) => (emojiView() ? customEmoji.url(name) : null),
@@ -325,7 +345,10 @@ async function main() {
     // unread (setVisible below), and they load their own lists.
     if (changed && view === 'unreads') features.openUnreads({ restart: fresh });
     if (changed && view === 'threads') features.openThreads();
-    if (changed && view === 'later') features.loadSaves();
+    if (changed && view === 'later') {
+      features.loadSaves();
+      if (reminders && reminders.loaded) reminders.refresh().catch(() => {});
+    }
     if (changed && view === 'drafts' && ui.draftsTab === 'sent') features.loadSent();
     if (changed && view === 'drafts' && ui.draftsTab === 'scheduled') scheduled?.refresh().catch(() => {});
     if (view !== 'search') {
@@ -401,7 +424,14 @@ async function main() {
   // conversation, waiting until that can be opened (signing in, not joined).
   let pendingOpen = null;
   let startLink = null;
+  // ?view=later (a reminder notification opened a new window): Later once signed in.
+  let startView = null;
   const startUrl = new URL(window.location.href);
+  if (startUrl.searchParams.get('view') === 'later') {
+    startView = 'later';
+    startUrl.searchParams.delete('view');
+    window.history.replaceState(window.history.state, '', `${startUrl.pathname}${startUrl.search}${startUrl.hash}`);
+  }
   if (startUrl.searchParams.has('conv')) {
     pendingOpen = startUrl.searchParams.get('conv') || null;
     const linked = parsePermalink(startUrl.hash);
@@ -430,6 +460,10 @@ async function main() {
         pendingOpen = link ? null : msg.conv;
         if (link) permalinks.queue(link);
         else tryPendingOpen();
+      } else if (msg.type === 'push-open' && msg.view === 'later') {
+        // A reminder push without a message: open Later.
+        if (state.registeredOnce && features.enabled) setView('later');
+        else startView = 'later';
       } else if (msg.type === 'push-resubscribe') {
         features.resyncPush();
       }
@@ -545,6 +579,19 @@ async function main() {
     $('user-menu').hidden = true;
     features.clearQuietHours();
   });
+  // "Show link previews" (per account, stored on the sidecar).
+  $('link-previews-toggle').addEventListener('change', (e) => {
+    features.setLinkPreviews(e.currentTarget.checked);
+  });
+  function renderLinkPreviewsToggle() {
+    const prefs = features.previewPrefs;
+    const on = features.enabled && features.isOk() && prefs.loaded && prefs.available === true;
+    $('link-previews-row').hidden = !on;
+    const box = $('link-previews-toggle');
+    box.checked = prefs.enabled;
+    box.disabled = prefs.saving;
+  }
+
   function renderDnd() {
     const on = features.enabled && features.isOk();
     const prefs = features.notificationPrefs();
@@ -656,6 +703,14 @@ async function main() {
     clearStatus: () => reportProfileResult(profiles.clearStatus()),
     openStatus: () => openStatusEditor(),
   };
+  // `/remind me <what> in 20 minutes` (core/slash.js): the outcome is a toast.
+  const slashReminders = {
+    isOk: () => remindersOn(),
+    add: async ({ text, at }) => {
+      const r = await reminders.add({ text, at });
+      client.toast(r.ok ? `I'll remind you ${describeSendAt(at, Date.now()).replace(/^./, (c) => c.toLowerCase())}.` : r.error, r.ok ? 'info' : undefined);
+    },
+  };
 
   /** Presence for the card: DND is known only for yourself. */
   function cardPresence(nick) {
@@ -733,7 +788,7 @@ async function main() {
   function wireDialog(dialog) {
     for (const b of dialog.querySelectorAll('[data-close]')) b.addEventListener('click', () => dialog.close());
   }
-  for (const id of ['create-dialog', 'invite-dialog', 'dm-dialog', 'topic-dialog', 'rename-dialog', 'schedule-dialog', 'forward-dialog', 'bookmark-dialog', 'profile-dialog', 'status-dialog']) wireDialog($(id));
+  for (const id of ['create-dialog', 'invite-dialog', 'dm-dialog', 'topic-dialog', 'rename-dialog', 'schedule-dialog', 'remind-dialog', 'forward-dialog', 'bookmark-dialog', 'profile-dialog', 'status-dialog']) wireDialog($(id));
 
   // ---------------------------------------------------------------- bookmarks
   // core/bookmarks.js holds the list, the URL rules, and the requests; this
@@ -912,16 +967,114 @@ async function main() {
   });
 
   /** Schedule for later from a composer. Resolves true once queued (the composer then clears). */
-  function scheduleFrom(conv, text, replyTo = null) {
+  function scheduleFrom(conv, text, replyTo = null, { broadcast = false, onScheduled = null } = {}) {
     if (!conv || !scheduleOn() || !features.moderation.allowed(conv)) return false;
     const label = convLabel(conv);
+    const wide = Boolean(replyTo && broadcast);
     return scheduleDialog.open({
-      toLabel: `${features.title(conv)}${replyTo ? ' (thread reply)' : ''}`,
+      toLabel: `${features.title(conv)}${replyTo ? (wide ? ' (thread reply, also sent to the conversation)' : ' (thread reply)') : ''}`,
       onSubmit: async ({ sendAt }) => {
-        const r = await scheduled.schedule({ conv: label, text, sendAt, replyTo });
-        if (r.ok) client.toast(`Scheduled for ${describeSendAt(sendAt, Date.now())}.`, 'info');
+        const r = await scheduled.schedule({ conv: label, text, sendAt, replyTo, broadcast: wide });
+        if (r.ok) {
+          client.toast(`Scheduled for ${describeSendAt(sendAt, Date.now())}.`, 'info');
+          if (onScheduled) onScheduled();
+        }
         return r;
       },
+    });
+  }
+
+  // ---------------------------------------------------------------- reminders
+  const remindDialog = createRemindDialog({
+    dialog: $('remind-dialog'),
+    form: $('remind-form'),
+    title: $('remind-title'),
+    about: $('remind-about'),
+    textInput: $('remind-text'),
+    presets: $('remind-presets'),
+    when: $('remind-when'),
+    errorEl: $('remind-error'),
+    submit: $('remind-submit'),
+  });
+
+  /** "Remind me about this" on a message. */
+  function remindAbout(conv, msg) {
+    if (!reminders || !msg.msgid) return false;
+    const preview = reminderLabel({ text: '', message: { from: msg.author || '', text: msg.text || '' } });
+    return remindDialog.open({
+      mode: 'message',
+      about: `${preview} · ${features.title(conv)}`,
+      onSubmit: async ({ at, text }) => {
+        const r = await reminders.add({ msgid: msg.msgid, text, at });
+        if (r.ok) client.toast(`I'll remind you ${describeSendAt(at, Date.now()).replace(/^./, (c) => c.toLowerCase())}.`, 'info');
+        return r;
+      },
+    });
+  }
+
+  function newReminder() {
+    if (!reminders) return false;
+    return remindDialog.open({ mode: 'new', onSubmit: ({ at, text }) => reminders.add({ text, at, minLead: 0 }) });
+  }
+
+  function rescheduleReminder(it) {
+    return remindDialog.open({
+      mode: 'reschedule',
+      about: it.message ? reminderLabel({ ...it, text: '' }) : '',
+      text: it.text,
+      dueAt: it.state === 'pending' ? it.dueAt : null,
+      onSubmit: ({ at, text }) => {
+        if (!text && !it.msgid) return { ok: false, error: 'Write what to be reminded about.' };
+        return reminders.reschedule(it.id, at, { text });
+      },
+    });
+  }
+
+  async function reminderAct(p) {
+    const r = await p;
+    if (!r.ok) client.toast(r.error);
+    return r.ok;
+  }
+
+  /** Open what a reminder is about: its message, or the Later view. */
+  function openReminder(it) {
+    if (it.conv && it.msgid) jump(it.conv, it.msgid);
+    else setView('later');
+  }
+
+  // In-app notices for reminders that came due (newest last, at most 3).
+  ui.reminderNotices = [];
+  function remindersDue(items) {
+    for (const it of items) {
+      ui.reminderNotices = [...ui.reminderNotices.filter((n) => n.id !== it.id), it].slice(-3);
+      features.showReminderNotification(reminderNotification(it), { onOpenLater: () => setView('later') });
+    }
+    schedule();
+  }
+  function dismissNotice(it) {
+    ui.reminderNotices = ui.reminderNotices.filter((n) => n.id !== it.id);
+    schedule();
+  }
+  function renderNotices() {
+    const box = $('reminder-notices');
+    // A notice whose reminder was completed, rescheduled, or deleted goes away.
+    const live = new Map((reminders?.items || []).map((it) => [it.id, it]));
+    // The Later view already lists due reminders; notices would cover them.
+    ui.reminderNotices = ui.view === 'later' ? [] : ui.reminderNotices.filter((n) => live.get(n.id)?.state === 'due');
+    const sig = ui.reminderNotices.map((n) => n.id).join(',');
+    if (box.dataset.sig === sig) return;
+    box.dataset.sig = sig;
+    renderReminderNotices(box, ui.reminderNotices, {
+      text: noticeText,
+      onOpen: (it) => {
+        dismissNotice(it);
+        openReminder(it);
+      },
+      onDone: (it) => {
+        dismissNotice(it);
+        reminderAct(reminders.complete(it.id));
+      },
+      onDismiss: dismissNotice,
     });
   }
 
@@ -1497,12 +1650,14 @@ async function main() {
       conv: conv.name,
       msg,
       ui: {
-        reply: () => openThread(conv, msg.msgid),
+        reply: () => openThread(conv, msg.replyTo || msg.msgid),
         edit: () => startEdit(conv, msg, where),
         remove: () => confirmDelete(conv, msg),
         copyLink: () => copyMessageLink(conv, msg),
         forward: () => openForward(msg),
         follow: () => features.setFollowing(conv, msg.msgid, !features.isFollowing(conv, msg.msgid)),
+        remind: () => remindAbout(conv, msg),
+        removePreviews: () => features.removePreviews(conv.name, msg),
       },
     });
   }
@@ -1525,7 +1680,9 @@ async function main() {
     const own = features.isOwn(msg);
     // Follow / Unfollow the thread of a top-level message (in the timeline or as a thread's root).
     const following = features.isOk() && msg.msgid && !msg.replyTo ? features.isFollowing(conv, msg.msgid) : null;
-    const items = messageActions({ own, where, pinned: msg.pinned, threads: features.threadsOn(), sheet, forward: features.canForward(msg), following });
+    const remind = remindersOn() && Boolean(msg.msgid) && !msg.pending && !msg.failed && !msg.deleted;
+    const removePreviews = features.previewsShown() && features.canRemovePreviews(msg);
+    const items = messageActions({ own, where, pinned: msg.pinned, threads: features.threadsOn(), sheet, forward: features.canForward(msg), following, remind, removePreviews });
     const moderate = !own && Boolean(msg.author) && features.moderation.canModerateTarget(conv, msg.author);
     return messageMenuActions(items, { archived: archivedConv(conv), moderate });
   }
@@ -1989,6 +2146,27 @@ async function main() {
   });
   $('thread-close').addEventListener('click', () => features.closeThread());
 
+  // "Also send to #channel" under the thread composer: one reply at a time,
+  // cleared after sending and when another thread opens.
+  const threadBroadcast = $('thread-broadcast');
+  let threadBroadcastFor = null;
+  function threadBroadcastOn() {
+    return !$('thread-broadcast-row').hidden && threadBroadcast.checked;
+  }
+  function resetThreadBroadcast() {
+    threadBroadcast.checked = false;
+  }
+  function renderThreadBroadcast(conv, t, enabled) {
+    const row = $('thread-broadcast-row');
+    const key = `${t.key}\u001f${t.root}`;
+    if (key !== threadBroadcastFor) {
+      threadBroadcastFor = key;
+      resetThreadBroadcast();
+    }
+    row.hidden = !enabled;
+    setText($('thread-broadcast-label'), broadcastLabel(conv, features.title(conv)));
+  }
+
   // ---------------------------------------------------------------- files
   async function downloadFile(file) {
     try {
@@ -2271,11 +2449,14 @@ async function main() {
         download: (file) => downloadFile(file),
         blobUrl: (file) => features.blobUrl(file),
         blobFailed: (file) => features.blobFailed(file),
+        previewImageUrl: (p) => features.previewImageUrl(p),
+        previewImageFailed: (p) => features.previewImageFailed(p),
         openQuote: (q) => jump(q.conv, q.msgid),
       },
       customEmoji: emojiView(),
       convTitle: (l) => features.title(l),
       quotesLive: features.isOk(),
+      previewsOn: features.previewsShown(),
       profiles: msgProfiles(),
     });
   }
@@ -2451,6 +2632,7 @@ async function main() {
         leave: () => leaveActive(),
         notify: features,
         profiles: slashProfiles,
+        reminders: slashReminders,
       }),
     errorEl: $('composer-error'),
   });
@@ -2466,7 +2648,10 @@ async function main() {
       const check = conv ? client.checkMessage(conv.name, text) : { ok: true };
       if (!check.ok) return check;
       if (!confirmBroadcast(conv, text)) return false;
-      return features.replyInThread(text) > 0;
+      const sent = features.replyInThread(text, { broadcast: threadBroadcastOn() }) > 0;
+      // "Also send to #channel" applies to one reply.
+      if (sent) resetThreadBroadcast();
+      return sent;
     },
     scheduleButton: $('thread-schedule'),
     onSchedule: (text) => {
@@ -2475,7 +2660,7 @@ async function main() {
       const check = conv ? client.checkMessage(conv.name, text) : { ok: true };
       if (!check.ok) return check;
       if (!confirmBroadcast(conv, text)) return false;
-      return scheduleFrom(conv, text, t ? t.root : null);
+      return scheduleFrom(conv, text, t ? t.root : null, { broadcast: threadBroadcastOn(), onScheduled: resetThreadBroadcast });
     },
     onInput: (text) => {
       const t = side().thread;
@@ -2495,6 +2680,7 @@ async function main() {
         leave: (c) => (c === activeConversation(state) ? leaveActive() : client.leave(c.name)),
         notify: features,
         profiles: slashProfiles,
+        reminders: slashReminders,
       });
     },
     errorEl: $('thread-composer-error'),
@@ -2551,14 +2737,17 @@ async function main() {
   function msgActions(conv, where) {
     return {
       react: (msg, anchor) => openReactionPicker(conv, msg, anchor),
-      reply: (msg) => openThread(conv, msg.msgid),
+      reply: (msg) => openThread(conv, msg.replyTo || msg.msgid),
       more: (msg, anchor) => openMessageMenu(conv, msg, anchor, where),
       toggleReaction: (msg, emoji) => features.toggleReaction(conv.name, msg, emoji),
       openThread: (msg) => openThread(conv, msg.msgid),
+      openThreadRoot: (root) => openThread(conv, root),
       openQuote: (q) => jump(q.conv, q.msgid),
       download: (file) => downloadFile(file),
       blobUrl: (file) => features.blobUrl(file),
       blobFailed: (file) => features.blobFailed(file),
+      previewImageUrl: (p) => features.previewImageUrl(p),
+      previewImageFailed: (p) => features.previewImageFailed(p),
       tap: (msg) => {
         if (NARROW.matches || TOUCH.matches) {
           openMessageSheet(conv, msg, where);
@@ -2832,6 +3021,12 @@ async function main() {
     $('rail-dms').classList.toggle('active', ui.view === 'conversation' && ui.sidebarMode === 'dms');
     $('rail-activity').classList.toggle('active', ui.view === 'activity');
     $('rail-later').classList.toggle('active', ui.view === 'later');
+    const nDue = remindersOn() ? reminders.dueCount : 0;
+    const laterBadge = $('later-badge');
+    laterBadge.hidden = !(nDue > 0);
+    setText(laterBadge, nDue > 99 ? '99+' : String(nDue));
+    laterBadge.dataset.count = String(nDue);
+    $('rail-later').title = nDue ? `Later: ${nDue} reminder${nDue === 1 ? '' : 's'} due` : 'Later';
     const n = side().activityUnread;
     const badge = $('activity-badge');
     badge.hidden = !(n > 0);
@@ -2844,6 +3039,7 @@ async function main() {
       items: bottomNavItems({ featuresOn: features.enabled }),
       active: navTab({ view: ui.view, mode: ui.sidebarMode }),
       activityCount: n,
+      laterCount: nDue,
       onSelect: selectTab,
     });
   }
@@ -3093,7 +3289,7 @@ async function main() {
       conv.key, conv.log.rev, state.self.nick, conv.log.loadingOlder, canOlder, hl?.seq, editingId,
       JSON.stringify(conv.divider), side().blobRev, features.threadsOn(), ctx?.anchor, ui.toolsFor, side().status,
       client.isReady(), features.title(conv), customEmoji?.rev, groupsSig(), state.self.account, archived,
-      features.moderation.canModerate(conv), side().profilesRev,
+      features.moderation.canModerate(conv), side().profilesRev, side().previewsRev,
     ].join('|');
     if (sig === ui.renderedSig) return;
     const same = ui.renderedKey === conv.key;
@@ -3126,6 +3322,7 @@ async function main() {
       customEmoji: emojiView(),
       convTitle: (l) => features.title(l),
       quotesLive: features.isOk(),
+      previewsOn: features.previewsShown(),
       readOnly: archived,
       profiles: msgProfiles(),
     });
@@ -3198,11 +3395,12 @@ async function main() {
     const sig = [
       t.root, conv.log.rev, t.loading, t.error, hl?.seq, editingId, side().blobRev, ui.toolsFor, state.self.nick,
       client.isReady(), side().status, customEmoji?.rev, groupsSig(), state.self.account, archived,
-      features.moderation.canModerate(conv), side().profilesRev,
+      features.moderation.canModerate(conv), side().profilesRev, side().previewsRev,
     ].join('|');
     $('thread-composer').hidden = archived;
     if (archived) $('thread-composer-error').hidden = true;
     threadComposer.setEnabled(client.isReady() && Boolean(root) && !root.deleted && !archived);
+    renderThreadBroadcast(conv, t, Boolean(root) && !root.deleted && !archived);
     threadComposer.setScheduleAvailable(Boolean(root) && !root.deleted && scheduleOn() && !archived);
     if (sig === ui.threadSig) return true;
     const wasThread = ui.threadSig && ui.threadSig.startsWith(`${t.root}|`);
@@ -3233,6 +3431,7 @@ async function main() {
       customEmoji: emojiView(),
       convTitle: (l) => features.title(l),
       quotesLive: features.isOk(),
+      previewsOn: features.previewsShown(),
       readOnly: archived,
       profiles: msgProfiles(),
     });
@@ -3301,12 +3500,26 @@ async function main() {
       });
     } else if (ui.view === 'later') {
       const s = side().saves;
-      const sig = `l|${labels}|${s.items.map((i) => `${i.id}:${i.done}`).join(',')}|${s.loading}|${s.error}|${s.hasMore}|${s.loaded}`;
+      const remRev = reminders && features.enabled ? `${reminders.rev}:${reminders.available}:${Math.floor(now / 60_000)}` : '-';
+      const sig = `l|${labels}|${s.items.map((i) => `${i.id}:${i.done}`).join(',')}|${s.loading}|${s.error}|${s.hasMore}|${s.loaded}|${remRev}`;
       if (sig === ui.viewSig) return;
       ui.viewSig = sig;
       renderSaves(body, s, {
         now,
         title: convTitle,
+        reminders: reminders && features.enabled
+          ? renderReminders(reminders, {
+              now,
+              title: convTitle,
+              onNew: newReminder,
+              onOpen: openReminder,
+              onComplete: (it) => reminderAct(reminders.complete(it.id)),
+              onReschedule: rescheduleReminder,
+              onDelete: async (it) => {
+                if (await confirmDialog('Delete this reminder?', 'Delete')) reminderAct(reminders.remove(it.id));
+              },
+            })
+          : null,
         onJump: (it) => jump(it.conv, it.message.msgid),
         onDone: (it, done) => features.setSaveDone(it, done),
         onRemove: (it) => features.removeSave(it),
@@ -3363,7 +3576,7 @@ async function main() {
     const mutes = [...side().mutes.keys()].join(',');
     const narrow = NARROW.matches;
     const sig = [
-      ui.view, labels, triage.rev, narrow, mutes, groupsSig(), customEmoji?.rev, side().blobRev, state.self.nick, side().profilesRev,
+      ui.view, labels, triage.rev, narrow, mutes, groupsSig(), customEmoji?.rev, side().blobRev, state.self.nick, side().profilesRev, side().previewsRev,
       features.moderation.archivedChannels().map((a) => a.name).join(','),
     ].join('|');
     if (sig === ui.viewSig) return;
@@ -3613,6 +3826,9 @@ async function main() {
       // Never show one account's scheduled messages to the next sign-in.
       if (scheduled && (scheduled.loaded || scheduled.loading)) scheduled.reset();
       if (scheduleDialog.isOpen()) $('schedule-dialog').close();
+      if (reminders && (reminders.loaded || reminders.loading)) reminders.reset();
+      if (remindDialog.isOpen()) $('remind-dialog').close();
+      ui.reminderNotices = [];
       // Moderation dialogs belong to the signed-in account.
       for (const id of ['settings-dialog', 'moderate-dialog', 'bans-dialog', 'profile-dialog', 'status-dialog', 'notify-settings-dialog']) if ($(id).open) $(id).close();
       // Profiles and avatar blob URLs belong to the signed-in session.
@@ -3639,9 +3855,17 @@ async function main() {
       renderToasts();
       return;
     }
+    // 'live' | 'paused' | 'off': whether the change feed is open (e2e waits on it).
+    app.dataset.changeFeed = side().changeFeed || 'off';
     if (emojiOn()) customEmoji.ensureLoaded();
     // Learn whether the sidecar has scheduled send (it decides the clock button).
     if (scheduled && features.enabled && side().status === 'ok') scheduled.ensureLoaded();
+    if (reminders && features.enabled && side().status === 'ok') reminders.ensureLoaded();
+    if (startView && features.enabled && side().status === 'ok') {
+      const v = startView;
+      startView = null;
+      setView(v);
+    }
     const conv = activeConversation(state);
     if (state.activeKey !== lastActiveKey) {
       // Switching conversations ends an edit and any open toolbar.
@@ -3667,6 +3891,7 @@ async function main() {
     renderSidebar();
     renderPushControl();
     renderDnd();
+    renderLinkPreviewsToggle();
     notifySettings.refresh();
     refreshProfileCard();
     profileEditor.refresh(side().profilesRev);
@@ -3691,6 +3916,7 @@ async function main() {
       ui.renderedSig = null;
     }
     renderToasts();
+    renderNotices();
     renderDirectory();
     renderBans();
     renderSettingsControls();

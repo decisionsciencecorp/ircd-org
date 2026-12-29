@@ -301,6 +301,28 @@ working. The client retries every 30 s.
   not need to stay open. While a message is due the tab refreshes every 2 s
   until the outcome shows. Without scheduled send on the sidecar the button
   stays hidden and the tab says so.
+- **Reminders** (sidecar `/v1/reminders`; hidden when an older sidecar
+  answers 404): **Remind me about this** in a message's menu (In 20 minutes,
+  In 1 hour, In 3 hours, Tomorrow at 9:00, Next Monday at 9:00, or a date and
+  time, with an optional note), `/remind me <what> in 20 minutes`,
+  `… at 15:00` (`3pm` works; a time already past means tomorrow), or
+  `… tomorrow` (9:00). The Later view has a **Reminders** section above the
+  saved messages: add one (**New reminder**), view its message, mark it
+  done, reschedule (also "Remind again" for a done one), or delete it. The
+  sidecar fires a reminder once when due, holding it through do-not-disturb
+  and quiet hours; a reminder about a message you can no longer see (deleted,
+  or you left) keeps only your note. A due reminder adds a badge to Later
+  (rail and bottom nav), shows an in-app notice (View, Done, dismiss), and,
+  with Web Push off and notifications allowed, a desktop notification; with
+  Web Push on the service worker shows the `reminder` push instead. A click
+  opens the message, or Later for a reminder with only a note.
+- **Also send to #channel**: under the thread reply box, a checkbox ("Also
+  send to #channel", "Also send as direct message" in a DM) sends the next
+  reply to the conversation too (client tag `+dsc/broadcast`). It stays in
+  the thread and also appears in the main timeline marked "replied to a
+  thread" with a **View thread** link; it counts as a new top-level message
+  for unread counts and "All new messages" alerts (one alert per person).
+  The box clears after each reply; a scheduled reply keeps it.
 - **Unreads and Catch Up**: the Home item **Unreads** lists unread messages
   (`GET /v1/unreads/feed`) grouped by channel, DM, and group DM (by its
   name, never `#gdm-…`), newest first, drawn like the timeline. Each group
@@ -343,6 +365,31 @@ working. The client retries every 30 s.
   still opens a DM. Profiles load at sign-in and on the 15 s reconcile poll;
   an older sidecar without `/v1/profiles` keeps nicks and initials. Logic:
   `core/profiles.js`.
+- **Instant updates**: changes made by someone else, or by you in another
+  tab or device, show up within about a second instead of at the next poll:
+  profiles, statuses, and avatars; who is in do-not-disturb; bookmarks and
+  pins of the open conversation; channel descriptions, archive state, and
+  members; group DM names; user groups; custom emoji; and your own
+  notification settings, mutes, levels, followed threads, drafts, Saved,
+  sidebar sections, read state, and scheduled messages. The client keeps
+  one long poll (`GET /v1/changes`) open while signed in and the page is
+  visible, refetches only what a hint names, and backs off on errors. A
+  draft you are still typing is never replaced by another tab's. The 15 s
+  and 30 s polls stay on as a safety net (quiet hours starting on the clock
+  rely on them) and are all you get with an older sidecar. The app root
+  (`data-testid="app-shell"`) carries `data-change-feed` = `live`,
+  `paused` (page hidden), or `off`. Logic: `core/changes.js`.
+- **Link previews**: a new message with http(s) links (outside code, up to
+  three) gets a compact card under it: site, title, description, and an
+  image. The sidecar fetches the page and image itself (`[link_previews]`,
+  on by default, never private addresses) and serves the image to signed-in
+  members only, so your browser never contacts the site; cards appear a
+  moment after the message. Replayed old history gets no previews. The
+  author can drop them with **Remove link previews** in the message menu;
+  an edit refreshes them. **Show link previews** in the user menu turns
+  cards off for your account (stored on the sidecar, so every device
+  follows). Hidden when the sidecar has previews disabled or is older.
+  Logic: `core/previews.js`.
 
 Without the sidecar (`apiEnabled: false`) these controls are hidden and the
 shell behaves as in slice 4. Thread replies then show inline.
@@ -362,6 +409,8 @@ as a separate message after a reload.
 | `public/js/core/drafts.js` | Per-account draft store in Web Storage: unsynced edits, pending deletes, merge with the sidecar copy |
 | `public/js/core/triage.js` | Home Unreads (with Catch Up) and Threads: feed and thread lists, mark read, live merges |
 | `public/js/core/scheduled.js` | Scheduled send: the caller's `/v1/scheduled` list and actions, time presets, local date-time helpers |
+| `public/js/core/previews.js` | Link previews: normalizing the sidecar's `previews`, who may remove them, the per-account on/off setting |
+| `public/js/core/reminders.js` | Reminders: the caller's `/v1/reminders` list and actions, presets, the `/remind` parser, due detection |
 | `public/js/core/meta.js` | Message metadata: reply/react tags, reactions, edits, deletes, sidecar merges, timeline selectors |
 | `public/js/core/files.js`, `search.js` | File helpers and blob-URL cache; search hints, `has:` filters, and safe highlighting |
 | `public/js/core/bookmarks.js` | Conversation bookmarks: URL and title rules, the open conversation's list, add and remove |
@@ -369,7 +418,7 @@ as a separate message after a reload.
 | `public/js/core/mobile.js` | Mobile shell decisions: bottom nav, sheet stack, message actions, viewport box, connection banner |
 | `public/js/core/permalink.js` | Message links: hash routes, building and copying links, opening a link once signed in |
 | `public/js/core/switcher.js` | Quick switcher and shortcuts: candidates, fuzzy matching and ranking, recent visits, unread cycling, key mapping |
-| `public/js/ui/` | Thin DOM rendering and event wiring (`app.js`, `messages-view.js`, `panels.js`, `icons.js`, `mobile-shell.js`, `schedule-dialog.js`, `switcher.js`) |
+| `public/js/ui/` | Thin DOM rendering and event wiring (`app.js`, `messages-view.js`, `panels.js`, `icons.js`, `mobile-shell.js`, `schedule-dialog.js`, `remind-dialog.js`, `switcher.js`) |
 | `public/manifest.webmanifest`, `public/sw.js`, `public/icons/` | PWA install: manifest, shell-only service worker, icons |
 | `gateway/gateway.py` | Static files, `/config.json`, `/irc` WebSocket proxy, `/api/` proxy |
 | `tests/*.test.mjs` | `node:test` unit and integration tests |

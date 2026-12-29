@@ -220,7 +220,7 @@ export function createTriage({
     }
     u.groups.unshift(g);
     g.messages.push(makeMessage({ ...msg, id: undefined, pending: false, failed: false }));
-    if (!msg.replyTo) g.unread += 1;
+    if (!msg.replyTo || msg.broadcast) g.unread += 1;
     if (mention) g.mentions += 1;
     return true;
   }
@@ -564,7 +564,7 @@ export function createTriage({
       if (!msg || !parseConvLabel(label)) return;
       let dirty = false;
       const u = store.unreads;
-      if (u.open && !own && !isMuted(label) && (!msg.replyTo || mention)) {
+      if (u.open && !own && !isMuted(label) && (!msg.replyTo || msg.broadcast || mention)) {
         if (u.loading) pendingLive.push({ label, msg, mention });
         else if (u.loaded) dirty = addLive({ label, msg, mention }) || dirty;
       }

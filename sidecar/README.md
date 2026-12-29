@@ -197,9 +197,13 @@ PUT    /v1/drafts                       {"conv","reply_to"?,"text"}  ("" deletes
 DELETE /v1/drafts?conv=<conv>&reply_to=<msgid>
 GET    /v1/sent?before=<id>&limit=N
 GET    /v1/scheduled[?status=pending|sent|failed|canceled]   (irc_upstream only)
-POST   /v1/scheduled                    {"conv","reply_to"?,"text","send_at"}
+POST   /v1/scheduled                    {"conv","reply_to"?,"broadcast"?,"text","send_at"}
 PATCH  /v1/scheduled/{id}               {"text"?,"send_at"?,"send_now"?}
 DELETE /v1/scheduled/{id}               (cancels a pending row; removes a finished one)
+GET    /v1/reminders[?state=open|pending|due|done]  -> {"reminders","due_count","max_open"}
+POST   /v1/reminders                    {"text"?,"msgid"?,"due_at"}  (text or msgid)
+PATCH  /v1/reminders/{id}               {"text"?,"due_at"?,"state"?: "done"|"pending"}
+DELETE /v1/reminders/{id}
 GET    /v1/group-dms
 POST   /v1/group-dms                    {"members":[2-8 others],"display_name"?}
 GET    /v1/group-dms/{conv}
@@ -212,12 +216,22 @@ PUT    /v1/mutes/{conv}                 {"mute_mentions"?}
 DELETE /v1/mutes/{conv}
 GET    /v1/preferences/notifications
 PUT    /v1/preferences/notifications    {"dnd_until"?,"quiet_start"?,"quiet_end"?,"quiet_tz"?,"desktop_mode"?,"notify_level"?,"notify_threads"?,"keywords"?}
+GET    /v1/preferences/link-previews  -> {"enabled","available"}
+PUT    /v1/preferences/link-previews  {"enabled": bool}
+DELETE /v1/messages/{msgid}/previews  (author only)
+GET    /v1/previews/images/{id}       (image bytes; who can see a message using it)
 GET    /v1/notify-levels
 PUT    /v1/notify-levels/{channel}      {"level": "all" | "mentions"}
 DELETE /v1/notify-levels/{channel}
 GET    /v1/sidebar/sections
 PUT    /v1/sidebar/sections             {"sections":[{"id","name","collapsed","convs":[...]}]}  (whole list)
+GET    /v1/changes?since=<cursor>&wait=<secs<=25>&client=<id>  -> {"cursor","changes":[{"topic","conv"?}]} | {"cursor","reset":true}
 ```
+
+`GET /v1/changes` is a long poll (hints only: clients refetch through the
+routes above). A reverse proxy in front of the sidecar needs a read timeout
+above 25 s for it (nginx's default 60 s is fine); the bundled gateway
+allows 40 s.
 
 `conv` is `#channel` or `@peer` (the caller's DM with `peer`).
 
@@ -235,6 +249,33 @@ readable reason. No password is stored and there is no daemon plugin. Since
 the daemon allows one connection per account, a delivery briefly replaces
 the author's live connection; the web client reconnects on its own. Details
 in [docs/API.md](docs/API.md#scheduled-send).
+
+### Reminders
+
+`/v1/reminders` keeps personal reminders (at most 200 open per account,
+owner-only), optionally about a message. A worker fires each one once when
+it is due (`pending` → `due`), after do-not-disturb and quiet hours end,
+publishes a `reminders` change, and with `[push]` queues a `reminder` push.
+A linked message that was deleted or is no longer visible is never shown.
+
+A thread reply tagged `+dsc/broadcast` ("Also send to #channel") is stored
+with `broadcast: true`: it also appears in `top_level` pages, counts as
+unread, and alerts at level `all`, once per person.
+
+### Link previews
+
+With `[link_previews] enabled` (the default), a worker fetches a preview
+(title, description, site name, image) for up to three links in each new
+message, outside code, and attaches it to the message object as
+`previews`; a `previews` change tells clients to refetch. Only fresh
+messages are queued (never replayed history), and fetching is SSRF-guarded:
+public addresses on ports 80/443 only (resolved, checked, and pinned for the
+connection), at most 3 redirects, no proxy or cookies, a 5 s timeout, 512 KiB
+of HTML, and 2 MiB PNG/JPEG/GIF/WebP images that the sidecar serves itself.
+The cache (24 h; failures 1 h) is bounded. Authors can remove previews from
+their own messages, and each account can turn them off. `allow_private =
+true` exists for local tests only. Details in
+[docs/API.md](docs/API.md#link-previews).
 
 ### Group DMs
 

@@ -4,8 +4,9 @@
 //!   message. The target's text is replaced and it is marked edited.
 //! - Delete: a `TAGMSG` tagged `+dsc/delete=<msgid>`. The target's text is
 //!   cleared, it is marked deleted, and its search entry, reactions, pins,
-//!   saves, activity items, file link, and quote (`+dsc/quote`) are removed.
-//!   An edit keeps the quote.
+//!   saves, activity items, file link, quote (`+dsc/quote`), and link
+//!   previews are removed. An edit keeps the quote; its link previews are
+//!   cleared until the preview worker looks at the new text.
 //!
 //! Both require the sender to be the target's author, the target to be in
 //! the same conversation, and the target not to be deleted already.
@@ -43,6 +44,8 @@ pub fn edit(conn: &Connection, target: &str, conv: &str, sender: &str, text: &st
         params![target, text],
     )?;
     search::index(conn, r.seq, text)?;
+    // The links may have changed: the preview worker looks again.
+    crate::previews::clear_message(conn, target)?;
     Ok(true)
 }
 
@@ -61,6 +64,7 @@ pub fn delete(conn: &Connection, target: &str, conv: &str, sender: &str) -> Resu
     pins::unpin(conn, target)?;
     saves::remove_for_message(conn, target)?;
     activity::remove_for_message(conn, target)?;
+    crate::previews::forget_message(conn, target)?;
     Ok(true)
 }
 

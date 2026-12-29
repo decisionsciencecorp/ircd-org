@@ -114,6 +114,8 @@ CREATE INDEX IF NOT EXISTS scheduled_account ON scheduled_messages (account, sta
 
 pub fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
+    // A thread reply also sent to the conversation (`+dsc/broadcast`).
+    store::add_column(conn, "scheduled_messages", "broadcast", "INTEGER NOT NULL DEFAULT 0")?;
     Ok(())
 }
 
@@ -147,6 +149,9 @@ pub struct Scheduled {
     pub sent_at: Option<String>,
     /// The worker is delivering it right now; it cannot be changed.
     pub sending: bool,
+    /// A thread reply that is also sent to the conversation
+    /// (`+dsc/broadcast`). Always `false` without `reply_to`.
+    pub broadcast: bool,
 }
 
 /// Why a request was refused.
@@ -211,7 +216,7 @@ impl Refused {
 }
 
 const COLS: &str = "id, account, conv, reply_to, text, send_at, send_at_ms, status, error, \
-                    created_at, updated_at, sent_at, claimed";
+                    created_at, updated_at, sent_at, claimed, broadcast";
 
 #[derive(Debug, Clone)]
 struct Row {
@@ -228,6 +233,7 @@ struct Row {
     updated_at: String,
     sent_at: Option<String>,
     claimed: bool,
+    broadcast: bool,
 }
 
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
@@ -245,10 +251,12 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         updated_at: r.get(10)?,
         sent_at: r.get(11)?,
         claimed: r.get::<_, i64>(12)? != 0,
+        broadcast: r.get::<_, i64>(13)? != 0,
     })
 }
 
 fn view(row: Row) -> Scheduled {
+    let broadcast = row.broadcast && !row.reply_to.is_empty();
     Scheduled {
         id: row.id,
         conv: Conv::from_key(&row.conv)
@@ -263,6 +271,7 @@ fn view(row: Row) -> Scheduled {
         updated_at: row.updated_at,
         sent_at: row.sent_at,
         sending: row.claimed,
+        broadcast,
     }
 }
 
@@ -354,6 +363,22 @@ pub fn create(
     send_at_ms: i64,
     now_ms: i64,
 ) -> Result<std::result::Result<Scheduled, Refused>> {
+    create_with(conn, me, conv, reply_to, false, text, send_at_ms, now_ms)
+}
+
+/// [`create`], where `broadcast` also sends a thread reply to the
+/// conversation (ignored without `reply_to`).
+#[allow(clippy::too_many_arguments)]
+pub fn create_with(
+    conn: &Connection,
+    me: &str,
+    conv: &Conv,
+    reply_to: &str,
+    broadcast: bool,
+    text: &str,
+    send_at_ms: i64,
+    now_ms: i64,
+) -> Result<std::result::Result<Scheduled, Refused>> {
     if let Err(r) = check_time(send_at_ms, now_ms).and_then(|()| check_text(me, conv, text)) {
         return Ok(Err(r));
     }
@@ -373,8 +398,9 @@ pub fn create(
     let ts = clock::format_ts(now_ms);
     conn.execute(
         "INSERT INTO scheduled_messages
-             (account, conv, reply_to, text, send_at, send_at_ms, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7)",
+             (account, conv, reply_to, text, send_at, send_at_ms, status, created_at, updated_at,
+              broadcast)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7, ?8)",
         params![
             me_key,
             conv.key(),
@@ -382,7 +408,8 @@ pub fn create(
             text,
             clock::format_ts(send_at_ms),
             send_at_ms,
-            ts
+            ts,
+            broadcast && !reply_to.is_empty()
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -538,13 +565,15 @@ pub struct Due {
     pub conv: String,
     pub reply_to: String,
     pub text: String,
+    /// Also send the thread reply to the conversation.
+    pub broadcast: bool,
 }
 
 /// Claim up to `limit` pending rows due at `now_ms`. A claimed row cannot
 /// be edited or canceled until [`finish`] records the outcome.
 pub fn claim_due(conn: &Connection, now_ms: i64, limit: usize) -> Result<Vec<Due>> {
     let mut stmt = conn.prepare(
-        "SELECT id, account, conv, reply_to, text FROM scheduled_messages
+        "SELECT id, account, conv, reply_to, text, broadcast FROM scheduled_messages
           WHERE status = 'pending' AND claimed = 0 AND send_at_ms <= ?1
           ORDER BY send_at_ms, id LIMIT ?2",
     )?;
@@ -556,6 +585,7 @@ pub fn claim_due(conn: &Connection, now_ms: i64, limit: usize) -> Result<Vec<Due
                 conv: r.get(2)?,
                 reply_to: r.get(3)?,
                 text: r.get(4)?,
+                broadcast: r.get::<_, i64>(5)? != 0,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1529,6 +1559,8 @@ pub struct Delivery {
     pub target: String,
     pub channel: bool,
     pub reply_to: Option<String>,
+    /// Tag the reply `+dsc/broadcast` (also sent to the conversation).
+    pub broadcast: bool,
     /// One `PRIVMSG` per line, for a server without `draft/multiline`.
     pub lines: Vec<String>,
     /// The whole text as one multiline value ([`multiline_text`]).
@@ -1753,11 +1785,11 @@ async fn converse(
         }
     }
 
-    let tags = d
-        .reply_to
-        .as_deref()
-        .map(|r| format!("@+draft/reply={} ", escape_tag(r)))
-        .unwrap_or_default();
+    let tags = match d.reply_to.as_deref() {
+        Some(r) if d.broadcast => format!("@+draft/reply={};+dsc/broadcast ", escape_tag(r)),
+        Some(r) => format!("@+draft/reply={} ", escape_tag(r)),
+        None => String::new(),
+    };
     if let Some(lines) = &batch {
         // One message: nothing is delivered before `BATCH -`, and the server
         // counts the batch as one line for flood control.
@@ -1853,6 +1885,7 @@ pub fn prepare(conn: &Connection, due: &Due) -> Result<std::result::Result<Deliv
         target,
         channel,
         reply_to: (!due.reply_to.is_empty()).then(|| due.reply_to.clone()),
+        broadcast: due.broadcast && !due.reply_to.is_empty(),
         lines,
         text: multiline_text(&due.text),
     }))
@@ -1865,6 +1898,8 @@ pub struct Ctx {
     upstream: Arc<Upstream>,
     key: TicketKey,
     ticket_ttl_secs: u64,
+    /// Change feed: each recorded outcome is a `scheduled` hint for its author.
+    changes: Option<Arc<crate::changes::Hub>>,
 }
 
 impl Ctx {
@@ -1874,7 +1909,14 @@ impl Ctx {
             upstream: Arc::new(upstream),
             key,
             ticket_ttl_secs,
+            changes: None,
         }
+    }
+
+    /// Publish a `scheduled` change hint for each delivery outcome.
+    pub fn with_changes(mut self, hub: Arc<crate::changes::Hub>) -> Self {
+        self.changes = Some(hub);
+        self
     }
 }
 
@@ -1918,12 +1960,19 @@ pub async fn run_once(ctx: &Ctx, now: i64) -> Result<usize> {
     let n = due.len();
     for job in due {
         let id = job.id;
+        let account = job.account.clone();
         let outcome = deliver_due(ctx, job).await;
         match &outcome {
             Ok(()) => tracing::info!(id, "scheduled message sent"),
             Err(reason) => tracing::warn!(id, %reason, "scheduled message failed"),
         }
         on_db(&ctx.conn, move |c| finish(c, id, &outcome, now_ms())).await?;
+        if let Some(hub) = &ctx.changes {
+            hub.publish(
+                crate::changes::topic::SCHEDULED,
+                crate::changes::Scope::account(&account),
+            );
+        }
     }
     Ok(n)
 }
@@ -2058,6 +2107,9 @@ async fn list_scheduled(
 struct NewBody {
     conv: Option<String>,
     reply_to: Option<String>,
+    /// With `reply_to`: also send the reply to the conversation.
+    #[serde(default)]
+    broadcast: bool,
     #[serde(default)]
     text: String,
     send_at: Option<String>,
@@ -2099,9 +2151,10 @@ async fn create_scheduled(
         }
     }
     let text = body.text;
+    let broadcast = body.broadcast;
     let now = now_ms();
     let out = with_db(&st, move |c| {
-        create(c, &me, &conv, &reply_to, &text, send_at, now)
+        create_with(c, &me, &conv, &reply_to, broadcast, &text, send_at, now)
     })
     .await?;
     let row = out.map_err(Refused::api)?;
@@ -2968,14 +3021,21 @@ mod tests {
         let fx = Fx::with_scheduled();
         seed(&fx);
         let peer = fake_irc(Script::default(), false).await;
-        let ctx = worker_ctx(&fx, peer.url.clone());
+        let ctx = worker_ctx(&fx, peer.url.clone()).with_changes(Arc::clone(&fx.state.changes));
         let now = now_ms();
         let id = queue(&fx, &Conv::channel("#lab"), "c2", "first line\nsecond line", now);
         let later = queue(&fx, &Conv::dm("alice", "bob"), "", "not yet", now + 10 * MIN);
 
         assert_eq!(run_once(&ctx, now).await.unwrap(), 0, "nothing is due yet");
         assert_eq!(peer.conns(), 0);
+        let hints_before = fx.state.changes.topics_since(0).len();
         assert_eq!(run_once(&ctx, now + MIN).await.unwrap(), 1);
+        let hints = fx.state.changes.topics_since(0);
+        assert_eq!(hints.len(), hints_before + 1, "one hint per recorded outcome");
+        assert_eq!(
+            hints.last().unwrap(),
+            &("scheduled", crate::changes::Scope::account("alice"))
+        );
         let r = row(&fx, id);
         assert_eq!(r.status, "sent", "{r:?}");
         assert!(r.error.is_none() && r.sent_at.is_some());
@@ -3010,6 +3070,45 @@ mod tests {
         // Sent rows are not sent again.
         assert_eq!(run_once(&ctx2, now + 12 * MIN).await.unwrap(), 0);
         assert_eq!(peer2.conns(), 1);
+    }
+
+    #[tokio::test]
+    async fn broadcast_replies_carry_the_tag() {
+        let fx = Fx::with_scheduled();
+        seed(&fx);
+        let alice = fx.login("alice").await;
+        let soon = clock::format_ts(now_ms() + 10 * MIN);
+        let (s, b) = fx
+            .send(
+                "POST",
+                "/v1/scheduled",
+                Some(&alice),
+                Some(json!({"conv": "#lab", "reply_to": "c2", "broadcast": true, "text": "wide", "send_at": soon})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        assert_eq!(b["broadcast"], true);
+        // Without a thread there is nothing to broadcast from.
+        let (s, b) = fx
+            .send(
+                "POST",
+                "/v1/scheduled",
+                Some(&alice),
+                Some(json!({"conv": "#lab", "broadcast": true, "text": "plain", "send_at": soon})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        assert_eq!(b["broadcast"], false);
+
+        let peer = fake_irc(Script::default(), false).await;
+        let ctx = worker_ctx(&fx, peer.url.clone());
+        assert_eq!(run_once(&ctx, now_ms() + 11 * MIN).await.unwrap(), 2);
+        let lines = peer.lines();
+        assert!(
+            lines.contains(&"@+draft/reply=c2;+dsc/broadcast PRIVMSG #lab :wide".to_string()),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"PRIVMSG #lab :plain".to_string()), "{lines:?}");
     }
 
     #[tokio::test]

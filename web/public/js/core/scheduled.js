@@ -116,6 +116,7 @@ function normalize(r) {
     id: r.id,
     conv: String(r.conv || ''),
     replyTo: r.reply_to || null,
+    broadcast: Boolean(r.reply_to && r.broadcast),
     text: String(r.text ?? ''),
     sendAt: ms(r.send_at),
     status: String(r.status || 'pending'),
@@ -272,13 +273,16 @@ export function createScheduled({
     },
     refresh,
 
-    /** Queue `text` for `conv` ('#chan' or '@peer') at `sendAt` (ms). */
-    schedule({ conv, text, sendAt, replyTo = null } = {}) {
+    /**
+     * Queue `text` for `conv` ('#chan' or '@peer') at `sendAt` (ms).
+     * `broadcast`: a thread reply that also goes to the conversation.
+     */
+    schedule({ conv, text, sendAt, replyTo = null, broadcast = false } = {}) {
       if (!api) return Promise.resolve({ ok: false, error: 'Scheduled send needs the history service.' });
       const bad = validateSendAt(sendAt, now());
       if (bad) return Promise.resolve({ ok: false, error: bad });
       if (!String(text ?? '').trim()) return Promise.resolve({ ok: false, error: 'Write a message to schedule.' });
-      return act(() => api.schedule({ conv, text: String(text), sendAt: new Date(sendAt).toISOString(), replyTo }));
+      return act(() => api.schedule({ conv, text: String(text), sendAt: new Date(sendAt).toISOString(), replyTo, broadcast: Boolean(replyTo && broadcast) }));
     },
 
     /** Change the text and/or time of a pending (or failed) row. */

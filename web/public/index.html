@@ -69,6 +69,7 @@
           </button>
           <button id="rail-later" class="rail-btn" data-testid="rail-later" title="Later" aria-label="Later" hidden>
             <span class="rail-icon" data-icon="bookmark" data-icon-size="20"></span><span class="rail-label">Later</span>
+            <span id="later-badge" class="rail-badge" data-testid="later-badge" hidden></span>
           </button>
         </nav>
         <aside class="sidebar" data-testid="sidebar" aria-label="Conversations">
@@ -165,6 +166,10 @@
                   <span>Notification settings</span>
                 </button>
               </section>
+              <label id="link-previews-row" class="user-menu-check" data-testid="link-previews-row" hidden>
+                <input id="link-previews-toggle" type="checkbox" data-testid="link-previews-toggle" checked>
+                <span>Show link previews</span>
+              </label>
               <button id="sign-out" class="btn btn-quiet" data-testid="sign-out">Sign out</button>
             </div>
           </footer>
@@ -286,6 +291,10 @@
                   title="Schedule reply for later" aria-label="Schedule reply for later" data-icon="clock" hidden></button>
           <button id="thread-send" type="submit" class="btn btn-primary" data-testid="thread-send">Send</button>
         </form>
+        <label id="thread-broadcast-row" class="thread-broadcast" data-testid="thread-broadcast-row" hidden>
+          <input id="thread-broadcast" type="checkbox" data-testid="thread-broadcast">
+          <span id="thread-broadcast-label" data-testid="thread-broadcast-label">Also send to the conversation</span>
+        </label>
       </aside>
 
       <aside id="member-panel" class="member-panel side-panel" data-testid="member-panel" aria-label="Members" hidden>
@@ -527,6 +536,20 @@
     </form>
   </dialog>
 
+  <dialog id="remind-dialog" class="dialog schedule-dialog remind-dialog" data-testid="remind-dialog" aria-labelledby="remind-title">
+    <form id="remind-form" class="dialog-body">
+      <header class="dialog-head"><h2 id="remind-title" data-testid="remind-title">Remind me about this</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
+      <p id="remind-about" class="muted remind-about" data-testid="remind-about" hidden></p>
+      <label for="remind-text">Note</label>
+      <textarea id="remind-text" data-testid="remind-text" rows="2" maxlength="1000"></textarea>
+      <div id="remind-presets" class="schedule-presets" data-testid="remind-presets"></div>
+      <label for="remind-when">Date and time</label>
+      <input id="remind-when" type="datetime-local" data-testid="remind-when" required>
+      <p id="remind-error" class="login-error" data-testid="remind-error" role="alert" hidden></p>
+      <footer class="dialog-foot"><button id="remind-submit" type="submit" class="btn btn-primary" data-testid="remind-submit">Remind me</button></footer>
+    </form>
+  </dialog>
+
   <dialog id="settings-dialog" class="dialog settings-dialog" data-testid="settings-dialog" aria-labelledby="settings-title">
     <form id="settings-form" class="dialog-body" novalidate>
       <header class="dialog-head"><h2 id="settings-title" data-testid="settings-title">Channel settings</h2><button id="settings-close" type="button" class="icon-btn" data-testid="settings-close" aria-label="Close" data-icon="close"></button></header>
@@ -611,6 +634,7 @@
 
   <dialog id="action-sheet" class="dialog action-sheet" data-testid="action-sheet" aria-label="Message actions"></dialog>
 
+  <div id="reminder-notices" class="reminder-notices" data-testid="reminder-notices" aria-live="polite" hidden></div>
   <div id="toasts" class="toasts" data-testid="toasts" aria-live="assertive"></div>
 </body>
 </html>

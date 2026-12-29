@@ -15,6 +15,11 @@ import org.json.JSONObject
  * `message` (a conversation set to all new messages). A thread reply also
  * names its `root`, and a tap opens the thread.
  *
+ * `reminder` is one of the user's own reminders coming due: titled
+ * "Reminder", with its own notification per reminder (`reminder:<id>`).
+ * `conv` / `msgid` name the linked message, or are empty when there is none
+ * (or it was deleted); then a tap opens the app.
+ *
  * Title and text follow the web client's service worker (web/public/sw.js,
  * notificationFor), so a push reads the same in a browser and in the app.
  */
@@ -27,21 +32,36 @@ data class PushPayload(
     val msgid: String?,
     /** The thread root of a reply, when the payload names a valid one. */
     val root: String? = null,
+    /** The reminder id of a `reminder` push. */
+    val reminder: Long? = null,
 ) {
     val isDm: Boolean get() = kind == "dm"
+    val isReminder: Boolean get() = kind == "reminder"
 
     // Group DMs (`#gdm-...`) are named by the page; the raw channel name never shows.
     // A 1:1 DM (`@peer`) is titled by the sender alone, whatever the kind.
     val title: String get() = when {
+        isReminder -> "Reminder"
         isDm || conv == null || conv.startsWith("@") -> from
         conv.startsWith("#gdm-", ignoreCase = true) -> "$from in a group message"
         else -> "$from in $conv"
     }
 
-    val text: String get() = body ?: KIND_TEXT[kind] ?: KIND_TEXT.getValue("mention")
+    val text: String get() = body ?: when {
+        isReminder && conv != null ->
+            "About a message in ${if (conv.startsWith("#gdm-", ignoreCase = true)) "a group message" else conv}"
+        else -> KIND_TEXT[kind] ?: KIND_TEXT.getValue("mention")
+    }
 
-    /** Notifications for one conversation replace each other (sw.js: tag `conv:<label>`). */
-    val tag: String get() = if (conv != null) "conv:$conv" else "chat"
+    /**
+     * Notifications for one conversation replace each other (sw.js: tag
+     * `conv:<label>`); each reminder has its own (`reminder:<id>`).
+     */
+    val tag: String get() = when {
+        isReminder -> if (reminder != null) "reminder:$reminder" else "reminder"
+        conv != null -> "conv:$conv"
+        else -> "chat"
+    }
 
     companion object {
         /** Longest field kept from a payload; the sidecar sends far less. */
@@ -53,6 +73,7 @@ data class PushPayload(
             "mention" to "Mentioned you",
             "reply" to "Replied in a thread",
             "message" to "New message",
+            "reminder" to "You asked to be reminded",
         )
 
         /** Parse UTF-8 payload bytes; null for anything that is not a JSON object. */
@@ -75,6 +96,7 @@ data class PushPayload(
                 body = str("body"),
                 msgid = str("msgid"),
                 root = DeepLink.validMsgid(str("root")),
+                reminder = (obj.opt("reminder") as? Number)?.toLong()?.takeIf { it > 0 },
             )
         }
     }

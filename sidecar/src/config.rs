@@ -93,6 +93,37 @@ pub struct Config {
     /// the API; synced into the database at startup.
     #[serde(default)]
     pub groups: Vec<GroupConfig>,
+    /// Link previews (`[link_previews]`). On by default.
+    #[serde(default)]
+    pub link_previews: LinkPreviewsConfig,
+}
+
+/// `[link_previews]`: server-side link previews. See `config.example.toml`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkPreviewsConfig {
+    /// Fetch previews for links in new messages. Off: nothing is fetched,
+    /// messages carry no new previews, and the per-account setting reports
+    /// `available: false`.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Testing only: allow links to loopback, private, and other non-public
+    /// addresses, on any port. Never turn this on in production.
+    #[serde(default)]
+    pub allow_private: bool,
+}
+
+impl Default for LinkPreviewsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_private: false,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// `[[groups]]`: a user group mentioned as `@handle`.
@@ -322,6 +353,17 @@ mod tests {
         assert_eq!(cfg.irc_ticket_ttl_secs, DEFAULT_IRC_TICKET_TTL);
         assert!(cfg.irc_upstream.is_none(), "scheduled send is off unless configured");
         assert!(!cfg.irc_upstream_insecure);
+        assert!(cfg.link_previews.enabled, "link previews are on by default");
+        assert!(!cfg.link_previews.allow_private);
+    }
+
+    #[test]
+    fn link_preview_settings() {
+        let cfg = Config::from_toml(&format!("{MIN}[link_previews]\nenabled = false\n")).unwrap();
+        assert!(!cfg.link_previews.enabled);
+        let cfg = Config::from_toml(&format!("{MIN}[link_previews]\nallow_private = true\n")).unwrap();
+        assert!(cfg.link_previews.enabled && cfg.link_previews.allow_private);
+        assert!(Config::from_toml(&format!("{MIN}[link_previews]\nproxy = \"x\"\n")).is_err());
     }
 
     #[test]

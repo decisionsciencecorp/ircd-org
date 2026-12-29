@@ -61,6 +61,17 @@
 // GET /v1/people `paused` (refreshed with the unread poll) says who is in
 // do-not-disturb or quiet hours.
 //
+// Instant updates (core/changes.js): one GET /v1/changes long poll while
+// the sidecar session is up and the page is visible. Its cursor is taken
+// before the session's first loads; each hint refetches only that topic
+// (profiles, do-not-disturb, bookmarks and pins of the open conversation,
+// channel details, group DMs, user groups, preferences, mutes, levels,
+// follows, drafts, Saved, sections, read markers); `emoji` and `scheduled`
+// go to onChanges() listeners (the UI owns those lists). A reset refetches
+// all of it. Writes carry this tab's X-Dsc-Client id so its own poll skips
+// the echo. An older sidecar (404) keeps only the periodic polls below,
+// which stay on as a safety net either way.
+//
 // Android app (`appPush`, the webpush-shim.js `window.chatAppPush`): the
 // notification delivery choice, Standard (Google push) or Private
 // (UnifiedPush). Switching deletes this device's subscription at the
@@ -119,9 +130,13 @@ import { canForwardMessage, createQuoteResolver, forwardTargets } from './forwar
 import { createBookmarks } from './bookmarks.js';
 import { createModeration } from './moderation.js';
 import { createProfiles } from './profiles.js';
+import { canRemovePreviews, createPreviewPrefs, PREVIEW_NOTICES } from './previews.js';
+import { allChanges, createChangeFeed, createRerunner, newClientId, touches } from './changes.js';
 
 export const UNREAD_POLL_MS = 30_000;
 export const RECONCILE_MS = 15_000;
+/** How long a live unread count outranks a lower one from the sidecar, which may not have ingested the message yet. */
+export const UNREAD_HOLD_MS = 5_000;
 export const READ_DELAY_MS = 800;
 export const API_RETRY_MS = 30_000;
 export const DM_PAGE = 50;
@@ -159,6 +174,7 @@ export function createFeatures({
   focusWindow = () => {},
   onNotificationOpen = null,
   appPush = globalThis.chatAppPush || null,
+  clientId = newClientId(),
 }) {
   const state = client.state;
   const config = client.config;
@@ -174,6 +190,8 @@ export function createFeatures({
   let visible = isVisible();
   let lastActive = null;
   let pollTimer = null;
+  let unreadHoldTimer = null;
+  const liveBumps = new Map(); // conv key -> time of the last live unread bump
   let reconcileTimer = null;
   let retryTimer = null;
   let activityOpen = false;
@@ -190,6 +208,7 @@ export function createFeatures({
   const drafts = createDraftStore({ storage, now });
   const draftTimers = new Map(); // draft key -> debounce timer
   const draftChains = new Map(); // draft key -> last sync promise (one request at a time per key)
+  const changeListeners = new Set(); // onChanges(fn): topics the UI refetches itself
 
   const blobs = createBlobCache({
     fetchBlob: (id) => api.fileBlob(id),
@@ -199,6 +218,21 @@ export function createFeatures({
       s.side.blobRev += 1;
     }),
   });
+
+  // Link preview images: fetched from the sidecar with the bearer token
+  // (the linked site is never contacted), shown from blob: URLs, revoked on
+  // sign-out like file blobs.
+  const bumpPreviews = () => mutate((s) => {
+    s.side.previewsRev += 1;
+  });
+  const previewBlobs = createBlobCache({
+    fetchBlob: (id) => api.previewImage(id),
+    createObjectURL,
+    revokeObjectURL,
+    onChange: bumpPreviews,
+  });
+  // "Show link previews": per account, stored on the sidecar.
+  const previewPrefs = createPreviewPrefs({ api: enabled ? api : null, onChange: bumpPreviews });
 
   function log(...args) {
     if (logger) logger(...args);
@@ -361,6 +395,137 @@ export function createFeatures({
     }),
   });
 
+  // ---------------------------------------------------------------- change feed
+
+  const keyOfLabel = (label) => parseConvLabel(label)?.key ?? null;
+  const notifyRefresh = () => refreshNotify(session, { fixTz: false });
+
+  /** What each topic refetches: only data this tab shows or keeps. */
+  const topicRefresh = {
+    profiles: () => profiles.refresh(),
+    'presence-dnd': () => refreshPeople(),
+    bookmarks: (convs) => (bookmarks.key && touches(convs, bookmarks.key, keyOfLabel) ? bookmarks.refresh() : null),
+    pins: (convs) => refreshPinsOf(convs),
+    previews: (convs) => refreshPreviewsOf(convs),
+    'channel-meta': () => moderation.refresh(),
+    'group-dms': () => (hasGroupDms() ? fetchGroupDms() : null),
+    groups: () => refreshGroups(),
+    prefs: async () => {
+      await notifyRefresh();
+      await previewPrefs.load();
+    },
+    mutes: notifyRefresh,
+    'notify-levels': () => refreshLevels(),
+    follows: async () => {
+      await refreshFollowing();
+      if (ok() && triage.store.threads.open) await triage.loadThreads({ quiet: true });
+    },
+    drafts: () => refreshDrafts(),
+    saves: () => (state.side.saves.loaded ? features.loadSaves() : null),
+    sections: () => sections.load(),
+    read: async () => {
+      const gen = session;
+      await refreshUnread(gen, true);
+      await refreshActivityCount(gen);
+    },
+  };
+
+  // One runner per refresh function (prefs and mutes share one).
+  const topicRunners = new Map();
+  {
+    const byFn = new Map();
+    for (const [topic, fn] of Object.entries(topicRefresh)) {
+      if (!byFn.has(fn)) byFn.set(fn, createRerunner(fn, { onError: (e) => handleError(e, `refresh ${topic}`) }));
+      topicRunners.set(topic, byFn.get(fn));
+    }
+  }
+
+  /** Hints from the change feed: Map(topic -> Set of conv labels | null). */
+  function applyChanges(groups) {
+    if (!ok()) return; // the next session start loads everything anyway
+    for (const [topic, convs] of groups) topicRunners.get(topic)?.run(convs);
+    for (const fn of [...changeListeners]) {
+      try {
+        fn(groups);
+      } catch (e) {
+        log('change listener failed', e);
+      }
+    }
+  }
+
+  function setFeedState(v) {
+    if (state.side.changeFeed !== v) {
+      mutate((s) => {
+        s.side.changeFeed = v;
+      });
+    }
+  }
+
+  const changeFeed = enabled
+    ? createChangeFeed({
+        fetch: (q) =>
+          typeof api.changes === 'function'
+            ? api.changes(q)
+            : Promise.reject(Object.assign(new Error('no change feed'), { status: 404 })),
+        timers,
+        now,
+        clientId,
+        onChanges: (groups) => applyChanges(groups),
+        onReset: () => applyChanges(allChanges()),
+        onUnsupported: () => {
+          api.setClientId?.(null);
+          setFeedState('off');
+          log('change feed unavailable; periodic refresh only');
+        },
+        log,
+      })
+    : null;
+
+  /** Pin marks of the open conversation, and its Pins tab if shown. */
+  async function refreshPinsOf(convs) {
+    const conv = activeConversation(state);
+    if (!conv || !ok() || !touches(convs, conv.key, keyOfLabel)) return;
+    if (state.side.pins.key === conv.key && state.side.pins.loaded) await loadPins(conv.name, { quiet: true });
+    if (conv.type === 'channel') {
+      const ids = state.side.members.has(conv.key) ? loadedMsgids(conv) : [];
+      if (ids.length) await fetchTags(conv, ids);
+    } else if (isPerson(conv.name)) {
+      await loadDmLatest(conv);
+    }
+  }
+
+  /**
+   * Link previews of the open conversation are ready (or were removed):
+   * refetch its loaded messages (channel tags, the DM's latest page) and
+   * the open thread.
+   */
+  async function refreshPreviewsOf(convs) {
+    const conv = activeConversation(state);
+    if (!conv || !ok() || !touches(convs, conv.key, keyOfLabel)) return;
+    if (conv.type === 'channel') {
+      const ids = state.side.members.has(conv.key) ? loadedMsgids(conv) : [];
+      if (ids.length) await fetchTags(conv, ids);
+    } else if (isPerson(conv.name)) {
+      await loadDmLatest(conv);
+    }
+    const t = state.side.thread;
+    if (t && t.key === conv.key && !t.loading) await loadThread(conv, t.root, { quiet: true });
+  }
+
+  /**
+   * Drafts changed in another tab or device: take the sidecar's list.
+   * Local edits not sent yet win (drafts.merge keeps them) and nothing is
+   * sent back, so two tabs cannot keep rewriting each other.
+   */
+  async function refreshDrafts() {
+    const acct = drafts.account;
+    if (!acct) return;
+    const gen = session;
+    const list = await fetchDrafts();
+    if (gen !== session || drafts.account !== acct || !list) return;
+    if (drafts.merge(list)) publishDrafts();
+  }
+
   /** Follow the active conversation's bookmarks (or none). */
   function followBookmarks(conv) {
     const shown = conv && ok() && (conv.type === 'channel' || isPerson(conv.name));
@@ -400,6 +565,8 @@ export function createFeatures({
     session += 1;
     running = false;
     pollTimer = clearTimer(pollTimer);
+    unreadHoldTimer = clearTimer(unreadHoldTimer);
+    liveBumps.clear();
     reconcileTimer = clearTimer(reconcileTimer);
     retryTimer = clearTimer(retryTimer);
     for (const t of readTimers.values()) timers.clearTimeout(t);
@@ -414,6 +581,8 @@ export function createFeatures({
     groupDmsFetch = null;
     fileIndex.clear();
     blobs.revokeAll();
+    previewBlobs.revokeAll();
+    previewPrefs.reset();
     activityOpen = false;
     openTab = null;
     lastActive = null;
@@ -423,6 +592,14 @@ export function createFeatures({
     bookmarks.reset();
     moderation.reset();
     profiles.reset();
+    if (changeFeed) changeFeed.stop();
+    if (enabled) api.setClientId?.(null);
+    setFeedState('off');
+  }
+
+  function syncFeedState() {
+    if (!changeFeed || !changeFeed.running) return setFeedState('off');
+    setFeedState(changeFeed.paused ? 'paused' : 'live');
   }
 
   // ---------------------------------------------------------------- session
@@ -450,6 +627,12 @@ export function createFeatures({
       // Ticket mode: the password is gone from the API client; drop it from
       // the IRC client too and reconnect with fresh tickets instead.
       if (api.ticketMode) client.useTickets(() => api.ircTicket());
+      // Change feed: the cursor comes first, so a change made while the
+      // lists below load is still reported.
+      if (changeFeed && !changeFeed.running && (await changeFeed.prime()) && gen === session) {
+        api.setClientId?.(changeFeed.clientId);
+      }
+      if (gen !== session) return;
       await loadInitial(gen);
       if (gen !== session) return;
       mutate((s) => {
@@ -458,10 +641,17 @@ export function createFeatures({
       });
       schedulePoll();
       scheduleReconcile();
+      if (changeFeed) {
+        changeFeed.setPaused(isHidden());
+        changeFeed.start();
+        syncFeedState();
+      }
       // Channel details (archived flags, descriptions); best effort, needs the session up.
       moderation.loadDetails();
       // Profiles: best effort (an older sidecar answers 404 and nothing changes).
       profiles.refresh();
+      // "Show link previews": best effort (404: an older sidecar, no previews).
+      previewPrefs.load();
       // Drafts changed while the sidecar was away (or before a reload) go out now.
       for (const key of drafts.dirtyKeys()) syncDraft(key);
       // Channels whose history arrived before the API session was up.
@@ -593,7 +783,7 @@ export function createFeatures({
    * sidecar without them (404) or a failure keeps what we have. Quiet hours
    * saved in another UTC offset (a DST switch) are re-sent in the current one.
    */
-  async function refreshNotify(gen = session) {
+  async function refreshNotify(gen = session, { fixTz = true } = {}) {
     let mutes = null;
     let prefs = null;
     try {
@@ -611,7 +801,9 @@ export function createFeatures({
       }
       storePrefs(s, prefs);
     });
-    if (prefs && quietTzStale(prefs, now())) {
+    // Never from a change hint: two devices in different offsets would
+    // keep rewriting each other's quiet_tz.
+    if (fixTz && prefs && quietTzStale(prefs, now())) {
       try {
         const fresh = await api.putNotificationPrefs({ quiet_tz: tzOffset(now()) });
         if (gen === session) mutate((s) => storePrefs(s, fresh));
@@ -721,10 +913,46 @@ export function createFeatures({
     }, RECONCILE_MS);
   }
 
-  async function refreshUnread(gen = session) {
+  /** Keep counts bumped live a moment ago; the sidecar catches up and a later refresh settles them. */
+  function holdLiveUnread(entries, gen) {
+    const out = [...entries];
+    let held = false;
+    for (const [key, at] of liveBumps) {
+      const conv = state.conversations.get(key);
+      if (!conv || now() - at >= UNREAD_HOLD_MS) {
+        liveBumps.delete(key);
+        continue;
+      }
+      const i = out.findIndex((e) => parseConvLabel(e.conv)?.key === key);
+      const e = i >= 0 ? out[i] : { conv: convLabel(conv), unread: 0, mentions: 0, last_read: conv.lastRead };
+      const unread = Number(e.unread) || 0;
+      const mentions = Number(e.mentions) || 0;
+      if (unread >= conv.unread && mentions >= conv.mentions) continue;
+      held = true;
+      const kept = { ...e, unread: Math.max(unread, conv.unread), mentions: Math.max(mentions, conv.mentions) };
+      if (i >= 0) out[i] = kept;
+      else out.push(kept);
+    }
+    if (held) {
+      unreadHoldTimer = clearTimer(unreadHoldTimer);
+      unreadHoldTimer = timers.setTimeout(async () => {
+        unreadHoldTimer = null;
+        if (gen !== session || !ok()) return;
+        try {
+          await refreshUnread(gen, true);
+        } catch (e) {
+          handleError(e, 'poll');
+        }
+      }, UNREAD_HOLD_MS);
+    }
+    return out;
+  }
+
+  async function refreshUnread(gen = session, hold = false) {
     const data = await api.unread();
     if (gen !== session) return;
-    client.apply({ type: 'unread', entries: data?.conversations || [], replace: true, createDms: true });
+    const entries = data?.conversations || [];
+    client.apply({ type: 'unread', entries: hold ? holdLiveUnread(entries, gen) : entries, replace: true, createDms: true });
     const conv = activeConversation(state);
     if (conv && visible && !conv.manualUnread && conv.unread > 0) {
       snapshotDivider(conv);
@@ -1140,11 +1368,14 @@ export function createFeatures({
     const keyword = keywordHit(conv, msg, follows);
     // Keyword matches count in the mentions badge, like the sidecar's `keyword` items.
     const mention = Boolean(ev.mention) || keyword;
+    // A reply also sent to the conversation (`+dsc/broadcast`) counts as top-level.
+    const top = !reply || Boolean(msg.broadcast);
     const here = conv.key === state.activeKey && visible && !conv.manualUnread;
     if (here) {
       scheduleRead(conv);
-    } else if (!reply || mention) {
-      client.apply({ type: 'bumpUnread', target: conv.name, mention, top: !reply });
+    } else if (top || mention) {
+      client.apply({ type: 'bumpUnread', target: conv.name, mention, top });
+      liveBumps.set(conv.key, now());
     }
     // Activity: mention-like items, and `reply` items for followers of the thread.
     if (mention || (reply && follows)) bumpActivity();
@@ -1220,6 +1451,7 @@ export function createFeatures({
     return alertFor({
       dm: conv.type === 'dm',
       reply: Boolean(msg.replyTo),
+      broadcast: Boolean(msg.replyTo && msg.broadcast),
       mention,
       follows,
       notifyThreads: prefs?.notify_threads !== false,
@@ -1271,6 +1503,40 @@ export function createFeatures({
       }
       openNotification(target);
     };
+  }
+
+  /**
+   * A desktop notification for a reminder that came due (core/reminders.js
+   * reminderNotification), only while Web Push is off (otherwise sw.js shows
+   * the `reminder` push). A click opens the message, or calls `onOpenLater`.
+   * Returns whether one was shown.
+   */
+  function showReminderNotification(note, { onOpenLater = null } = {}) {
+    if (!note || notifyPermission() !== 'granted') return false;
+    if (state.side.push === 'on') return false;
+    if (features.dndActive()) return false;
+    let n;
+    try {
+      n = new Notif(note.title, { body: note.body, tag: note.tag, icon: '/icons/icon-192.png', data: note.target });
+    } catch (e) {
+      log('notification failed', e && e.message);
+      return false;
+    }
+    n.onclick = (e) => {
+      if (e && typeof e.preventDefault === 'function') e.preventDefault();
+      try {
+        n.close();
+      } catch {
+        // already gone
+      }
+      if (note.target) {
+        openNotification(note.target);
+      } else {
+        focusWindow();
+        if (onOpenLater) onOpenLater();
+      }
+    };
+    return true;
   }
 
   /** A notification was clicked: focus the tab, open its conversation (and thread). */
@@ -1773,6 +2039,7 @@ export function createFeatures({
     // ---- desktop notifications
     /** 'unsupported' | 'prompt' | 'granted' | 'denied' (browser notification permission). */
     notifyPermission,
+    showReminderNotification,
 
     /**
      * "Enable notifications" was clicked: the only place permission is asked.
@@ -1838,9 +2105,25 @@ export function createFeatures({
       if (enabled && api.hasToken() && !api.persistent) api.logout({ keepalive: true });
     },
 
+    /**
+     * Run `fn(groups)` for each batch of change hints, groups being
+     * Map(topic -> Set of conv labels | null); for data the UI loads itself
+     * (custom emoji, scheduled messages). Returns an unsubscribe function.
+     */
+    onChanges(fn) {
+      changeListeners.add(fn);
+      return () => changeListeners.delete(fn);
+    },
+
     setVisible(v) {
       const was = visible;
       visible = Boolean(v);
+      // A hidden page closes its long poll (browsers allow few connections
+      // per host); visible again, it resumes from the same cursor.
+      if (changeFeed) {
+        changeFeed.setPaused(isHidden());
+        syncFeedState();
+      }
       if (visible && !was) {
         const conv = activeConversation(state);
         if (conv) {
@@ -2272,11 +2555,12 @@ export function createFeatures({
       });
     },
 
-    replyInThread(text) {
+    /** Send a reply in the open thread; `broadcast` also sends it to the conversation. */
+    replyInThread(text, { broadcast = false } = {}) {
       const t = state.side.thread;
       const conv = t && state.conversations.get(t.key);
       if (!conv) return 0;
-      return client.sendMessage(conv.name, text, { replyTo: t.root });
+      return client.sendMessage(conv.name, text, { replyTo: t.root, broadcast: Boolean(broadcast) });
     },
 
     // ---- reactions, edits, deletes
@@ -2294,6 +2578,45 @@ export function createFeatures({
     deleteMessage(convName, msg) {
       if (!msg || !msg.msgid || !features.isOwn(msg)) return false;
       return client.deleteMessage(convName, msg.msgid);
+    },
+
+    // ---- link previews (core/previews.js)
+    /** The per-account "Show link previews" setting (enabled, available, shown, set). */
+    previewPrefs,
+    /** Whether message cards are rendered now. */
+    previewsShown: () => previewPrefs.shown,
+    /** Whether the menu offers "Remove link previews" for `msg`. */
+    canRemovePreviews: (msg) => ok() && canRemovePreviews(msg, features.isOwn(msg)),
+
+    async setLinkPreviews(on) {
+      if (!needApi()) return false;
+      const r = await previewPrefs.set(on);
+      if (!r.ok) client.toast(r.error);
+      return r.ok;
+    },
+
+    /** Object URL for a preview image, or null while it loads (or without one). */
+    previewImageUrl(p) {
+      if (!p || !p.imageId || !ok()) return null;
+      return previewBlobs.get(p.imageId);
+    },
+
+    previewImageFailed: (p) => Boolean(p && p.imageId && previewBlobs.failed(p.imageId)),
+
+    /** The author removes the link previews of their message. */
+    async removePreviews(convName, msg) {
+      const conv = getConversation(state, convName);
+      if (!conv || !msg || !features.canRemovePreviews(msg) || !needApi()) return false;
+      try {
+        await api.removePreviews(msg.msgid);
+        client.apply({ type: 'tagInfo', target: conv.name, items: [{ msgid: msg.msgid, previews: [] }] });
+        client.toast(PREVIEW_NOTICES.removed, 'info');
+        return true;
+      } catch (e) {
+        client.toast(e.status === 403 ? PREVIEW_NOTICES.notAuthor : PREVIEW_NOTICES.removeFailed);
+        handleError(e, 'remove previews');
+        return false;
+      }
     },
 
     // ---- pins and saves
@@ -2784,6 +3107,7 @@ export function createFeatures({
       fileIndex,
       quotes,
       blobs,
+      previewBlobs,
       drafts,
       draftKey,
       side,

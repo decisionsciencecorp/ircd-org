@@ -10,6 +10,7 @@ import { isChannelName } from './irc.js';
 import { isGroupDmName } from './meta.js';
 import { DND_PRESETS } from './notify-prefs.js';
 import { parseStatusArgs } from './profiles.js';
+import { parseRemind } from './reminders.js';
 import { isValidNick } from './text.js';
 
 /**
@@ -29,6 +30,7 @@ export const COMMANDS = Object.freeze([
   { name: 'mute', args: '', description: 'Mute or unmute this conversation' },
   { name: 'dnd', args: '[30m|1h|2h|tomorrow|quiet|off]', description: 'Pause notifications (default 1h)' },
   { name: 'status', args: '[emoji] [text] | clear', description: 'Set or clear your status' },
+  { name: 'remind', args: 'me <what> in 20 minutes | at 15:00 | tomorrow', description: 'Set a reminder for yourself' },
 ].map((c) => Object.freeze(c)));
 
 const BY_NAME = new Map(COMMANDS.map((c) => [c.name, c]));
@@ -114,11 +116,13 @@ const done = { ok: true };
  *       notify?: the features object (isOk, muteOf, mute, unmute,
  *       pauseNotifications, resumeNotifications); its calls report their own errors,
  *       profiles?: {isOk(), setStatus({emoji, text}), clearStatus(), openStatus()};
- *       its calls report their own errors}
+ *       its calls report their own errors,
+ *       reminders?: {isOk(), add({text, at})}; add reports its own result,
+ *       now?: () => ms}
  * -> {ok: true} | {ok: false, error}
  * Never sends a chat message for an unknown or pending command.
  */
-export function runSlash(parsed, { client, conversation = null, replyTo = null, leave = null, notify = null, profiles = null } = {}) {
+export function runSlash(parsed, { client, conversation = null, replyTo = null, leave = null, notify = null, profiles = null, reminders = null, now = Date.now } = {}) {
   if (!parsed || parsed.escaped !== undefined) return fail(SLASH_ERRORS.empty);
   const { name, args } = parsed;
   if (!name) return fail(SLASH_ERRORS.empty);
@@ -227,6 +231,14 @@ export function runSlash(parsed, { client, conversation = null, replyTo = null, 
       if (p.open) profiles.openStatus();
       else if (p.clear) profiles.clearStatus();
       else profiles.setStatus(p.set);
+      return done;
+    }
+
+    case 'remind': {
+      const r = parseRemind(args, now());
+      if (!r.ok) return fail(r.error);
+      if (!reminders || !reminders.isOk()) return fail(SLASH_ERRORS.noSidecar(cmd.name));
+      reminders.add({ text: r.text, at: r.at });
       return done;
     }
 

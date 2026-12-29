@@ -14,7 +14,8 @@ JSON over HTTP/1.1. Every response body is JSON. Errors look like:
 - CORS headers are sent only when `cors_origin` is set, and only for a request
   whose `Origin` matches it exactly. Preflight (`OPTIONS` with
   `Access-Control-Request-Method`) is answered with `204`. Allowed methods are
-  `GET, POST, PUT, PATCH, DELETE`; allowed headers are `authorization, content-type`.
+  `GET, POST, PUT, PATCH, DELETE`; allowed headers are
+  `authorization, content-type, x-dsc-client` (see [Change feed](#change-feed)).
   Responses to the allowed origin also carry
   `Access-Control-Expose-Headers: content-disposition` (for file downloads).
 
@@ -148,7 +149,9 @@ same as one that does not exist.
   "edited": false,
   "deleted": false,
   "pinned": false,
-  "file": null
+  "file": null,
+  "broadcast": false,
+  "previews": []
 }
 ```
 
@@ -187,6 +190,28 @@ same as one that does not exist.
 - `quoted` is present only on a [forwarded message](#forwarded-messages)
   (one tagged `+dsc/quote`) that is not deleted. Ordinary messages have no
   `quoted` key at all. It is resolved for the caller on every response.
+- `broadcast` is true for a thread reply that was **also sent to the
+  conversation** ("Also send to #channel" / "Also send as direct
+  message"): the reply carried the client tag `+dsc/broadcast` (any value,
+  normally empty). It stays in its thread (`reply_to` is set) and also
+  belongs to the main timeline: `top_level=1` pages include it, it counts
+  in `unread` like a top-level message, and it alerts at level `all` (see
+  [Web Push](#web-push)). The tag is kept in `tags`. On a message that is
+  not a thread reply the tag is ignored (dropped from `tags`, `broadcast`
+  false). An edit (`+dsc/edit`) keeps the flag. ircd relays and logs the
+  tag like any client tag (`CLIENTTAGDENY=` is empty); its `CHATHISTORY`
+  does not keep client tags, so clients read the flag from message objects
+  or `GET /v1/channels/{channel}/tags`.
+
+  ```json
+  {"msgid": "dsc4191", "account": "bob", "target": "#lab", "text": "Shipped: see thread",
+   "tags": {"+draft/reply": "dsc4182", "+dsc/broadcast": ""},
+   "reply_to": "dsc4182", "broadcast": true}
+  ```
+- `previews` is the message's [link previews](#link-previews), in link
+  order: always an array, empty when there are none (no links, not fetched
+  yet, failed, removed by the author, deleted message, or link previews
+  turned off on the server).
 
 ## Routes
 
@@ -267,7 +292,7 @@ Thread and reaction state for messages in a channel. URL-encode the channel
     {"msgid": "dsc4182", "reply_to": null, "reply_count": 2,
      "reactions": [{"reaction": "🎉", "count": 1, "accounts": ["bob"]}],
      "edited": true, "deleted": false, "text": "the corrected text",
-     "pinned": true, "file": null}
+     "pinned": true, "file": null, "broadcast": false, "previews": []}
   ]
 }
 ```
@@ -275,7 +300,8 @@ Thread and reaction state for messages in a channel. URL-encode the channel
 `text` is present only when `edited` is true and `deleted` is false. `file`
 is a [file object](#file-object) or `null`. Saved state is not included
 (see `GET /v1/saves`). A forwarded message also carries
-[`quoted`](#forwarded-messages), resolved for the caller.
+[`quoted`](#forwarded-messages), resolved for the caller. `previews` is as
+in the [message object](#link-previews).
 
 ### `GET /v1/threads/{msgid}?limit=N`
 
@@ -561,7 +587,9 @@ archived channel.
 A page of any conversation the caller can see, **oldest to newest**, with
 the same rules as the DM route: `limit` defaults to 50 and is clamped to
 1..200; `before` must be a msgid in this conversation, else `404`. Thread
-replies are included unless `top_level` is `1`, `true`, or `yes`.
+replies are included unless `top_level` is `1`, `true`, or `yes`; even
+then, replies also sent to the conversation (`broadcast: true`) are
+included, as in the main timeline.
 
 ```json
 {"conv": "#lab", "messages": [ ...message... ], "has_more": true}
@@ -616,8 +644,9 @@ Every channel the caller belongs to (by name), then every DM conversation
 }
 ```
 
-- `unread`: top-level (not thread reply), not deleted messages after the
-  marker from anyone but the caller.
+- `unread`: top-level (not thread reply, except replies also sent to the
+  conversation, `broadcast: true`), not deleted messages after the marker
+  from anyone but the caller. The unread feed counts and lists the same.
 - `mentions`: messages after the marker (thread replies included) that
   mention the caller or match one of their keywords (Activity `mention` and
   `keyword` items).
@@ -1238,6 +1267,97 @@ or an incoming line) before any page included them.
 }
 ```
 
+## Link previews
+
+For links in **new** messages the sidecar fetches a small preview (title,
+description, site name, and image) in the background and attaches it to
+the message. Ingest never waits for a fetch.
+
+- Which messages: `PRIVMSG`s (not `NOTICE`s) and edits whose event-log
+  `ts` is within 10 minutes of the sidecar's clock, so replayed or
+  backfilled history is never fetched. Jobs wait in a bounded queue (256);
+  at most 4 run at once.
+- Which links: up to 3 distinct `http://` / `https://` links per message,
+  outside code (`` `inline` `` spans and ```` ``` ```` blocks), with
+  trailing punctuation and unbalanced closing brackets trimmed and the
+  fragment dropped. Links into the app itself are skipped: anything under
+  `/v1/files/` or `/v1/previews/`, message permalinks (`#/c/...`), and the
+  `cors_origin` origin.
+- Fetch safety: `http` / `https` on port 80 or 443 only, no user name or
+  password in the URL. The host is resolved by the sidecar and refused if
+  any address is loopback, private, link-local, CGNAT (`100.64.0.0/10`),
+  multicast, unspecified, documentation, benchmarking, reserved, or an
+  IPv6 form embedding IPv4 (IPv4-mapped / -compatible, NAT64, 6to4,
+  Teredo); the connection uses exactly the checked addresses. At most 3
+  redirects, each checked again; no proxy, no cookies, no compression; 5 s
+  per fetch; at most 512 KiB of HTML is read. `[link_previews]
+  allow_private = true` (tests only) lifts the address and port rules.
+- What is read: OpenGraph (`og:title`, `og:description`, `og:site_name`,
+  `og:image`), Twitter cards, then `<title>` and `<meta
+  name="description">`, from the page head. Text is entity-decoded,
+  whitespace-collapsed, and cut to 200 / 400 / 100 characters. A page
+  without a title or a description gets no preview.
+- The image is fetched by the sidecar too (PNG, JPEG, GIF, or WebP by magic
+  bytes, at most 2 MiB) and served by `GET /v1/previews/images/{id}`, so
+  browsers never contact the linked site.
+- Cache: by URL, 24 hours for a preview and 1 hour for a failure; at most
+  5000 URLs and 64 MiB of images (the oldest go first, and messages using
+  them just show no preview).
+- When a message's previews are ready (or change), a `previews` change is
+  published for its conversation ([Change feed](#change-feed)); clients
+  refetch the message (`GET /v1/channels/{channel}/tags`, `GET
+  /v1/messages`, ...).
+- An edit clears the message's previews and fetches the new text's links;
+  a delete removes them. The author can remove them for good (below); a
+  later edit does not bring them back.
+- `[link_previews] enabled = false` turns fetching off.
+
+```json
+"previews": [
+  {"url": "https://example.com/notes",
+   "title": "Lab notes",
+   "description": "What we found this week",
+   "site_name": "Example",
+   "image_id": "4f9c2e1a0b7d4c3e8f6a5b4c3d2e1f00"}
+]
+```
+
+`image_id` is `null` when the page has no usable image.
+
+### `DELETE /v1/messages/{msgid}/previews`
+
+The author removes the previews from their message. `204`; publishes
+`previews` for the conversation.
+
+| Status | When |
+|---|---|
+| 403 | The caller can see the message but is not its author (`{"error": "only the author can remove link previews"}`) |
+| 404 | `msgid` is not a message the caller can see |
+
+### `GET /v1/previews/images/{id}`
+
+A preview image (`image/png`, `image/jpeg`, `image/gif`, or `image/webp`,
+detected from the bytes), with `X-Content-Type-Options: nosniff`,
+`Content-Security-Policy: sandbox`, and `Cache-Control: private, no-store`.
+`404` unless the caller can see a (not deleted) message whose preview uses
+it. Clients fetch it with the bearer token and show it from a `blob:` URL.
+
+### `GET /v1/preferences/link-previews`
+
+The caller's own setting. `available` is the server's `[link_previews]
+enabled`; clients hide previews and the setting when it is `false`.
+
+```json
+{"enabled": true, "available": true}
+```
+
+### `PUT /v1/preferences/link-previews`
+
+Body `{"enabled": false}` (only that field; anything else is `400`).
+Answers like `GET`. Stored on the server, so it follows the account to
+every device; clients stop showing previews when it is `false` (messages
+still carry them). Publishes `prefs` for the account.
+
 ## Pins
 
 ### `PUT /v1/pins/{msgid}`
@@ -1457,7 +1577,9 @@ after a create or "send now"). For each due row it:
    member account, so this only puts the connection on the channel);
 5. sends the message, then `PING` and waits for the `PONG`, so any refusal
    (`404 Cannot send to channel`, `FAIL BATCH MULTILINE_*`, for example) is
-   seen first. A thread reply carries `@+draft/reply=<root>`. When the text
+   seen first. A thread reply carries `@+draft/reply=<root>` (and
+   `@+draft/reply=<root>;+dsc/broadcast` when it is also sent to the
+   conversation). When the text
    has a line break or is longer than one IRC line and the server offers
    both `batch` and `draft/multiline` (ircd org mode), it goes as **one**
    message, exactly as the web client sends it:
@@ -1501,12 +1623,15 @@ is marked `failed` at the next start, never resent blindly.
   "created_at": "2026-12-29T17:12:03.441Z",
   "updated_at": "2026-12-29T17:12:03.441Z",
   "sent_at": null,
-  "sending": false
+  "sending": false,
+  "broadcast": false
 }
 ```
 
 `conv` is the [address](#conversation-addresses-conv) as the caller sees it.
-`reply_to` is the thread root msgid or `null`. `status` is `pending`,
+`reply_to` is the thread root msgid or `null`. `broadcast` is `true` for a
+thread reply that is also sent to the conversation (always `false` without
+`reply_to`). `status` is `pending`,
 `sent`, `failed`, or `canceled`. `error` explains a `failed` row, for
 example `"You are no longer a member of #lab, so it was not sent."` or
 `"The IRC server refused the message: Cannot send to channel"`. `sending`
@@ -1522,8 +1647,9 @@ value.
 
 ### `POST /v1/scheduled`
 
-Body `{"conv": "#lab", "reply_to": "<msgid>", "text": "...", "send_at":
-"2026-12-30T09:00:00Z"}` (`reply_to` optional). `send_at` is RFC 3339 with
+Body `{"conv": "#lab", "reply_to": "<msgid>", "broadcast": true, "text":
+"...", "send_at": "2026-12-30T09:00:00Z"}` (`reply_to` and `broadcast`
+optional; `broadcast` is ignored without `reply_to`). `send_at` is RFC 3339 with
 `Z` or a numeric offset, in the future, at most 366 days ahead. Answers
 `201` with the scheduled object.
 
@@ -1554,6 +1680,114 @@ On a `pending` row: cancels it (it is never sent) and answers `200` with
 the scheduled object, `status` `canceled`. On a sent, failed, or canceled
 row: removes it from the list and answers `204`. `404` for an unknown id or
 another account's row; `409` while it is being sent.
+
+## Reminders
+
+Personal "remind me about this" items. Always available (no configuration).
+A reminder belongs to the account that wrote it; no route takes an account
+name, and another account's id answers `404` like a missing one. Each
+account may have at most **200 open** reminders (`pending` or `due`).
+`done` reminders are deleted 30 days after they were finished.
+
+A background worker looks every second for `pending` reminders whose time
+has come and **fires** each one once: it becomes `due` (in one guarded
+database update, so a restart neither loses nor repeats it), a `reminders`
+[change](#change-feed) is published for the owner, and (with
+[Web Push](#web-push) configured and `desktop_mode` not `none`) a
+`reminder` push is queued to each of the owner's subscriptions. While the
+owner is in do-not-disturb or quiet hours the reminder waits and fires when
+both have ended (`held` is `true` meanwhile). A `due` reminder stays `due`
+until the owner completes or reschedules it; clients show it as a badge and
+a notice.
+
+### Reminder object
+
+```json
+{
+  "id": 7,
+  "text": "Reply to the vendor",
+  "due_at": "2026-12-29T15:00:00.000Z",
+  "state": "pending",
+  "msgid": "dsc4182",
+  "conv": "#lab",
+  "message": {
+    "msgid": "dsc4182", "conv": "#lab", "from": "bob",
+    "text": "Can someone confirm the invoice?", "ts": "2026-12-29T09:12:44.120Z",
+    "reply_to": null
+  },
+  "message_gone": false,
+  "held": false,
+  "fired_at": null,
+  "completed_at": null,
+  "created_at": "2026-12-29T09:13:02.551Z",
+  "updated_at": "2026-12-29T09:13:02.551Z"
+}
+```
+
+- `state` is `pending` (waiting), `due` (fired, not done), or `done`.
+- `text` may be `""` for a reminder about a message (at most 1000
+  characters, no control characters, trimmed).
+- `message` is the linked message as the owner may see it **now**,
+  resolved on every read; nothing of it is stored in the reminder. When it
+  was deleted, or the owner can no longer see its conversation (left the
+  channel), `msgid`, `conv`, and `message` are `null` and `message_gone` is
+  `true`. Without a linked message all four are `null` / `false`.
+- `held`: past `due_at` but waiting for do-not-disturb or quiet hours to end.
+- Times are RFC 3339 UTC; `fired_at` is set while `due`, `completed_at`
+  while `done`.
+
+### `GET /v1/reminders?state=<state>`
+
+```json
+{"reminders": [ ...reminder... ], "due_count": 1, "max_open": 200}
+```
+
+`due` first (most recently fired first), then `pending` (soonest first),
+then `done` (most recently finished first), at most 400. `state` is `open`
+(`pending` and `due`), `pending`, `due`, or `done`; any other value is
+`400`. `due_count` is the number of `due` reminders (the badge).
+
+### `POST /v1/reminders`
+
+Body `{"text": "Reply to the vendor", "msgid": "dsc4182", "due_at":
+"2026-12-29T15:00:00Z"}`: `text` and/or `msgid`, and `due_at` (RFC 3339
+with `Z` or an offset). `due_at` only has to be after now (a few seconds
+ahead is fine) and at most 366 days ahead. Answers `201` with the reminder
+object, `state` `pending`.
+
+| Status | When |
+|---|---|
+| 400 | Bad JSON or an unknown key; missing or bad `due_at`, not in the future, or too far ahead; neither `text` nor `msgid`; text too long or with control characters; a malformed `msgid` |
+| 404 | `msgid` is not a message the caller can see (missing, deleted, or in a conversation it is not part of) |
+| 409 | The caller already has 200 open reminders |
+
+### `PATCH /v1/reminders/{id}`
+
+Body (all optional; unknown keys are `400`):
+
+- `{"state": "done"}`: complete it (from `pending` or `due`).
+- `{"due_at": "2026-12-30T09:00:00Z"}`: reschedule; it becomes `pending`
+  again (also from `due` or `done`; reopening a `done` one counts against
+  the 200 open).
+- `{"text": "..."}`: change the text (alone or with `due_at`).
+
+`{"state": "pending"}` without `due_at` on a `done` reminder, and
+`state: "done"` together with `due_at`, are `400`. Answers `200` with the
+reminder object. `404` for an unknown id or another account's reminder;
+`409` when reopening would exceed 200 open.
+
+```json
+{"id": 7, "text": "Reply to the vendor", "due_at": "2026-12-29T15:00:00.000Z",
+ "state": "done", "msgid": null, "conv": null, "message": null, "message_gone": false,
+ "held": false, "fired_at": "2026-12-29T15:00:00.412Z",
+ "completed_at": "2026-12-29T15:03:10.001Z",
+ "created_at": "2026-12-29T09:13:02.551Z", "updated_at": "2026-12-29T15:03:10.001Z"}
+```
+
+### `DELETE /v1/reminders/{id}`
+
+Deletes it in any state; `204`. `404` for an unknown id or another
+account's reminder.
 
 ## Group DMs
 
@@ -1845,8 +2079,11 @@ rule that applies wins:
    a thread the recipient follows → `dm`. (So a reply in a DM thread the
    recipient unfollowed alerts only through rule 1.)
 4. **Level `all`**: the message is **top-level** in a channel or group DM
-   whose [effective level](#notify-levels) for the recipient is `all` →
-   `message`.
+   (or a thread reply also sent to it, `broadcast: true`) whose
+   [effective level](#notify-levels) for the recipient is `all` →
+   `message`. A broadcast reply in a 1:1 DM alerts under rule 3 even when
+   the thread is not followed. One push per person either way: a follower
+   of the thread gets `reply`, a mentioned person `mention`.
 5. Otherwise nothing. In particular a reply in a thread the recipient does
    not follow never alerts through level `all`, and with
    `notify_threads: false` a reply in a followed channel or group DM thread
@@ -1882,7 +2119,8 @@ Push payload (the JSON the service worker receives):
  "msgid": "dsc-0f3a", "ts": "2026-12-28T15:04:09.870Z"}
 ```
 
-`kind` is `mention`, `reply`, `dm`, or `message` (rules 1 to 4 above). A
+`kind` is `mention`, `reply`, `dm`, or `message` (rules 1 to 4 above), or
+`reminder` (see [Reminders](#reminders)). A
 `reply` push (and any other push for a thread reply) adds `"root"`, the
 thread's root msgid, so a click can open the thread:
 
@@ -1892,7 +2130,24 @@ thread's root msgid, so a click can open the thread:
 ```
 
 `conv` is the conversation address as the
-recipient uses it (`#channel` or `@peer`). `body` (the message text on one
+recipient uses it (`#channel` or `@peer`).
+
+A `reminder` push names the caller's own [reminder](#reminders) instead of
+a new message. It is queued when the reminder fires (not held back by
+mutes; do-not-disturb and quiet hours delay the firing itself; nothing is
+queued with `desktop_mode: "none"`), and built when it is sent: a reminder
+completed or deleted in between is dropped. `conv`, `msgid`, and `root`
+describe the linked message and are `""` (no `root`) when there is none or
+it was deleted or is no longer visible. `from` is always `""`. `body` (with
+`push_preview = true` only) is the reminder's text, or the linked message's
+text when the reminder has none:
+
+```json
+{"v": 1, "kind": "reminder", "reminder": 7, "conv": "#lab", "from": "",
+ "msgid": "dsc4182", "ts": "2026-12-29T15:00:00.412Z"}
+```
+
+`body` (the message text on one
 line: line breaks of a multiline message become one space; no control
 characters; at most 200 characters) is added only when the
 operator sets `push_preview = true`: by default no message text passes
@@ -1950,21 +2205,104 @@ The caller's subscriptions, oldest first. Keys are never returned.
                     "label": "laptop", "created": "2026-12-28T15:04:09.870Z"}]}
 ```
 
+## Change feed
+
+A long poll that says *which* shared data changed, so a signed-in client
+can refetch only that, through the normal routes and their authorization.
+A change is a hint, never the data: `{"topic": "pins", "conv": "#lab"}`.
+Clients should keep a periodic refresh as a safety net (some changes, such
+as quiet hours starting or a status expiring, are never published) and
+fall back to it when this route answers `404` (an older sidecar).
+
+### `GET /v1/changes?since=<cursor>&wait=<secs>&client=<id>`
+
+- Without `since` (or with an empty one): answers at once with the current
+  cursor, `{"cursor": "...", "changes": []}`. Take it **before** loading
+  data, then poll from it.
+- With `since`: answers as soon as there is a change the caller may see
+  after that cursor, or after `wait` seconds (default `0`, at most `25`)
+  with `"changes": []`. Either way the new `cursor` is past everything
+  read so far, including changes the caller may not see; send it as the
+  next `since`.
+- A burst is coalesced: after the first visible change the answer waits
+  about 200 ms for more. Hints are deduplicated (one per `topic` and
+  `conv`), oldest first.
+- `client` (optional, 1-64 of `A-Z a-z 0-9 _ -`, else `400`): changes made
+  by requests carrying the same id in an `X-Dsc-Client` header are left out,
+  so a tab is not told about its own writes. Its cursor still moves on.
+- `400` for a bad `wait` or `client`; `401` without a valid token; `429`
+  while the account already has 6 polls waiting (back off and retry).
+
+```json
+{"cursor": "5f0c9a1e2b3d4c6f-1042",
+ "changes": [{"topic": "profiles"},
+             {"topic": "pins", "conv": "#lab"},
+             {"topic": "pins", "conv": "@bob"},
+             {"topic": "drafts"}]}
+```
+
+`reset` replaces `changes` when the cursor cannot be served: it is
+malformed, from an earlier run of the sidecar (cursors live in memory and
+are not kept across restarts), ahead of this run, or older than the last
+4096 changes; or more than 200 distinct hints are pending. Refetch
+everything, then poll from the returned cursor.
+
+```json
+{"cursor": "5f0c9a1e2b3d4c6f-1042", "reset": true}
+```
+
+On shutdown every waiting poll answers at once with `"changes": []`.
+
+| Topic | Who gets it | `conv` | Published when |
+|---|---|---|---|
+| `profiles` | everybody | no | `PUT /v1/profile`, `PUT` / `DELETE /v1/profile/status`, `PUT` / `DELETE /v1/profile/avatar` |
+| `presence-dnd` | everybody | no | `PUT /v1/preferences/notifications` changed `dnd_until` or quiet hours (`GET /v1/people` `paused`). Quiet hours starting or ending on the clock publish nothing. |
+| `bookmarks` | who can see `conv` | yes | `POST /v1/bookmarks`, `DELETE /v1/bookmarks/{id}` |
+| `pins` | who can see `conv` | yes | `PUT` / `DELETE /v1/pins/{msgid}` |
+| `channel-meta` | who can see `conv` | yes | `PUT /v1/channels/{channel}/meta`; event-log `JOIN`, `PART`, `KICK`, `OP`, `DEOP`, `ARCHIVE`, `UNARCHIVE` (members, operators, archive state) |
+| `group-dms` | who can see `conv` | yes | `POST /v1/group-dms`, `PATCH /v1/group-dms/{conv}`; a `JOIN` / `PART` / `KICK` of a group DM |
+| `groups` | everybody | no | `PUT` / `DELETE /v1/groups/{handle}` |
+| `emoji` | everybody | no | `POST /v1/emoji`, `DELETE /v1/emoji/{name}` |
+| `prefs` | the account | no | `PUT /v1/preferences/notifications`, `PUT /v1/preferences/link-previews` |
+| `mutes` | the account | no | `PUT` / `DELETE /v1/mutes/{conv}` |
+| `notify-levels` | the account | no | `PUT` / `DELETE /v1/notify-levels/{conv}` |
+| `follows` | the account | no | `PUT` / `DELETE /v1/threads/{msgid}/follow` |
+| `drafts` | the account | no | `PUT` / `DELETE /v1/drafts` |
+| `saves` | the account | no | `PUT` / `DELETE /v1/saves/{msgid}` |
+| `sections` | the account | no | `PUT /v1/sidebar/sections` |
+| `read` | the account | no | `POST /v1/read`, `POST /v1/unread`, `POST /v1/read/all`, `POST /v1/threads/{msgid}/read`, `POST /v1/activity/read` |
+| `scheduled` | the account | no | `POST /v1/scheduled`, `PATCH` / `DELETE /v1/scheduled/{id}`; the worker recorded a delivery as sent or failed |
+| `reminders` | the account | no | `POST /v1/reminders`, `PATCH` / `DELETE /v1/reminders/{id}`; the reminder worker fired one (`pending` → `due`) |
+| `previews` | who can see `conv` | yes | the [link preview](#link-previews) worker finished a message's previews; `DELETE /v1/messages/{msgid}/previews` |
+
+- Only successful (2xx) writes publish. Sessions, files, and push
+  subscriptions publish nothing (files reach clients as messages).
+- "Who can see `conv`" is checked when the hint is read, with the same
+  rules as every other route: current channel members, the two DM
+  parties, and a group DM's members (or, before anyone joined, its
+  creator). Someone who has left no longer gets that conversation's hints.
+  `conv` is labelled for the reader (`@peer` for a DM).
+- Messages, reactions, edits, and deletes are not in the feed: they arrive
+  over IRC. Link previews, which come later from the sidecar, are
+  (`previews`).
+- The cursor counts every change on the server, so it reveals roughly how
+  busy the server is, never what changed for others.
+
 ## Status codes
 
 | Code | When |
 |---|---|
 | 200 | OK (also: an existing unnamed group DM reused; profile, status, and avatar writes and deletes) |
 | 201 | File or custom emoji uploaded, push subscription saved, group DM created, message scheduled, user group created, bookmark added |
-| 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete, custom emoji delete, push unsubscribe, finished scheduled message removed, user group deleted, bookmark removed |
-| 400 | Bad body, bad `limit`/`offset`/`before`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name, bad emoji form or name, bad or reserved user group handle, bad group members, bad sidebar sections, bad bookmark title or URL, unknown `has:` search modifier, bad profile field or status, unknown field in a profile or status body, bad avatar form |
+| 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete, custom emoji delete, push unsubscribe, finished scheduled message removed, user group deleted, bookmark removed, link previews removed |
+| 400 | Bad body, bad `limit`/`offset`/`before`, bad change-feed `wait` or `client`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name, bad emoji form or name, bad or reserved user group handle, bad group members, bad sidebar sections, bad bookmark title or URL, unknown `has:` search modifier, bad profile field or status, unknown field in a profile or status body, bad avatar form |
 | 401 | Missing or invalid token, wrong login |
-| 403 | Channel tags for a non-member; deleting someone else's file or custom emoji; changing user groups without `group_admins`; removing someone else's bookmark without being a channel operator |
-| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message; unknown user group; unknown bookmark; unknown account or no avatar for `GET /v1/profiles/{account}/avatar`; profile writes addressed at another account |
+| 403 | Channel tags for a non-member; deleting someone else's file or custom emoji; changing user groups without `group_admins`; removing someone else's bookmark without being a channel operator; removing link previews from someone else's message |
+| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message; unknown user group; unknown bookmark; unknown account or no avatar for `GET /v1/profiles/{account}/avatar`; profile writes addressed at another account; a link preview image the caller cannot see |
 | 405 | Known route, wrong method |
 | 409 | Too many push subscriptions; custom emoji name taken; account name cannot carry an IRC ticket; 50 pending scheduled messages; scheduled message already sent, canceled, or being sent; user group handle is an account name, a config group, or over 200 groups; 50 bookmarks in one conversation |
 | 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB; scheduled text over 16 KiB or too many lines; bookmark body over 8 KiB; avatar over 2 MiB; profile or status body over 8 KiB |
 | 415 | Custom emoji or avatar upload not multipart, or the image is not PNG/JPEG/GIF/WebP (avatars: PNG/JPEG/WebP) |
-| 429 | Login rate limit |
+| 429 | Login rate limit; too many waiting `GET /v1/changes` polls for one account |
 | 500 | Database error (details only in the service log) |
 | 503 | Session table full |

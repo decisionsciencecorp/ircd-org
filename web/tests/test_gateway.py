@@ -379,6 +379,18 @@ class StaticTests(GatewayTestCase):
         self.assertIn(b"X-Content-Type-Options: nosniff", data)
 
 
+class ApiTimeoutTests(unittest.TestCase):
+    def test_long_polls_outlast_their_wait(self):
+        public = os.path.join(HERE, "..", "public")
+        common = {"public_dir": public, "irc_upstream": "wss://irc.example/"}
+        short = gateway.build_settings(upstream_timeout=2.0, **common)
+        self.assertEqual(gateway.api_read_timeout(short, "/v1/dms"), 6.0)
+        self.assertEqual(gateway.api_read_timeout(short, "/v1/changes"), gateway.LONG_POLL_TIMEOUT)
+        self.assertGreater(gateway.LONG_POLL_TIMEOUT, 25 + 5, "sidecar max wait plus slack")
+        slow = gateway.build_settings(upstream_timeout=20.0, **common)
+        self.assertEqual(gateway.api_read_timeout(slow, "/v1/changes"), 60.0)
+
+
 class ApiTests(GatewayTestCase):
     def test_get_strips_prefix_and_forwards_headers(self):
         r, body = self.get("/api/v1/dms?limit=5", headers={"Authorization": "Bearer t0k", "Connection": "keep-alive"})

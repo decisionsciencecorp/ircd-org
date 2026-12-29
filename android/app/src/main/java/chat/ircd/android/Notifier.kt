@@ -61,7 +61,9 @@ object Notifier {
             .setContentTitle(p.title)
             .setContentText(p.text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(p.text))
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setCategory(
+                if (p.isReminder) NotificationCompat.CATEGORY_REMINDER else NotificationCompat.CATEGORY_MESSAGE,
+            )
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setOnlyAlertOnce(false)

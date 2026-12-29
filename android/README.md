@@ -43,7 +43,10 @@ origin-restricted `addWebMessageListener` bridge:
    distributor wakes the app and the connector decrypts the payload.
    `ChatPushService` shows a native notification with the same title and
    text as the web client's service worker. The message text is included
-   only when the operator set `push_preview = true`.
+   only when the operator set `push_preview = true`. A `reminder` push (one
+   of the user's own reminders came due) is titled "Reminder", gets its own
+   notification per reminder, and a tap opens the linked message (or the
+   app when there is none).
 5. Sign-out runs `push.js`'s usual cleanup: it deletes the subscription at the
    sidecar and unregisters from the distributor.
 

@@ -10,6 +10,7 @@ import { buildRows, formatFull, formatTime, initials, nickHue } from '../core/fo
 import { parseFormatted, parseInlines } from '../core/format_text.js';
 import { casefold } from '../core/irc.js';
 import { keywordSegments } from '../core/notify-prefs.js';
+import { previewsShown } from '../core/previews.js';
 import { tokenize } from '../core/text.js';
 import { h } from './dom.js';
 import { icon } from './icons.js';
@@ -292,6 +293,44 @@ export function quoteCardNode(v, actions = {}) {
   );
 }
 
+/**
+ * Compact link preview cards (core/previews.js view entries) under a
+ * message. Text only via h(); the image is a blob: URL of the sidecar's copy
+ * (`actions.previewImageUrl`), so the linked site is never contacted.
+ */
+export function previewCardsNode(previews, actions = {}) {
+  if (!previews || !previews.length) return null;
+  return h(
+    'div',
+    { class: 'link-previews', dataset: { testid: 'link-previews' } },
+    previews.map((p) => {
+      const url = p.imageId && actions.previewImageUrl ? actions.previewImageUrl(p) : null;
+      const failed = !url && p.imageId && actions.previewImageFailed ? actions.previewImageFailed(p) : false;
+      const image = p.imageId && !failed
+        ? h(
+            'div',
+            { class: url ? 'link-preview-thumb' : 'link-preview-thumb loading', dataset: { testid: url ? 'link-preview-image' : 'link-preview-image-loading' } },
+            url ? h('img', { src: url, alt: '', draggable: 'false', loading: 'lazy' }) : null,
+          )
+        : null;
+      return h(
+        'div',
+        { class: image ? 'link-preview has-image' : 'link-preview', dataset: { testid: 'link-preview', url: p.url } },
+        h(
+          'div',
+          { class: 'link-preview-text' },
+          h('div', { class: 'link-preview-site muted', dataset: { testid: 'link-preview-site' } }, p.siteName || p.host),
+          p.title
+            ? h('a', { class: 'link-preview-title', href: p.url, target: '_blank', rel: 'noopener noreferrer', dataset: { testid: 'link-preview-title' } }, p.title)
+            : null,
+          p.description ? h('div', { class: 'link-preview-desc', dataset: { testid: 'link-preview-description' } }, p.description) : null,
+        ),
+        image,
+      );
+    }),
+  );
+}
+
 /** True when the text of a file message is just its URL (shown as the attachment instead). */
 function textIsFileUrl(msg) {
   return Boolean(msg.fileId && /^https?:\/\/\S+$/.test(msg.text) && msg.text.endsWith(msg.fileId));
@@ -358,6 +397,9 @@ export function messageNode(msg, header, opts) {
     attachment = h('div', { class: 'file-pending muted', dataset: { testid: 'file-pending' } }, 'Loading attachment…');
   }
 
+  // Link previews: hidden while the account has them off (opts.previewsOn false).
+  const previews = kind === 'system' ? null : previewCardsNode(previewsShown(msg, { enabled: opts.previewsOn !== false }), actions);
+
   const qv = kind === 'system' ? null : quoteView(msg, { live: opts.quotesLive !== false, title: opts.convTitle || ((label) => label) });
   const quote = qv ? quoteCardNode(qv, actions) : null;
 
@@ -407,6 +449,28 @@ export function messageNode(msg, header, opts) {
     ? h('div', { class: 'msg-pinned', dataset: { testid: 'pinned-marker' } }, icon('pin', { size: 12 }), ' Pinned')
     : null;
 
+  // A thread reply also sent to the conversation (`+dsc/broadcast`): in the
+  // timeline it says so and links to its thread; in the thread it notes it.
+  const wide = Boolean(msg.replyTo && msg.broadcast);
+  let broadcastNote = null;
+  if (wide && !inThread) {
+    broadcastNote = h(
+      'div',
+      { class: 'msg-broadcast', dataset: { testid: 'broadcast-marker', root: msg.replyTo } },
+      icon('thread', { size: 12 }),
+      ' replied to a thread',
+      opts.threadsOn && actions.openThreadRoot
+        ? h(
+            'button',
+            { type: 'button', class: 'linkish broadcast-root-link', dataset: { testid: 'broadcast-root-link', root: msg.replyTo }, onclick: () => actions.openThreadRoot(msg.replyTo) },
+            'View thread',
+          )
+        : null,
+    );
+  } else if (wide) {
+    broadcastNote = h('div', { class: 'msg-broadcast muted', dataset: { testid: 'broadcast-marker', root: msg.replyTo } }, 'Also sent to the conversation');
+  }
+
   const threadLink =
     !inThread && opts.threadsOn && msg.replyCount > 0 && msg.msgid
       ? h(
@@ -431,6 +495,7 @@ export function messageNode(msg, header, opts) {
     'div',
     { class: 'msg-body' },
     pinned,
+    broadcastNote,
     showHeader
       ? h(
           'div',
@@ -446,6 +511,7 @@ export function messageNode(msg, header, opts) {
     textNode,
     quote,
     attachment,
+    previews,
     !showHeader && state ? state : null,
     reactionsNode(msg, { ...opts, toolsOn: reactOn }),
     threadLink,
@@ -466,6 +532,7 @@ export function messageNode(msg, header, opts) {
         edited: String(msg.edited),
         deleted: String(msg.deleted),
         pinned: String(msg.pinned),
+        broadcast: String(wide),
         replyCount: String(msg.replyCount),
         forward: msg.quoteId && !msg.deleted ? 'true' : 'false',
         highlighted: String(highlighted),

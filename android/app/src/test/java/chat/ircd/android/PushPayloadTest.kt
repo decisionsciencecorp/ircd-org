@@ -87,6 +87,35 @@ class PushPayloadTest {
     }
 
     @Test
+    fun reminderWithAMessage() {
+        val p = parse("""{"v":1,"kind":"reminder","reminder":7,"conv":"#lab","from":"","msgid":"dsc-9","root":"dsc-1","ts":"2026-12-29T15:00:00.412Z"}""")!!
+        assertEquals(true, p.isReminder)
+        assertEquals("Reminder", p.title)
+        assertEquals("About a message in #lab", p.text)
+        assertEquals("each reminder is its own notification", "reminder:7", p.tag)
+        assertEquals(7L, p.reminder)
+        assertEquals("#lab", p.conv)
+        assertEquals("dsc-9", p.msgid)
+        assertEquals("dsc-1", p.root)
+        val g = parse("""{"v":1,"kind":"reminder","reminder":8,"conv":"#gdm-ab12","from":"","msgid":"m1"}""")!!
+        assertEquals("About a message in a group message", g.text)
+    }
+
+    @Test
+    fun standaloneReminder() {
+        val p = parse("""{"v":1,"kind":"reminder","reminder":3,"conv":"","from":"","msgid":"","body":"water the plants"}""")!!
+        assertEquals("Reminder", p.title)
+        assertEquals("water the plants", p.text)
+        assertEquals(null, p.conv)
+        assertEquals(null, p.msgid)
+        assertEquals("reminder:3", p.tag)
+        val bare = parse("""{"v":1,"kind":"reminder","conv":"","from":""}""")!!
+        assertEquals("You asked to be reminded", bare.text)
+        assertEquals("reminder", bare.tag)
+        assertEquals(null, bare.reminder)
+    }
+
+    @Test
     fun badRootIsDropped() {
         val p = parse("""{"v":1,"kind":"reply","conv":"#general","from":"alice","msgid":"m2","root":"a/b"}""")!!
         assertEquals(null, p.root)

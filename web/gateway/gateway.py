@@ -35,6 +35,10 @@ API_PREFIX = "/api"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_UPSTREAM_HEAD = 16 * 1024
 PIPE_CHUNK = 64 * 1024
+# Sidecar long polls (GET /v1/changes waits up to 25 s): their read timeout
+# must outlast the wait even with a short upstream_timeout.
+LONG_POLL_PATHS = ("/v1/changes",)
+LONG_POLL_TIMEOUT = 40.0
 
 HOP_BY_HOP = {
     "connection",
@@ -202,6 +206,14 @@ def build_settings(
         upstream_timeout=upstream_timeout,
         quiet=quiet,
     )
+
+
+def api_read_timeout(settings: "Settings", path: str) -> float:
+    """Socket timeout for one proxied API request (`path` without /api)."""
+    base = settings.upstream_timeout * 3
+    if path in LONG_POLL_PATHS:
+        return max(base, LONG_POLL_TIMEOUT)
+    return base
 
 
 def ws_accept(key: str) -> str:
@@ -436,11 +448,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
         headers["X-Forwarded-Proto"] = "https" if s.tls else self.headers.get("X-Forwarded-Proto", "http")
 
         up = s.api_upstream
+        timeout = api_read_timeout(s, rest)
         try:
             if up.secure:
-                conn = http.client.HTTPSConnection(up.host, up.port, timeout=s.upstream_timeout * 3, context=s.api_ssl)
+                conn = http.client.HTTPSConnection(up.host, up.port, timeout=timeout, context=s.api_ssl)
             else:
-                conn = http.client.HTTPConnection(up.host, up.port, timeout=s.upstream_timeout * 3)
+                conn = http.client.HTTPConnection(up.host, up.port, timeout=timeout)
             conn.request(self.command, target, body=body, headers=headers)
             resp = conn.getresponse()
         except (OSError, http.client.HTTPException) as e:

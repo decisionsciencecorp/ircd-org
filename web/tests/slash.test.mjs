@@ -93,14 +93,14 @@ test('activeSlashQuery: open only while typing the command word', () => {
 
 test('filterCommands: prefix matches first, then substring; findCommand is case-insensitive', () => {
   assert.equal(filterCommands('').length, COMMANDS.length);
-  assert.deepEqual(filterCommands('m').map((c) => c.name), ['me', 'msg', 'mute', 'dm']);
+  assert.deepEqual(filterCommands('m').map((c) => c.name), ['me', 'msg', 'mute', 'dm', 'remind']);
   assert.deepEqual(filterCommands('ve').map((c) => c.name), ['active', 'leave']);
   assert.deepEqual(filterCommands('zzz'), []);
   assert.equal(findCommand('TOPIC').name, 'topic');
   assert.equal(findCommand('bogus'), null);
   assert.equal(completeCommand(findCommand('topic')), '/topic ');
   assert.equal(completeCommand(findCommand('leave')), '/leave');
-  for (const n of ['away', 'active', 'topic', 'invite', 'kick', 'leave', 'dm', 'msg', 'me', 'mute', 'dnd', 'status']) {
+  for (const n of ['away', 'active', 'topic', 'invite', 'kick', 'leave', 'dm', 'msg', 'me', 'mute', 'dnd', 'status', 'remind']) {
     assert.ok(findCommand(n), `${n} is listed`);
   }
 });
@@ -175,7 +175,7 @@ test('palette: "/" opens the full list, typing filters it, Escape closes', () =>
 test('palette: arrows move, Tab/Enter complete the command, args keep going', () => {
   const f = composerFixture();
   f.type('/m');
-  assert.deepEqual(f.names(), ['me', 'msg', 'mute', 'dm']);
+  assert.deepEqual(f.names(), ['me', 'msg', 'mute', 'dm', 'remind']);
   f.key('ArrowDown');
   assert.equal(f.list.byTestid('slash-option')[1].getAttribute('aria-selected'), 'true');
   f.key('Tab');
@@ -187,7 +187,7 @@ test('palette: arrows move, Tab/Enter complete the command, args keep going', ()
   f.type('/m');
   f.key('ArrowUp');
   f.key('Enter');
-  assert.equal(f.input.value, '/dm ', 'ArrowUp wraps to the last match');
+  assert.equal(f.input.value, '/remind ', 'ArrowUp wraps to the last match');
   assert.deepEqual(f.commands, [], 'completing does not run');
   // Enter on a fully typed no-argument command runs it.
   f.type('/leave');
@@ -482,7 +482,7 @@ test('end to end: composer + runSlash never leaks /bogus or a stub as PRIVMSG', 
     onCommand: (p) => runSlash(p, { client: t.client, conversation: t.general() }),
   });
   const n = t.mark();
-  for (const text of ['/bogus hi', '/mute', '/dnd', '/status lunch']) {
+  for (const text of ['/bogus hi', '/mute', '/dnd', '/status lunch', '/remind me x in 5 minutes', '/remind']) {
     f.type(text);
     f.key('Enter');
     assert.equal(f.errorEl.hidden, false, text);
@@ -493,4 +493,26 @@ test('end to end: composer + runSlash never leaks /bogus or a stub as PRIVMSG', 
   f.key('Enter');
   assert.equal(f.errorEl.hidden, true);
   assert.deepEqual(t.since(n), ['PRIVMSG #general :\u0001ACTION waves\u0001']);
+});
+
+test('/remind: parses, needs the sidecar, hands the reminder over, never posts', () => {
+  const t = connected();
+  const now = new Date(2026, 11, 29, 12, 0).getTime();
+  const added = [];
+  const reminders = { isOk: () => true, add: (r) => added.push(r) };
+  const run = (text, extra = {}) => runSlash(parseSlash(text), { client: t.client, conversation: t.general(), reminders, now: () => now, ...extra });
+  const n = t.mark();
+  assert.deepEqual(run('/remind me to call Bob in 20 minutes'), { ok: true });
+  assert.deepEqual(added, [{ text: 'call Bob', at: now + 20 * 60_000 }]);
+  assert.equal(run('/remind me lunch at 13:00').ok, true);
+  assert.equal(added[1].at, new Date(2026, 11, 29, 13, 0).getTime());
+  assert.equal(run('/remind me x tomorrow').ok, true);
+  assert.match(run('/remind').error, /^Usage: \/remind me/);
+  assert.match(run('/remind me in 5 minutes').error, /^Say what/);
+  assert.equal(run('/remind me x in 5 minutes', { reminders: null }).error, SLASH_ERRORS.noSidecar('remind'));
+  assert.equal(run('/remind me x in 5 minutes', { reminders: { isOk: () => false } }).error, SLASH_ERRORS.noSidecar('remind'));
+  assert.equal(added.length, 3);
+  assert.deepEqual(privmsgs(t.since(n)), []);
+  // Works without a conversation open, with the real clock.
+  assert.equal(runSlash(parseSlash('/remind me x in 5 minutes'), { client: t.client, reminders }).ok, true);
 });

@@ -90,9 +90,11 @@ export function historyPlan(have, want) {
  * `sheet`: include the actions the desktop toolbar shows as buttons (react).
  * `link`: offer Copy link (a permalink to the message).
  * `forward`: offer Forward (features.canForward: the sidecar is up and the
- * message was sent).
+ * message was sent). `remind`: offer "Remind me about this" (the sidecar
+ * has reminders and the message was sent). `removePreviews`: offer "Remove
+ * link previews" (the author's message has some).
  */
-export function messageActions({ own = false, where = 'main', pinned = false, threads = true, sheet = false, link = true, forward = false, following = null } = {}) {
+export function messageActions({ own = false, where = 'main', pinned = false, threads = true, sheet = false, link = true, forward = false, following = null, remind = false, removePreviews = false } = {}) {
   const out = [];
   if (sheet) out.push({ id: 'react', label: 'Add reaction', icon: 'smile' });
   if (where === 'main' && threads) out.push({ id: 'reply', label: 'Reply in thread', icon: 'thread' });
@@ -101,9 +103,11 @@ export function messageActions({ own = false, where = 'main', pinned = false, th
   if (own) out.push({ id: 'edit', label: 'Edit message', icon: 'edit' });
   out.push({ id: 'pin', label: pinned ? 'Unpin from conversation' : 'Pin to conversation', icon: 'pin' });
   out.push({ id: 'save', label: 'Save for later', icon: 'bookmark' });
+  if (remind) out.push({ id: 'remind', label: 'Remind me about this', icon: 'clock' });
   if (where === 'main') out.push({ id: 'unread', label: 'Mark unread', icon: 'unread' });
   if (link) out.push({ id: 'copy-link', label: 'Copy link', icon: 'link' });
   if (forward) out.push({ id: 'forward', label: 'Forward', icon: 'forward' });
+  if (own && removePreviews) out.push({ id: 'remove-previews', label: 'Remove link previews', icon: 'close' });
   if (own) out.push({ id: 'delete', label: 'Delete message', icon: 'trash', danger: true });
   return out;
 }
@@ -135,6 +139,10 @@ export function runMessageAction(id, { features, conv, msg, ui = {} }) {
       return ui.forward ? ui.forward() : false;
     case 'follow':
       return ui.follow ? ui.follow() : false;
+    case 'remind':
+      return ui.remind ? ui.remind() : false;
+    case 'remove-previews':
+      return ui.removePreviews ? ui.removePreviews() : false;
     default:
       return false;
   }

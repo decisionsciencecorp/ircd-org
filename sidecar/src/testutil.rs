@@ -116,6 +116,8 @@ impl Fx {
             irc_ticket_ttl_secs: 300,
             scheduled: scheduled.then(|| Arc::new(crate::scheduled::Scheduler::new())),
             groups,
+            changes: Arc::new(crate::changes::Hub::new()),
+            link_previews: true,
         });
         Self {
             _dir: dir,

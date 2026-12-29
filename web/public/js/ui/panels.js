@@ -4,6 +4,7 @@
 import { formatSize } from '../core/files.js';
 import { dayLabel, formatFull, formatTime } from '../core/format.js';
 import { describeSendAt } from '../core/scheduled.js';
+import { reminderLabel, reminderWhen } from '../core/reminders.js';
 import { casefold } from '../core/irc.js';
 import { lineText, nickFromPrefix } from '../core/meta.js';
 import { flattenText } from '../core/multiline.js';
@@ -104,7 +105,90 @@ export function renderActivity(container, list, { now, onJump, onMore, title = c
   );
 }
 
-export function renderSaves(container, list, { now, onJump, onDone, onRemove, onMore, title = convDisplay }) {
+/**
+ * The Reminders section of the Later view (core/reminders.js store), or null
+ * when the sidecar has no reminders. Due first, then pending, then done.
+ */
+export function renderReminders(rem, { now, title = convDisplay, onNew, onOpen, onComplete, onReschedule, onDelete }) {
+  if (!rem || rem.available === false) return null;
+  const items = rem.items || [];
+  const head = h(
+    'div',
+    { class: 'later-section-head' },
+    h('h3', { class: 'later-section-title' }, 'Reminders'),
+    rem.dueCount ? h('span', { class: 'badge reminders-due', dataset: { testid: 'reminders-due-count' } }, String(rem.dueCount)) : null,
+    smallButton('reminder-new', 'New reminder', () => onNew()),
+  );
+  let body;
+  if (!items.length) {
+    if (rem.error) body = h('p', { class: 'list-status error', role: 'alert', dataset: { testid: 'reminders-error' } }, rem.error);
+    else if (!rem.loaded) body = h('p', { class: 'list-status muted', dataset: { testid: 'reminders-loading' } }, 'Loading…');
+    else body = h('p', { class: 'list-status muted', dataset: { testid: 'reminders-empty' } }, 'No reminders. Use "Remind me about this" on a message, or /remind.');
+  } else {
+    body = h('ul', { class: 'view-list', dataset: { testid: 'reminders-list' } });
+    for (const it of items) {
+      const about = it.message ? h('span', { class: 'view-item-title' }, h('strong', {}, it.message.from || 'someone'), ` in ${title(it.conv)}`) : null;
+      const actions = [];
+      if (it.conv && it.msgid) actions.push(smallButton('reminder-open', 'View', () => onOpen(it)));
+      if (it.state !== 'done') actions.push(smallButton('reminder-complete', 'Done', () => onComplete(it), { title: 'Mark as done' }));
+      actions.push(smallButton('reminder-reschedule', it.state === 'done' ? 'Remind again' : 'Reschedule', () => onReschedule(it)));
+      actions.push(
+        h(
+          'button',
+          { type: 'button', class: 'icon-btn', title: 'Delete reminder', 'aria-label': 'Delete reminder', dataset: { testid: 'reminder-delete' }, onclick: () => onDelete(it) },
+          icon('trash', { size: 16 }),
+        ),
+      );
+      body.appendChild(
+        h(
+          'li',
+          { class: `view-item reminder-item state-${it.state}`, dataset: { testid: 'reminder-item', id: String(it.id), state: it.state, msgid: it.msgid || '' } },
+          h('span', { class: 'view-item-icon' }, icon('clock', { size: 18 })),
+          h(
+            'span',
+            { class: 'view-item-main' },
+            about,
+            h('span', { class: 'view-item-text', dataset: { testid: 'reminder-text' } }, reminderLabel(it.text || !it.message ? it : { ...it, message: { ...it.message, from: '' } })),
+            h('span', { class: 'scheduled-when muted', dataset: { testid: 'reminder-when' } }, reminderWhen(it, now)),
+          ),
+          h('span', { class: 'scheduled-actions' }, actions),
+        ),
+      );
+    }
+  }
+  return h('section', { class: 'later-section reminders-section', dataset: { testid: 'reminders-section' } }, head, body);
+}
+
+/**
+ * In-app notices for reminders that came due: the text, View, Done, and
+ * dismiss. `text(it)` is core/reminders.js noticeText.
+ */
+export function renderReminderNotices(box, notices, { text, onOpen, onDone, onDismiss }) {
+  box.replaceChildren(
+    ...notices.map((it) =>
+      h(
+        'div',
+        { class: 'reminder-notice', role: 'status', dataset: { testid: 'reminder-notice', id: String(it.id) } },
+        h('span', { class: 'reminder-notice-icon', 'aria-hidden': 'true' }, icon('clock', { size: 16 })),
+        h('span', { class: 'reminder-notice-text', dataset: { testid: 'reminder-notice-text' } }, text(it)),
+        smallButton('reminder-notice-open', 'View', () => onOpen(it)),
+        smallButton('reminder-notice-done', 'Done', () => onDone(it), { title: 'Mark as done' }),
+        h(
+          'button',
+          { type: 'button', class: 'icon-btn', title: 'Dismiss', 'aria-label': 'Dismiss', dataset: { testid: 'reminder-notice-dismiss' }, onclick: () => onDismiss(it) },
+          icon('close', { size: 14 }),
+        ),
+      ),
+    ),
+  );
+  box.hidden = notices.length === 0;
+}
+
+/**
+ * The Later view: saved messages, after the Reminders section when
+ * `reminders` (renderReminders' node) is given.
+ */
+export function renderSaves(container, list, { now, onJump, onDone, onRemove, onMore, title = convDisplay, reminders = null }) {
   const ul = h('ul', { class: 'view-list', dataset: { testid: 'saves-list' } });
   for (const it of list.items) {
     const m = it.message || {};
@@ -140,6 +224,8 @@ export function renderSaves(container, list, { now, onJump, onDone, onRemove, on
     );
   }
   container.replaceChildren(
+    reminders || '',
+    reminders ? h('h3', { class: 'later-section-title later-saved-title' }, 'Saved') : '',
     status(list, { empty: 'Nothing saved. Use "Save for later" on a message.', testid: 'saves' }) || '',
     ul,
     moreButton(list, 'saves-more', onMore) || '',

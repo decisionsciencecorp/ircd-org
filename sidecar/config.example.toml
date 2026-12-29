@@ -100,6 +100,19 @@ max_upload_bytes = 20971520
 # @everyone to a channel with at least this many members. 0 turns it off.
 # broadcast_confirm_threshold = 20
 
+# Link previews: for links in new messages (up to three per message, not
+# inside code), the sidecar fetches the page title, description, and image
+# and serves the image itself, so browsers never contact the linked site.
+# Only public addresses on ports 80/443 are fetched (resolved and pinned),
+# with at most 3 redirects, a 5 s timeout, 512 KiB of HTML, and 2 MiB images.
+# Each person can turn previews off for themselves in the web client.
+# Tables go after the plain keys above.
+#
+# [link_previews]
+# enabled = true
+# Testing only: also fetch loopback/private addresses on any port.
+# allow_private = false
+
 # User groups (optional, repeatable). "@oncall" in a message notifies each
 # member who can see the conversation. Handles use A-Z a-z 0-9 _ - (1-32)
 # and may not be channel, everyone, or here. Config groups are read-only

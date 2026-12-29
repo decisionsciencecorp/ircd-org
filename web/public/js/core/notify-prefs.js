@@ -113,14 +113,18 @@ export const ALERT_KINDS = Object.freeze(['mention', 'reply', 'dm', 'message']);
  * 4. `message`: a top-level message in a channel or group DM whose
  *    effective level is `all`.
  *
+ * A reply also sent to the conversation (`broadcast`, "Also send to
+ * #channel") counts as top-level for 3 and 4, still once per person.
+ *
  * Anything else (a reply in a thread they do not follow, in particular) is
  * quiet. `dm` is true only for 1:1 DMs (group DMs are channels here).
  */
-export function alertKind({ dm = false, reply = false, mention = false, follows = false, notifyThreads = true, level = LEVEL_MENTIONS } = {}) {
+export function alertKind({ dm = false, reply = false, broadcast = false, mention = false, follows = false, notifyThreads = true, level = LEVEL_MENTIONS } = {}) {
   if (mention) return 'mention';
   if (reply && follows && notifyThreads) return 'reply';
-  if (dm) return !reply || follows ? 'dm' : null;
-  return !reply && level === LEVEL_ALL ? 'message' : null;
+  const top = !reply || broadcast;
+  if (dm) return top || follows ? 'dm' : null;
+  return top && level === LEVEL_ALL ? 'message' : null;
 }
 
 /**
@@ -133,6 +137,7 @@ export function alertKind({ dm = false, reply = false, mention = false, follows 
 export function alertFor({
   dm = false,
   reply = false,
+  broadcast = false,
   mention = false,
   follows = false,
   notifyThreads = true,
@@ -141,7 +146,7 @@ export function alertFor({
   dnd = false,
   desktopMode = 'all',
 } = {}) {
-  const kind = alertKind({ dm, reply, mention, follows, notifyThreads, level });
+  const kind = alertKind({ dm, reply, broadcast, mention, follows, notifyThreads, level });
   if (!kind) return null;
   if (dnd || desktopMode === 'none') return null;
   if (mute && mute.muted && !(mute.muteMentions && kind === 'mention')) return null;
