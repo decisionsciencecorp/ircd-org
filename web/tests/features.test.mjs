@@ -1073,3 +1073,240 @@ test('a notification click opens its conversation by label', async () => {
   assert.equal(features.openConversation(''), false);
   assert.equal(features.openConversation('@bad nick!'), false);
 });
+
+// ---------------------------------------------------------------- group DMs
+
+const GDM = '#gdm-0000000000aa';
+const joinGdm = (t, conv = GDM, others = ['bob', 'carol']) =>
+  t.recv(
+    `@account=alice :alice!alice@dsc.local JOIN ${conv}`,
+    `:srv 353 alice @ ${conv} :@alice ${others.join(' ')}`,
+    `:srv 366 alice ${conv} :End of /NAMES list.`,
+  );
+
+test('group DMs: rejoined from /v1/group-dms on sign-in and labelled, never by #gdm-', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.addGroupDm({ conv: GDM, members: ['alice', 'bob', 'carol'] });
+      sc.on('GET', '/v1/unread', () => ({ conversations: [{ conv: GDM, unread: 4, mentions: 1, last_read: null }] }));
+    },
+  });
+  const { s, state, features, sc } = t;
+  assert.ok(s.sent.includes(`JOIN ${GDM}`), 'JOINs each listed group DM');
+  assert.ok(state.side.groupDms.has(GDM));
+  await joinGdm(t);
+  const conv = t.conv(GDM);
+  assert.deepEqual(features.groupDmList(), [conv]);
+  const info = features.groupDmInfo(conv);
+  assert.deepEqual(info, { label: 'bob, carol', people: ['bob', 'carol'], count: 3, named: false });
+  assert.equal(features.title(conv), 'bob, carol');
+  assert.doesNotMatch(features.title(GDM), /#gdm/);
+  // A plain IRC +i channel underneath.
+  await t.recv(`:srv 324 alice ${GDM} +int`);
+  assert.ok(conv.modes.has('i'));
+
+  // Unread counts land on the group DM (badges in the sidebar read from it).
+  await features._debug.refreshUnread();
+  assert.equal(conv.unread, 4);
+  assert.equal(conv.mentions, 1);
+
+  // Its membership comes from /v1/group-dms (GET /v1/channels hides it).
+  assert.equal(await features._debug.waitMember(GDM), true);
+  t.client.setActive(GDM);
+  await settle(t.clock, READ_DELAY_MS + 100);
+  assert.ok(sc.callsTo('POST', '/v1/read').some((c) => c.body.conv === GDM));
+});
+
+test('group DMs: one person opens a 1:1 DM; two or more create, JOIN +i, and INVITE at once', async () => {
+  const t = await boot();
+  const { s, sc, features, state } = t;
+
+  assert.deepEqual(await features.startConversation([]), { ok: false, error: 'Pick someone to message.' });
+  assert.deepEqual(await features.startConversation(['alice']), { ok: false, error: 'Pick someone to message.' }, 'yourself is ignored');
+  const many = Array.from({ length: 9 }, (_, i) => `p${i}`);
+  assert.match((await features.startConversation(many)).error, /up to 8/);
+
+  // One person: the existing 1:1 DM, no sidecar call.
+  assert.deepEqual(await features.startConversation(['@Bob', 'alice']), { ok: true, name: 'Bob', group: false });
+  assert.equal(t.conv('bob').type, 'dm');
+  assert.equal(state.activeKey, 'bob');
+  assert.equal(sc.callsTo('POST', '/v1/group-dms').length, 0);
+
+  // Two people: POST (without yourself), JOIN with +i, INVITE each.
+  const from = s.sent.length;
+  const res = await features.startConversation(['bob', 'carol', 'bob']);
+  assert.equal(res.ok, true);
+  assert.equal(res.group, true);
+  assert.match(res.name, /^#gdm-[0-9a-f]{12}$/);
+  assert.deepEqual(sc.callsTo('POST', '/v1/group-dms')[0].body, { members: ['bob', 'carol'] });
+  assert.deepEqual(sent(s, from), [`JOIN ${res.name}`, `INVITE bob ${res.name}`, `INVITE carol ${res.name}`]);
+  assert.equal(features.title(res.name), 'bob, carol', 'labelled from the metadata before the JOIN lands');
+
+  const at = s.sent.length;
+  await t.recv(`@account=alice :alice!alice@dsc.local JOIN ${res.name}`);
+  assert.ok(sent(s, at).includes(`MODE ${res.name} +i`), 'made private once joined');
+  assert.equal(state.activeKey, res.name);
+  assert.equal(features.title(t.conv(res.name)), 'bob, carol');
+
+  // Same people again: the same group DM, focused; only people not in it are invited.
+  await t.recv(`@account=bob :bob!bob@dsc.local JOIN ${res.name}`);
+  t.client.setActive('#general');
+  const again = s.sent.length;
+  const res2 = await features.startConversation(['carol', 'bob']);
+  assert.equal(res2.name, res.name);
+  assert.equal(state.activeKey, res.name);
+  assert.deepEqual(sent(s, again), [`INVITE carol ${res.name}`]);
+
+  // A sidecar refusal shows its reason.
+  const bad = await features.startConversation(['bob', 'zed']);
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /unknown account/);
+
+  // A named group DM is always new.
+  const named = await features.startConversation(['bob', 'carol'], { displayName: 'Launch crew' });
+  assert.notEqual(named.name, res.name);
+  assert.equal(features.title(named.name), 'Launch crew');
+});
+
+test('group DMs: need the sidecar to create, and say so when it is down', async () => {
+  const t = await boot();
+  t.sc.on('POST', '/v1/group-dms', () => ({ status: 503, body: { error: 'busy' } }));
+  const r = await t.features.startConversation(['bob', 'carol']);
+  assert.equal(r.ok, false);
+  assert.match(r.error, /history service had a problem/);
+  assert.equal(t.state.side.status, 'down');
+  assert.deepEqual(await t.features.startConversation(['bob', 'carol']), { ok: false, error: NOTICES.needsApi });
+  // One person still works without the sidecar.
+  assert.equal((await t.features.startConversation(['carol'])).ok, true);
+});
+
+test('group DMs: rename, clear back to names, and pick up renames by others', async () => {
+  const t = await boot({ setup: (sc) => sc.addGroupDm({ conv: GDM, members: ['alice', 'bob', 'carol'] }) });
+  const { features, sc } = t;
+  await joinGdm(t);
+  assert.deepEqual(await features.renameGroupDm(GDM, '  Launch crew '), { ok: true });
+  assert.deepEqual(sc.callsTo('PATCH', '/v1/group-dms/.+')[0].body, { display_name: 'Launch crew' });
+  assert.equal(features.title(GDM), 'Launch crew');
+  assert.equal(features.groupDmInfo(GDM).named, true);
+
+  const long = await features.renameGroupDm(GDM, 'x'.repeat(81));
+  assert.equal(long.ok, false);
+  assert.equal(features.title(GDM), 'Launch crew');
+  assert.equal(t.state.side.status, 'ok', 'a 400 does not mark the sidecar down');
+
+  assert.deepEqual(await features.renameGroupDm(GDM, ''), { ok: true });
+  assert.equal(features.title(GDM), 'bob, carol');
+  assert.equal((await features.renameGroupDm('#general', 'x')).ok, false);
+
+  // Someone else renames it: the next poll shows the new name.
+  sc.groupDms[0].display_name = 'Ops';
+  await settle(t.clock, UNREAD_POLL_MS + 100, 1000);
+  assert.equal(features.title(GDM), 'Ops');
+});
+
+test('group DMs: add people invites them; members joined later count in the label', async () => {
+  const t = await boot({ setup: (sc) => sc.addGroupDm({ conv: GDM, members: ['alice', 'bob', 'carol'] }) });
+  const { features, s } = t;
+  assert.equal(features.addToGroupDm(GDM, ['dave']), 0, 'not joined yet');
+  await joinGdm(t, GDM, ['bob']);
+  const from = s.sent.length;
+  assert.equal(features.addToGroupDm(GDM, ['@dave', 'bob', 'alice', '']), 1, 'skips yourself and people already in');
+  assert.deepEqual(sent(s, from), [`INVITE dave ${GDM}`]);
+  assert.equal(features.addToGroupDm('#general', ['dave']), 0, 'only group DMs');
+  await t.recv(`@account=dave :dave!dave@dsc.local JOIN ${GDM}`);
+  assert.equal(features.title(GDM), 'bob, carol, dave');
+  assert.equal(features.groupDmInfo(GDM).count, 4);
+
+  // Not an op on the +i channel: the error never shows the raw channel name.
+  await t.recv(`:srv 482 alice ${GDM} :You're not channel operator`);
+  const toast = t.state.toasts.at(-1).text;
+  assert.match(toast, /this group message/);
+  assert.doesNotMatch(toast, /#gdm/);
+});
+
+test('group DMs: leaving PARTs and removes it from the sidebar', async () => {
+  const t = await boot({ setup: (sc) => sc.addGroupDm({ conv: GDM, members: ['alice', 'bob', 'carol'] }) });
+  const { features, s, state } = t;
+  await joinGdm(t);
+  t.client.setActive(GDM);
+  t.client.leave(GDM);
+  assert.equal(s.last(), `PART ${GDM}`);
+  await t.recv(`:alice!alice@dsc.local PART ${GDM}`);
+  assert.equal(t.conv(GDM), null);
+  assert.deepEqual(features.groupDmList(), []);
+  assert.equal(state.side.groupDms.has(GDM), false);
+  assert.notEqual(state.activeKey, GDM);
+  assert.equal(t.features.title(GDM), 'Group message');
+});
+
+test('group DMs: an INVITE joins without an accept step and loads the label', async () => {
+  const t = await boot();
+  const { sc, s, state, features } = t;
+  sc.addGroupDm({ conv: GDM, members: ['alice', 'bob', 'carol'], display_name: 'Launch crew', joined: ['bob', 'carol'] });
+  await t.recv(`:bob!bob@dsc.local INVITE alice :${GDM}`);
+  assert.equal(s.last(), `JOIN ${GDM}`);
+  assert.deepEqual(state.invites, []);
+  assert.equal(features.title(GDM), 'Group message', 'no metadata yet: never the raw name');
+  sc.groupDms[0].joined.add('alice'); // the sidecar ingests the JOIN
+  await joinGdm(t);
+  await settle(t.clock, 2000);
+  assert.equal(features.title(GDM), 'Launch crew');
+  assert.notEqual(state.activeKey, GDM, 'joining quietly does not steal focus');
+  // Other invites still ask first.
+  await t.recv(':bob!bob@dsc.local INVITE alice :#secret');
+  assert.equal(state.invites.length, 1);
+});
+
+test('group DMs: Activity, Later, search, and jump name them by label', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.addGroupDm({ conv: GDM, members: ['alice', 'bob', 'carol'], display_name: 'Launch crew' });
+      sc.on('GET', '/v1/activity', () => ({
+        items: [{ id: 1, kind: 'mention', conv: GDM, msgid: 'dsc9', actor: 'bob', read: false, ts: '2026-12-28T11:00:00.000Z' }],
+        unread: 1,
+        has_more: false,
+      }));
+      sc.on('GET', '/v1/search', () => ({ results: [{ conv: GDM, message: apiMsg('dsc9', 'bob', 'hi', { target: GDM }) }], has_more: false }));
+      sc.on('GET', '/v1/saves', () => ({ saves: [{ id: 1, conv: GDM, done: false, message: apiMsg('dsc9', 'bob', 'hi', { target: GDM }) }], has_more: false }));
+    },
+  });
+  const { features, state } = t;
+  await features.loadActivity();
+  await features.search('hi');
+  await features.loadSaves();
+  for (const label of [state.side.activity.items[0].conv, state.side.search.results[0].conv, state.side.saves.items[0].conv]) {
+    assert.equal(features.title(label), 'Launch crew');
+  }
+  assert.equal(features.title('@bob'), 'bob');
+  assert.equal(features.title('#general'), '#general');
+  assert.equal(features.title('#gdm-00000000ffff'), 'Group message');
+  assert.equal(features.title(''), '');
+  assert.equal(features.title('x'), 'x');
+
+  // Jumping to a group DM you are not in names it by label too.
+  t.client.leave(GDM);
+  assert.equal(await features.jumpTo(GDM, 'dsc9'), false);
+  const toast = state.toasts.at(-1).text;
+  assert.equal(toast, 'You are not in Launch crew.');
+});
+
+test('group DMs: a sidecar without group-DM routes still signs in; a failing metadata fetch is quiet', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.on('GET', '/v1/group-dms', () => ({ status: 404, body: { error: 'not found' } }));
+      sc.on('GET', '/v1/group-dms/([^/]+)', () => ({ status: 404, body: { error: 'not found' } }));
+    },
+  });
+  assert.equal(t.state.side.status, 'ok');
+  assert.equal(t.state.side.groupDms.size, 0);
+  // Invited anyway: joined, labelled generically, and the 404 does not mark the sidecar down.
+  await t.recv(`:bob!bob@dsc.local INVITE alice :${GDM}`);
+  await joinGdm(t);
+  await settle(t.clock, 6000, 100);
+  assert.equal(t.features.title(GDM), 'bob, carol', 'falls back to who is joined');
+  assert.equal(t.state.side.status, 'ok');
+  // Membership is never confirmed (the retries run out on the fake clock).
+  const member = t.features._debug.waitMember(GDM);
+  await settle(t.clock, 6000, 100);
+  assert.equal(await member, false);
+});

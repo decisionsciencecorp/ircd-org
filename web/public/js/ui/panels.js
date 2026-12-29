@@ -44,16 +44,17 @@ function moreButton(list, testid, onMore) {
 }
 
 const ACTIVITY_TEXT = {
-  mention: (it) => [`${it.actor} mentioned you in `, h('strong', {}, convDisplay(it.conv))],
-  reply: (it) => [`${it.actor} replied in a thread in `, h('strong', {}, convDisplay(it.conv))],
-  reaction: (it) => [`${it.actor} reacted `, h('span', { class: 'activity-emoji' }, it.reaction || ''), ' to your message in ', h('strong', {}, convDisplay(it.conv))],
+  mention: (it, title) => [`${it.actor} mentioned you in `, h('strong', {}, title(it.conv))],
+  reply: (it, title) => [`${it.actor} replied in a thread in `, h('strong', {}, title(it.conv))],
+  reaction: (it, title) => [`${it.actor} reacted `, h('span', { class: 'activity-emoji' }, it.reaction || ''), ' to your message in ', h('strong', {}, title(it.conv))],
 };
 const ACTIVITY_ICON = { mention: 'at', reply: 'thread', reaction: 'smile' };
 
-export function renderActivity(container, list, { now, onJump, onMore }) {
+// `title(label)` names a conversation (group DMs by their label, never `#gdm-…`).
+export function renderActivity(container, list, { now, onJump, onMore, title = convDisplay }) {
   const ul = h('ul', { class: 'view-list', dataset: { testid: 'activity-list' } });
   for (const it of list.items) {
-    const text = (ACTIVITY_TEXT[it.kind] || ACTIVITY_TEXT.mention)(it);
+    const text = (ACTIVITY_TEXT[it.kind] || ACTIVITY_TEXT.mention)(it, title);
     ul.appendChild(
       h(
         'li',
@@ -85,7 +86,7 @@ export function renderActivity(container, list, { now, onJump, onMore }) {
   );
 }
 
-export function renderSaves(container, list, { now, onJump, onDone, onRemove, onMore }) {
+export function renderSaves(container, list, { now, onJump, onDone, onRemove, onMore, title = convDisplay }) {
   const ul = h('ul', { class: 'view-list', dataset: { testid: 'saves-list' } });
   for (const it of list.items) {
     const m = it.message || {};
@@ -107,7 +108,7 @@ export function renderSaves(container, list, { now, onJump, onDone, onRemove, on
         h(
           'span',
           { class: 'view-item-main' },
-          h('span', { class: 'view-item-title' }, h('strong', {}, author(m)), ` in ${convDisplay(it.conv)}`),
+          h('span', { class: 'view-item-title' }, h('strong', {}, author(m)), ` in ${title(it.conv)}`),
           h('span', { class: 'view-item-text', dataset: { testid: 'save-text' } }, preview(m)),
         ),
         when(m.ts || it.ts, now),
@@ -136,7 +137,7 @@ export function highlighted(text, terms) {
   return span;
 }
 
-export function renderSearch(container, search, { now, terms, onJump, onMore }) {
+export function renderSearch(container, search, { now, terms, onJump, onMore, title = convDisplay }) {
   const ul = h('ul', { class: 'view-list', dataset: { testid: 'search-results' } });
   for (const r of search.results) {
     const m = r.message || {};
@@ -160,7 +161,7 @@ export function renderSearch(container, search, { now, terms, onJump, onMore }) 
               { class: 'view-item-title' },
               h('strong', { dataset: { testid: 'search-result-author' } }, author(m)),
               ' in ',
-              h('span', { dataset: { testid: 'search-result-conv' } }, convDisplay(r.conv)),
+              h('span', { dataset: { testid: 'search-result-conv' } }, title(r.conv)),
               m.reply_to ? h('span', { class: 'muted' }, ' (thread reply)') : null,
             ),
             highlighted(preview(m), terms),

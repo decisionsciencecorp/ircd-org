@@ -58,15 +58,21 @@ pub struct Fx {
 
 impl Fx {
     pub fn new() -> Self {
-        Self::build(None)
+        Self::build(ACCOUNTS, None)
     }
 
     /// Like [`Fx::new`], with Web Push configured.
     pub fn with_push(push: Arc<crate::push::Push>) -> Self {
-        Self::build(Some(push))
+        Self::build(ACCOUNTS, Some(push))
     }
 
-    fn build(push: Option<Arc<crate::push::Push>>) -> Self {
+    /// Like [`Fx::new`], with a different accounts file (passwords must be
+    /// `<name>-pw` for [`Fx::login`]).
+    pub fn with_accounts(accounts: &str) -> Self {
+        Self::build(accounts, None)
+    }
+
+    fn build(accounts: &str, push: Option<Arc<crate::push::Push>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let conn = store::open(&dir.path().join("db").join("h.sqlite3")).unwrap();
         let files_dir = dir.path().join("db").join("files");
@@ -74,7 +80,7 @@ impl Fx {
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             sessions: Sessions::new(Duration::from_secs(60)),
-            accounts: Accounts::from_toml(ACCOUNTS).unwrap(),
+            accounts: Accounts::from_toml(accounts).unwrap(),
             cors_origin: None,
             files_dir,
             max_upload_bytes: TEST_MAX_UPLOAD,

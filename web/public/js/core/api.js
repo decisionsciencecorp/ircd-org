@@ -293,6 +293,27 @@ export function createApi({
     unsave: (msgid) => request('DELETE', `/v1/saves/${seg(msgid)}`),
     saves: ({ before, limit } = {}) => get('/v1/saves', { before, limit }),
 
+    // ---------------------------------------------------------------- group DMs
+    /** {group_dms: [...]}: the caller's visible group DMs. */
+    groupDms: () => get('/v1/group-dms'),
+    /** One group DM by channel name (`#gdm-...`). */
+    groupDm: (conv) => get(`/v1/group-dms/${seg(conv)}`),
+    /**
+     * Create (201) or reuse (200, unnamed with the same members) a group DM.
+     * `members` are the other accounts; the caller is always included.
+     */
+    createGroupDm(members, displayName) {
+      const json = { members: [...(members || [])] };
+      const name = String(displayName ?? '').trim();
+      if (name) json.display_name = name;
+      return request('POST', '/v1/group-dms', { json });
+    },
+    /** Rename; '' or null clears back to the participant list. */
+    renameGroupDm: (conv, displayName) =>
+      request('PATCH', `/v1/group-dms/${seg(conv)}`, {
+        json: { display_name: displayName === null || displayName === undefined ? null : String(displayName).trim() },
+      }),
+
     // ---------------------------------------------------------------- Web Push
     /** {public_key}; 404 when the sidecar has no [push]. */
     pushVapidKey: () => get('/v1/push/vapid-public-key'),

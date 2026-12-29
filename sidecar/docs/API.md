@@ -14,7 +14,7 @@ JSON over HTTP/1.1. Every response body is JSON. Errors look like:
 - CORS headers are sent only when `cors_origin` is set, and only for a request
   whose `Origin` matches it exactly. Preflight (`OPTIONS` with
   `Access-Control-Request-Method`) is answered with `204`. Allowed methods are
-  `GET, POST, PUT, DELETE`; allowed headers are `authorization, content-type`.
+  `GET, POST, PUT, PATCH, DELETE`; allowed headers are `authorization, content-type`.
   Responses to the allowed origin also carry
   `Access-Control-Expose-Headers: content-disposition` (for file downloads).
 
@@ -216,11 +216,17 @@ Configured account names, sorted case-insensitively.
 
 ### `GET /v1/channels`
 
-Channels the caller is currently a member of, lowercased and sorted.
+Channels the caller is currently a member of, lowercased and sorted. Always
+a plain list of names.
 
 ```json
 {"channels": ["#general", "#lab"]}
 ```
+
+Channels whose name starts with `#gdm-` (any case) are left out: they are
+group DMs, listed by [`GET /v1/group-dms`](#group-dms). They are still
+ordinary channels everywhere else (`/v1/messages`, unread, search, pins, ...)
+for their current members.
 
 ### `GET /v1/messages?conv=<conv>&before=<msgid>&limit=N&top_level=1`
 
@@ -543,6 +549,86 @@ The caller's saves, most recently saved first. `before` is a save `id`
 }
 ```
 
+## Group DMs
+
+A group DM is a private (`+i`) dsc-ircd channel named `#gdm-<id>` (`<id>` is
+12 lowercase hex characters). The sidecar stores only its metadata: an
+optional display name, the intended members, and who created it. It never
+creates, joins, or invites on IRC; the client does that after
+`POST /v1/group-dms` returns the channel name.
+
+Access follows channel membership from the event log, like every other
+channel read: `JOIN` grants, `PART` and `KICK` revoke. A group DM the
+caller cannot see answers `404`, the same as any invisible conversation.
+So the creator can use a new group DM before joining it, the creator also
+sees it while **nobody** is joined to the channel yet.
+
+### Group DM object
+
+```json
+{
+  "conv": "#gdm-3f9c0a1b2d4e",
+  "display_name": null,
+  "members": ["alice", "bob", "carol"],
+  "created_by": "alice",
+  "created_at": "2026-12-28T15:04:05.123Z",
+  "last_ts": "2026-12-28T15:09:41.002Z"
+}
+```
+
+- `display_name`: custom name (1–80 characters), or `null`, in which case
+  clients show the participant list.
+- `members`: the intended members, creator included, configured spelling,
+  sorted case-insensitively. This is the set given at creation; who is
+  joined right now is IRC state (`NAMES`).
+- `last_ts`: `ts` of the newest non-deleted message in the channel, or
+  `null`.
+
+### `POST /v1/group-dms`
+
+```json
+{"members": ["bob", "carol"], "display_name": "Launch crew"}
+```
+
+`members` lists 2 to 8 **other** accounts; the caller is always added.
+Names compare ASCII case-insensitively and must be configured accounts.
+`display_name` is optional (trimmed; empty means none).
+
+If `display_name` is absent or empty and an **unnamed** group DM with exactly
+the same member set already exists and is visible to the caller, that one is
+returned with `200` instead of creating another. Otherwise a new one is made:
+`201` with the group DM object.
+
+`400` for a missing or non-list `members`, fewer than 2 or more than 8 other
+members, a duplicate, an unknown account, the caller listed in `members`, or
+a `display_name` over 80 characters or with control characters.
+
+### `GET /v1/group-dms`
+
+The caller's visible group DMs, most recently active (or created) first.
+
+```json
+{"group_dms": [ { ...group DM... } ]}
+```
+
+### `GET /v1/group-dms/{conv}`
+
+One group DM (`conv` is the channel name, URL-encoded: `%23gdm-...`, any
+case). `404` if it does not exist, is not a `#gdm-` name, or the caller
+cannot see it.
+
+### `PATCH /v1/group-dms/{conv}`
+
+```json
+{"display_name": "Launch crew"}
+```
+
+Any member who can see the group DM may rename it. `display_name` is
+trimmed; `""` or `null` clears it back to the participant-list default.
+`200` with the updated object. `400` for a missing `display_name`, a value
+that is not a string or `null`, or one over 80 characters; `404` as for
+`GET`.
+
 ## Web Push
 
 Optional: only with a `[push]` section in the config. Without it every
@@ -639,13 +725,13 @@ The caller's subscriptions, oldest first. Keys are never returned.
 
 | Code | When |
 |---|---|
-| 200 | OK |
-| 201 | File uploaded, push subscription saved |
+| 200 | OK (also: an existing unnamed group DM reused) |
+| 201 | File uploaded, push subscription saved, group DM created |
 | 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete, push unsubscribe |
-| 400 | Bad body, bad `limit`/`offset`/`before`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload |
+| 400 | Bad body, bad `limit`/`offset`/`before`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name |
 | 401 | Missing or invalid token, wrong login |
 | 403 | Channel tags for a non-member; deleting someone else's file |
-| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; unknown push subscription |
+| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; unknown push subscription; unknown or invisible group DM |
 | 405 | Known route, wrong method |
 | 409 | Too many push subscriptions |
 | 413 | Upload over `max_upload_bytes` |

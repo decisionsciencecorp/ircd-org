@@ -4,8 +4,8 @@ A history sidecar for [dsc-ircd](https://github.com/decisionsciencecorp/ircd). I
 daemon, reads dsc-ircd's local event log, and serves what an org-chat client
 needs beyond plain IRC over a small authenticated JSON API: direct-message
 history, thread replies, reactions, unread markers, an activity feed,
-full-text search, file uploads, message edits and deletes, pins, and saved
-messages.
+full-text search, file uploads, message edits and deletes, pins, saved
+messages, and group-DM metadata.
 
 It is not an IRCd plugin and does not link against the ircd crate. The only
 interface is the event log file (`docs/EVENT-LOG.md` on the ircd `org-chat`
@@ -107,8 +107,8 @@ read at startup; restart the sidecar after changing accounts.
   the message text. Endpoints must be `https://` on public hosts; redirects
   are not followed; endpoint URLs are never logged.
 - A DM is visible only to its two accounts. Channel messages, tags, threads,
-  search hits, files, pins, saves, and activity are visible only to current
-  members. Search applies visibility inside the SQL query.
+  search hits, files, pins, saves, activity, and group-DM metadata are
+  visible only to current members. Search applies visibility inside the SQL query.
 
 ### Event log rotation
 
@@ -149,9 +149,28 @@ DELETE /v1/pins/{msgid}
 GET    /v1/saves?before=<id>&limit=N
 PUT    /v1/saves/{msgid}                {"done"?}
 DELETE /v1/saves/{msgid}
+GET    /v1/group-dms
+POST   /v1/group-dms                    {"members":[2-8 others],"display_name"?}
+GET    /v1/group-dms/{conv}
+PATCH  /v1/group-dms/{conv}             {"display_name": "..." | "" | null}
 ```
 
 `conv` is `#channel` or `@peer` (the caller's DM with `peer`).
+
+### Group DMs
+
+A group DM is an ordinary private (`+i`) dsc-ircd channel named
+`#gdm-<id>`. `POST /v1/group-dms` picks the name and stores the metadata
+(display name up to 80 characters, intended members, creator); the client
+creates the channel, JOINs, and INVITEs. The sidecar never creates IRC
+channels. Asking again for the same member set returns the existing unnamed
+group DM instead of a second one. Access follows event-log membership
+(`JOIN` grants, `PART`/`KICK` revoke; non-members get `404`), with the
+creator also allowed in while nobody has joined yet.
+
+`GET /v1/channels` stays a plain list of channel names and **hides every
+channel whose name starts with `#gdm-`** (any case); group DMs are listed by
+`GET /v1/group-dms` instead.
 
 ## Testing
 

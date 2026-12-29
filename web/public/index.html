@@ -120,6 +120,7 @@
           </div>
           <div class="conv-actions">
             <button id="header-search" class="icon-btn narrow-only" data-testid="header-search" title="Search" aria-label="Search" data-icon="search" hidden></button>
+            <button id="rename-button" class="btn btn-small wide-only" data-testid="rename-button" hidden>Rename</button>
             <button id="invite-button" class="btn btn-small wide-only" data-testid="invite-button" hidden>Invite</button>
             <button id="leave-channel" class="btn btn-small wide-only" data-testid="leave-channel" hidden>Leave</button>
             <button id="member-count" class="btn btn-small member-count" data-testid="member-count" aria-expanded="false" hidden>
@@ -221,9 +222,11 @@
   <dialog id="invite-dialog" class="dialog" data-testid="invite-dialog">
     <form id="invite-form" class="dialog-body">
       <header class="dialog-head"><h2 id="invite-title">Invite</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
-      <label for="invite-nick">Nickname</label>
+      <label id="invite-label" for="invite-nick">Nickname</label>
       <input id="invite-nick" data-testid="invite-nick" maxlength="50" autocapitalize="none" spellcheck="false" required>
-      <footer class="dialog-foot"><button type="submit" class="btn btn-primary" data-testid="invite-submit">Invite</button></footer>
+      <p id="invite-error" class="login-error" data-testid="invite-error" role="alert" hidden></p>
+      <ul id="invite-people" class="people-list" data-testid="invite-people" hidden></ul>
+      <footer class="dialog-foot"><button id="invite-submit" type="submit" class="btn btn-primary" data-testid="invite-submit">Invite</button></footer>
     </form>
   </dialog>
 
@@ -231,10 +234,26 @@
     <form id="dm-form" class="dialog-body">
       <header class="dialog-head"><h2>New message</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
       <label for="dm-nick">To</label>
-      <input id="dm-nick" data-testid="dm-nick" maxlength="50" autocapitalize="none" spellcheck="false" placeholder="nickname" required>
+      <ul id="dm-selected" class="chip-list" data-testid="dm-selected" aria-label="People in this message" hidden></ul>
+      <input id="dm-nick" data-testid="dm-nick" maxlength="50" autocapitalize="none" spellcheck="false" placeholder="nickname">
+      <p class="muted dialog-hint" id="dm-hint">Pick one person for a direct message, or up to 8 for a group message.</p>
+      <div id="dm-group" data-testid="dm-group" hidden>
+        <label for="dm-group-name">Name (optional)</label>
+        <input id="dm-group-name" data-testid="dm-group-name" maxlength="80" placeholder="Leave empty to use everyone's names">
+      </div>
       <p id="dm-error" class="login-error" data-testid="dm-error" role="alert" hidden></p>
       <ul id="dm-people" class="people-list" data-testid="dm-people" hidden></ul>
-      <footer class="dialog-foot"><button type="submit" class="btn btn-primary" data-testid="dm-submit">Open</button></footer>
+      <footer class="dialog-foot"><button id="dm-submit" type="submit" class="btn btn-primary" data-testid="dm-submit">Open</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="rename-dialog" class="dialog" data-testid="rename-dialog">
+    <form id="rename-form" class="dialog-body">
+      <header class="dialog-head"><h2>Rename group message</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
+      <label for="rename-input">Name</label>
+      <input id="rename-input" data-testid="rename-input" maxlength="80" placeholder="Leave empty to use everyone's names">
+      <p id="rename-error" class="login-error" data-testid="rename-error" role="alert" hidden></p>
+      <footer class="dialog-foot"><button type="submit" class="btn btn-primary" data-testid="rename-submit">Save</button></footer>
     </form>
   </dialog>
 

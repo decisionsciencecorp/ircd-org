@@ -129,6 +129,57 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
   sc.on('GET', '/v1/push/subscriptions', (req) =>
     sc.pushKey ? { subscriptions: sc.pushSubs.filter((x) => x.account === req.account).map(pushView) } : pushOff,
   );
+
+  // Group DMs (sidecar docs/API.md "Group DMs"). `joined` stands in for the
+  // event-log membership table: visible to joined accounts, and to the
+  // creator while nobody is joined.
+  let gdmSeq = 0;
+  const lc = (x) => String(x).toLowerCase();
+  const gdmView = ({ joined, ...g }) => ({ ...g, members: [...g.members] });
+  const gdmVisible = (g, acct) => g.joined.has(acct) || (lc(g.created_by) === acct && g.joined.size === 0);
+  const findGdm = (conv, acct) => sc.groupDms.find((g) => g.conv === lc(conv) && gdmVisible(g, acct));
+  const gdmMissing = { status: 404, body: { error: 'not found' } };
+  const badName = (n) => n !== undefined && n !== null && (typeof n !== 'string' || n.trim().length > 80);
+  /** Stored group DMs: {conv, display_name, members, created_by, created_at, last_ts, joined: Set}. */
+  sc.groupDms = [];
+  /** Add a group DM directly; `joined` defaults to all members. */
+  sc.addGroupDm = ({ conv, members, display_name = null, created_by = members[0], joined = members, last_ts = null }) => {
+    const g = { conv: lc(conv), display_name, members: [...members].sort(), created_by, created_at: '2026-12-28T12:00:00.000Z', last_ts, joined: new Set(joined.map(lc)) };
+    sc.groupDms.push(g);
+    return g;
+  };
+  sc.on('GET', '/v1/group-dms', (req) => ({ group_dms: sc.groupDms.filter((g) => gdmVisible(g, req.account)).map(gdmView) }));
+  sc.on('GET', '/v1/group-dms/([^/]+)', (req) => {
+    const g = findGdm(req.params[0], req.account);
+    return g ? gdmView(g) : gdmMissing;
+  });
+  sc.on('POST', '/v1/group-dms', (req) => {
+    const b = req.body || {};
+    if (!Array.isArray(b.members)) return { status: 400, body: { error: 'members must be a list' } };
+    const others = b.members.map(lc);
+    if (others.length < 2 || others.length > 8) return { status: 400, body: { error: 'a group DM needs 2 to 8 other members' } };
+    if (new Set(others).size !== others.length) return { status: 400, body: { error: 'duplicate member' } };
+    if (others.includes(req.account)) return { status: 400, body: { error: 'do not list yourself' } };
+    if (others.some((m) => !accounts[m])) return { status: 400, body: { error: 'unknown account' } };
+    if (badName(b.display_name)) return { status: 400, body: { error: 'bad display_name' } };
+    const name = typeof b.display_name === 'string' && b.display_name.trim() ? b.display_name.trim() : null;
+    const members = [req.account, ...others].sort();
+    if (!name) {
+      const same = sc.groupDms.find((g) => !g.display_name && g.members.join() === members.join() && gdmVisible(g, req.account));
+      if (same) return { status: 200, body: gdmView(same) };
+    }
+    gdmSeq += 1;
+    const g = sc.addGroupDm({ conv: `#gdm-${gdmSeq.toString(16).padStart(12, '0')}`, members, display_name: name, created_by: req.account, joined: [] });
+    return { status: 201, body: gdmView(g) };
+  });
+  sc.on('PATCH', '/v1/group-dms/([^/]+)', (req) => {
+    const g = findGdm(req.params[0], req.account);
+    if (!g) return gdmMissing;
+    const b = req.body || {};
+    if (!('display_name' in b) || badName(b.display_name)) return { status: 400, body: { error: 'bad display_name' } };
+    g.display_name = typeof b.display_name === 'string' && b.display_name.trim() ? b.display_name.trim() : null;
+    return gdmView(g);
+  });
   return sc;
 }
 

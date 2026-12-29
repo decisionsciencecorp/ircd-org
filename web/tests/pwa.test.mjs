@@ -399,3 +399,11 @@ test('no Copy link or Forward controls yet (#9050 / #9051)', () => {
     assert.doesNotMatch(src, /(msg-menu|sheet)-(copy|forward|link)/i, rel);
   }
 });
+
+test('service worker: a group DM push never shows the raw #gdm- name', async () => {
+  const w = loadWorker();
+  await w.fire('push', pushEvent({ v: 1, kind: 'mention', conv: '#gdm-0000000000aa', from: 'bob', msgid: 'dsc-4' }));
+  const [n] = w.plain(w.shown);
+  assert.equal(n.title, 'bob in a group message');
+  assert.equal(n.options.data.conv, '#gdm-0000000000aa', 'a click still opens it');
+});

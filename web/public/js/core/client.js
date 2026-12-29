@@ -22,7 +22,7 @@ import {
   splitFrame,
 } from './irc.js';
 import { oldestSelector } from './messages.js';
-import { reactTag, replyTag, TAGS, unreactTag } from './meta.js';
+import { isGroupDmName, reactTag, replyTag, TAGS, unreactTag } from './meta.js';
 import { createPacer } from './pacer.js';
 import { authenticateChunks, plainPayload, SASL_FAILURE_NUMERICS } from './sasl.js';
 import {
@@ -574,8 +574,12 @@ export function createClient({
     475: (c) => `${c} needs a key to join.`,
   };
 
-  function onOpError(channel) {
-    const key = casefold(channel);
+  /** A channel as named in toasts: group DMs never show their `#gdm-…` name. */
+  const shownName = (c) => (isGroupDmName(c) ? 'this group message' : c);
+
+  function onOpError(raw) {
+    const channel = shownName(raw);
+    const key = casefold(raw);
     const what = opAction.get(key);
     opAction.delete(key);
     const text =
@@ -762,7 +766,7 @@ export function createClient({
         dispatch({ type: 'listEnd' });
         return;
       case '341':
-        dispatch({ type: 'system', target: p[2], text: `Invited ${p[1]} to ${p[2]}.`, time, level: 'info' });
+        dispatch({ type: 'system', target: p[2], text: `Invited ${p[1]} to ${shownName(p[2])}.`, time, level: 'info' });
         return;
       case '301':
         dispatch({ type: 'away', nick: p[1], message: p[2] || 'Away' });
@@ -783,14 +787,14 @@ export function createClient({
         return;
       }
       case '404':
-        dispatch({ type: 'sendFailed', target: p[1], reason: `Your message could not be sent to ${p[1]}.`, time });
+        dispatch({ type: 'sendFailed', target: p[1], reason: `Your message could not be sent to ${shownName(p[1])}.`, time });
         return;
       case '442':
         if (history.error(p[1], 'not on channel')) return;
-        dispatch({ type: 'toast', text: `You are not in ${p[1]}.` });
+        dispatch({ type: 'toast', text: `You are not in ${shownName(p[1])}.` });
         return;
       case '443':
-        dispatch({ type: 'toast', text: `${p[1]} is already in ${p[2]}.`, level: 'info' });
+        dispatch({ type: 'toast', text: `${p[1]} is already in ${shownName(p[2])}.`, level: 'info' });
         return;
       case '482':
         onOpError(p[1]);
@@ -807,7 +811,8 @@ export function createClient({
           if (msg.command === '403' && history.error(p[1], 'no such channel')) return;
           pendingFocus.delete(casefold(p[1] || ''));
           pendingPrivate.delete(casefold(p[1] || ''));
-          dispatch({ type: 'toast', text: CHANNEL_ERRORS[msg.command](p[1]) });
+          const text = CHANNEL_ERRORS[msg.command](shownName(p[1]));
+          dispatch({ type: 'toast', text: text.charAt(0).toUpperCase() + text.slice(1) });
         }
     }
   }

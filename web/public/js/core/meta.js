@@ -250,3 +250,43 @@ export function parseConvLabel(label) {
   if (s.startsWith('@')) return { type: 'dm', name: s.slice(1), key: casefold(s.slice(1)) };
   return null;
 }
+
+// ---------------------------------------------------------------- group DMs
+// A group DM is a private (+i) channel named `#gdm-<id>` plus sidecar
+// metadata (display name, intended members). The raw channel name is never
+// shown: these helpers give the label to show instead.
+
+export const GROUP_DM_PREFIX = '#gdm-';
+/** Fewest and most people besides yourself in a new group DM (sidecar limits). */
+export const GROUP_DM_MIN_OTHERS = 2;
+export const GROUP_DM_MAX_OTHERS = 8;
+/** Shown for a group DM whose metadata and members are not known yet. */
+export const GROUP_DM_FALLBACK = 'Group message';
+
+/** Whether a channel name (or `#…` conv label) is a group DM. */
+export function isGroupDmName(name) {
+  return casefold(String(name || '')).startsWith(GROUP_DM_PREFIX);
+}
+
+/**
+ * The other people in a group DM: its intended members plus anyone joined on
+ * IRC (people added later), minus yourself. Sorted case-insensitively, each
+ * name once in its first spelling.
+ */
+export function groupDmPeople(gdm, joined = [], selfNames = []) {
+  const mine = new Set(selfNames.filter(Boolean).map(casefold));
+  const seen = new Map();
+  for (const n of [...(gdm?.members || []), ...joined]) {
+    const k = casefold(n || '');
+    if (k && !mine.has(k) && !seen.has(k)) seen.set(k, String(n));
+  }
+  return [...seen.values()].sort((a, b) => casefold(a).localeCompare(casefold(b)));
+}
+
+/** {label, people, count, named} for a group DM. `count` includes yourself. */
+export function groupDmInfo(gdm, joined = [], selfNames = []) {
+  const people = groupDmPeople(gdm, joined, selfNames);
+  const custom = typeof gdm?.display_name === 'string' ? gdm.display_name.trim() : '';
+  const label = custom || people.join(', ') || GROUP_DM_FALLBACK;
+  return { label, people, count: people.length + 1, named: Boolean(custom) };
+}

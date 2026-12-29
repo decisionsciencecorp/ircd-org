@@ -10,6 +10,10 @@ import {
   applyInfo,
   COMMON_REACTIONS,
   convLabel,
+  GROUP_DM_FALLBACK,
+  groupDmInfo,
+  groupDmPeople,
+  isGroupDmName,
   dividerBefore,
   fromApiMessage,
   hasReacted,
@@ -243,4 +247,20 @@ test('conversation labels', () => {
   assert.equal(parseConvLabel('x'), null);
   assert.equal(parseConvLabel('bob'), null);
   assert.equal(parseConvLabel(null), null);
+});
+
+test('group DMs: names, people, and labels', () => {
+  assert.equal(isGroupDmName('#gdm-0000000000aa'), true);
+  assert.equal(isGroupDmName('#GDM-0000000000AA'), true);
+  assert.equal(isGroupDmName('#gdmx'), false);
+  assert.equal(isGroupDmName('#general'), false);
+  assert.equal(isGroupDmName(null), false);
+
+  const g = { conv: '#gdm-1', display_name: null, members: ['alice', 'Carol', 'bob'] };
+  assert.deepEqual(groupDmPeople(g, ['carol', 'Dave', 'alice'], ['alice', 'alice']), ['bob', 'Carol', 'Dave']);
+  assert.deepEqual(groupDmInfo(g, [], ['alice']), { label: 'bob, Carol', people: ['bob', 'Carol'], count: 3, named: false });
+  assert.deepEqual(groupDmInfo({ ...g, display_name: ' Crew ' }, [], ['alice']).label, 'Crew');
+  assert.deepEqual(groupDmInfo({ ...g, display_name: '  ' }, [], ['alice']).named, false);
+  assert.deepEqual(groupDmInfo(null, [], ['alice']), { label: GROUP_DM_FALLBACK, people: [], count: 1, named: false });
+  assert.deepEqual(groupDmInfo(null).label, GROUP_DM_FALLBACK);
 });

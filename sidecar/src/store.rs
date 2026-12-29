@@ -322,6 +322,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     crate::activity::migrate(conn)?;
     crate::search::migrate(conn)?;
     crate::push::migrate(conn)?;
+    crate::group_dms::migrate(conn)?;
     Ok(())
 }
 

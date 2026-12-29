@@ -10,6 +10,7 @@ import {
   applyDelete,
   applyEdit,
   applyInfo,
+  isGroupDmName,
   mergeApiMessages,
   parseConvLabel,
   removeReaction,
@@ -51,6 +52,7 @@ export function createSide() {
     status: 'off', // off | connecting | ok | down
     people: null, // configured account names, once loaded
     members: new Set(), // channel keys the sidecar confirmed membership of
+    groupDms: new Map(), // '#gdm-…' key -> group DM object from GET /v1/group-dms
     activityUnread: 0,
     activity: list(),
     saves: list(),
@@ -242,7 +244,7 @@ export function reduce(state, action) {
       if (isSelf(state, a.nick)) {
         conv.joined = false;
         conv.members.clear();
-        addSystem(conv.log, `You were removed from ${conv.name} by ${a.by}${why}`, a.time);
+        addSystem(conv.log, `You were removed from ${isGroupDmName(conv.name) ? 'this group message' : conv.name} by ${a.by}${why}`, a.time);
       } else {
         addSystem(conv.log, `${a.nick} was removed by ${a.by}${why}`, a.time);
       }

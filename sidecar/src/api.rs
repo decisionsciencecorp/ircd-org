@@ -112,6 +112,7 @@ pub fn router(state: Shared) -> Router {
         .merge(crate::pins::routes())
         .merge(crate::saves::routes())
         .merge(crate::push::routes())
+        .merge(crate::group_dms::routes())
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(Arc::clone(&state), cors))
         .with_state(state)
@@ -141,7 +142,7 @@ async fn cors(State(st): State<Shared>, req: Request, next: Next) -> Response {
             let h = r.headers_mut();
             h.insert(
                 ACCESS_CONTROL_ALLOW_METHODS,
-                HeaderValue::from_static("GET, POST, PUT, DELETE"),
+                HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE"),
             );
             h.insert(
                 ACCESS_CONTROL_ALLOW_HEADERS,
@@ -832,6 +833,7 @@ mod tests {
         assert_eq!(s, StatusCode::NO_CONTENT);
         let methods = h[ACCESS_CONTROL_ALLOW_METHODS].to_str().unwrap();
         assert!(methods.contains("DELETE") && methods.contains("PUT"));
+        assert!(methods.contains("PATCH"), "group-DM rename");
         assert_eq!(h[ACCESS_CONTROL_ALLOW_ORIGIN], "https://chat.example");
         let (s, h, _) = call(&fx.app, req("https://evil.example", "OPTIONS", true)).await;
         assert_eq!(s, StatusCode::NO_CONTENT);

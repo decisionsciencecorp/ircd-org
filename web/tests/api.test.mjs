@@ -309,3 +309,58 @@ test('createApi has working defaults', () => {
   assert.equal(typeof api.login, 'function');
   assert.equal(api.hasToken(), false);
 });
+
+test('group DMs: create, reuse, list, get, and rename', async () => {
+  const { api, sc } = setup();
+  api.setCredentials('alice', 'pw');
+
+  // The caller is never listed; a blank name is not sent.
+  const g = await api.createGroupDm(['bob', 'carol'], '  ');
+  assert.match(g.conv, /^#gdm-[0-9a-f]{12}$/);
+  assert.deepEqual(g.members, ['alice', 'bob', 'carol']);
+  assert.equal(g.display_name, null);
+  const [post] = sc.callsTo('POST', '/v1/group-dms');
+  assert.deepEqual(post.body, { members: ['bob', 'carol'] });
+  assert.equal(post.headers['content-type'], 'application/json');
+
+  // The same unnamed member set comes back (200), not a new one.
+  const again = await api.createGroupDm(['carol', 'bob']);
+  assert.equal(again.conv, g.conv);
+  const named = await api.createGroupDm(['bob', 'carol'], ' Launch crew ');
+  assert.notEqual(named.conv, g.conv);
+  assert.equal(named.display_name, 'Launch crew');
+  assert.deepEqual(sc.callsTo('POST', '/v1/group-dms')[2].body, { members: ['bob', 'carol'], display_name: 'Launch crew' });
+
+  const list = await api.groupDms();
+  assert.deepEqual(list.group_dms.map((x) => x.conv).sort(), [g.conv, named.conv].sort());
+
+  // The channel name goes in the path URL-encoded.
+  const one = await api.groupDm(g.conv);
+  assert.equal(one.conv, g.conv);
+  const get = sc.callsTo('GET', '/v1/group-dms/.+').at(-1);
+  assert.ok(get.url.includes(`/v1/group-dms/%23gdm-`), get.url);
+
+  const renamed = await api.renameGroupDm(g.conv, ' Ops ');
+  assert.equal(renamed.display_name, 'Ops');
+  const patch = sc.callsTo('PATCH', '/v1/group-dms/.+').at(-1);
+  assert.deepEqual(patch.body, { display_name: 'Ops' });
+  assert.ok(patch.url.includes('%23gdm-'));
+  assert.equal((await api.renameGroupDm(g.conv, '')).display_name, null);
+  assert.equal((await api.renameGroupDm(g.conv, null)).display_name, null);
+  assert.deepEqual(sc.callsTo('PATCH', '/v1/group-dms/.+').at(-1).body, { display_name: null });
+});
+
+test('group DMs: bad members, strangers, and non-members are errors', async () => {
+  const { api, sc } = setup();
+  api.setCredentials('alice', 'pw');
+  await assert.rejects(api.createGroupDm(['bob']), (e) => e instanceof ApiError && e.status === 400);
+  await assert.rejects(api.createGroupDm(['alice', 'bob']), (e) => e.status === 400);
+  await assert.rejects(api.createGroupDm(['bob', 'zed']), (e) => e.status === 400);
+  await assert.rejects(api.createGroupDm(), (e) => e.status === 400);
+  sc.addGroupDm({ conv: '#gdm-00000000beef', members: ['bob', 'carol'] });
+  await assert.rejects(api.groupDm('#gdm-00000000beef'), (e) => e.status === 404, 'not a member');
+  await assert.rejects(api.renameGroupDm('#gdm-00000000beef', 'x'), (e) => e.status === 404);
+  assert.deepEqual((await api.groupDms()).group_dms, []);
+  // GET /v1/channels keeps its string-list shape and never lists group DMs.
+  assert.deepEqual(await api.channels(), { channels: ['#general'] });
+});

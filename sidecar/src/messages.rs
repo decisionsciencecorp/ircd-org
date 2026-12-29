@@ -31,9 +31,12 @@ async fn people(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<Json<
     Ok(Json(json!({ "people": st.accounts.names() })))
 }
 
+/// The caller's channels as a plain string list. Group-DM channels
+/// (`#gdm-*`) are left out; they are listed by `GET /v1/group-dms`.
 async fn channels(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let me = caller(&st, &headers)?;
-    let list = with_db(&st, move |c| store::channels_of(c, &me)).await?;
+    let mut list = with_db(&st, move |c| store::channels_of(c, &me)).await?;
+    list.retain(|ch| !crate::group_dms::is_group_dm_name(ch));
     Ok(Json(json!({ "channels": list })))
 }
 

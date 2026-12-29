@@ -1,6 +1,7 @@
 //! End to end for slices 5-9 over real TCP HTTP: unread markers, activity,
 //! search, files, edits and deletes, pins, saves, and persistence across a
-//! restart. Plus Web Push against a fake push service on loopback.
+//! restart. Plus group-DM metadata, and Web Push against a fake push service
+//! on loopback.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -686,6 +687,143 @@ async fn org_chat_features_survive_restart() {
     let files = dir.path().join("history").join("files");
     assert_eq!(mode(&files), 0o700);
     assert_eq!(std::fs::read_dir(&files).unwrap().count(), 0);
+}
+
+// ---------------------------------------------------------------- Group DMs
+
+#[tokio::test(flavor = "multi_thread")]
+async fn group_dms_over_http_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let accounts = dir.path().join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+    ))
+    .unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    let carol = login(addr, "carol").await;
+
+    // Create: the caller is added; members must be 2-8 other known accounts.
+    let (s, gdm) = send(
+        addr,
+        "POST",
+        "/v1/group-dms",
+        &alice,
+        Some(json!({"members": ["bob", "Carol"]})),
+    )
+    .await;
+    assert_eq!(s, 201, "{gdm}");
+    let conv = gdm["conv"].as_str().unwrap().to_string();
+    assert!(conv.starts_with("#gdm-"), "{conv}");
+    assert_eq!(conv, conv.to_ascii_lowercase());
+    assert_eq!(gdm["members"], json!(["alice", "bob", "carol"]));
+    assert_eq!(gdm["display_name"], Value::Null);
+    for bad in [
+        json!({"members": ["bob"]}),
+        json!({"members": ["bob", "bob"]}),
+        json!({"members": ["bob", "mallory"]}),
+        json!({"members": ["bob", "alice"]}),
+        json!({}),
+    ] {
+        let (s, _) = send(addr, "POST", "/v1/group-dms", &alice, Some(bad.clone())).await;
+        assert_eq!(s, 400, "{bad}");
+    }
+
+    // Same unnamed member set: reused, not duplicated.
+    let (s, again) = send(
+        addr,
+        "POST",
+        "/v1/group-dms",
+        &alice,
+        Some(json!({"members": ["carol", "bob"]})),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(again["conv"], conv.as_str());
+
+    // The client creates the channel and everyone joins over IRC.
+    append(
+        &log,
+        &[
+            record("gj0", "JOIN", "alice", "#general", "", json!({})),
+            record("gj1", "JOIN", "alice", &conv, "", json!({})),
+            record("gj2", "JOIN", "bob", &conv, "", json!({})),
+            record("gm1", "PRIVMSG", "bob", &conv, "hi both", json!({})),
+        ],
+    );
+    let path = format!("/v1/group-dms/{}", enc(&conv));
+    eventually(addr, &path, &bob, |b| b["last_ts"].is_string()).await;
+    assert_eq!(get(addr, &path, &carol).await.0, 404, "not joined yet");
+
+    // Hidden from the v1 channel list, which stays a list of strings.
+    let (_, chans) = get(addr, "/v1/channels", &alice).await;
+    assert_eq!(chans, json!({"channels": ["#general"]}));
+    let (_, list) = get(addr, "/v1/group-dms", &bob).await;
+    assert_eq!(list["group_dms"][0]["conv"], conv.as_str());
+
+    // Rename, then clear back to the default.
+    let (s, b) = send(
+        addr,
+        "PATCH",
+        &path,
+        &bob,
+        Some(json!({"display_name": "Launch crew"})),
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["display_name"], "Launch crew");
+    let (s, _) = send(
+        addr,
+        "PATCH",
+        &path,
+        &bob,
+        Some(json!({"display_name": "x".repeat(81)})),
+    )
+    .await;
+    assert_eq!(s, 400);
+    assert_eq!(
+        send(addr, "PATCH", &path, &carol, Some(json!({"display_name": "mine"})))
+            .await
+            .0,
+        404
+    );
+
+    running.stop().await.unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    let (_, b) = get(addr, &path, &alice).await;
+    assert_eq!(b["display_name"], "Launch crew", "kept across a restart");
+    let (s, b) = send(addr, "PATCH", &path, &alice, Some(json!({"display_name": ""}))).await;
+    assert_eq!(s, 200);
+    assert_eq!(b["display_name"], Value::Null);
+
+    // PART revokes.
+    append(
+        &log,
+        &[record("gp1", "PART", "bob", &conv, "", json!({}))],
+    );
+    for _ in 0..250 {
+        if get(addr, &path, &bob).await.0 == 404 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(get(addr, &path, &bob).await.0, 404);
+    let (_, list) = get(addr, "/v1/group-dms", &bob).await;
+    assert!(list["group_dms"].as_array().unwrap().is_empty());
+    running.stop().await.unwrap();
 }
 
 // ---------------------------------------------------------------- Web Push

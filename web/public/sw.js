@@ -113,7 +113,9 @@ function notificationFor(payload) {
   const conv = typeof d.conv === 'string' ? d.conv : '';
   const from = typeof d.from === 'string' && d.from ? d.from : 'Someone';
   const dm = d.kind === 'dm';
-  const title = dm || !conv ? from : `${from} in ${conv}`;
+  // Group DMs (`#gdm-…`) are named by the app; the raw channel name never shows.
+  const where = /^#gdm-/i.test(conv) ? 'a group message' : conv;
+  const title = dm || !conv ? from : `${from} in ${where}`;
   // Message text is only there when the operator turned previews on.
   const body = typeof d.body === 'string' && d.body ? d.body : dm ? 'Sent you a message' : 'Mentioned you';
   return {

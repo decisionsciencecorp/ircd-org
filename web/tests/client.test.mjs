@@ -722,6 +722,34 @@ test('listener errors do not break dispatch', () => {
   assert.ok(logs.includes('send failed'));
 });
 
+test('group DM invite and error notices never show the raw #gdm- name', () => {
+  const { sf, client, state } = makeClient();
+  client.signIn('alice', 'pw');
+  const s = sf.sockets[0];
+  register(s);
+  s.recv(':alice!alice@dsc.local JOIN :#general');
+  s.recv(':srv BATCH +g draft/chathistory');
+  s.recv(':srv BATCH -g');
+  const gdm = '#gdm-d96a0f6d8f09';
+  s.recv(`:alice!alice@dsc.local JOIN :${gdm}`);
+  s.recv(':srv BATCH +h draft/chathistory');
+  s.recv(':srv BATCH -h');
+  s.recv(`:srv 341 alice bob ${gdm}`);
+  const invited = getConversation(state, gdm).log.items.at(-1).text;
+  assert.match(invited, /Invited bob/);
+  assert.doesNotMatch(invited, /#gdm-/i);
+  s.recv(`:srv 442 alice ${gdm} :not on`);
+  assert.match(state.toasts.at(-1).text, /this group message/);
+  assert.doesNotMatch(state.toasts.at(-1).text, /#gdm-/i);
+  s.recv(`:srv 443 alice bob ${gdm} :already on channel`);
+  assert.match(state.toasts.at(-1).text, /this group message/);
+  assert.doesNotMatch(state.toasts.at(-1).text, /#gdm-/i);
+  s.recv(`:srv 404 alice ${gdm} :Cannot send to channel`);
+  const failed = getConversation(state, gdm).log.items.at(-1).text;
+  assert.match(failed, /this group message/);
+  assert.doesNotMatch(failed, /#gdm-/i);
+});
+
 test('sendLimit from config paces traffic and hasUnsent reports queued messages', () => {
   const { clock, sf, client } = makeClient({ pacing: {}, config: { sendLimit: 10 } });
   client.refreshPresence(); // not connected yet: nothing to send

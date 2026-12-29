@@ -144,6 +144,10 @@ input, textarea { font: inherit; color: inherit; }
 .side-item .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side-item .hash { width: 14px; text-align: center; opacity: 0.8; }
 .side-item .lock { font-size: 11px; display: inline-flex; }
+.side-item .group-count {
+  min-width: 14px; height: 14px; padding: 0 2px; border-radius: 4px; font-size: 10px; line-height: 14px; text-align: center;
+  background: rgba(255, 255, 255, 0.2); flex: 0 0 auto;
+}
 .side-item.unread { color: #fff; font-weight: 700; }
 .count-badge {
   flex: 0 0 auto; min-width: 20px; height: 18px; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 700;
@@ -415,6 +419,15 @@ button.view-item:hover, .view-item:hover { background: var(--hover); }
 }
 .person:hover { background: var(--hover); }
 .person .presence:not(.away):not(.offline) { border-color: #fff; }
+.person-row { display: flex; align-items: center; gap: 6px; }
+.person-row .person { flex: 1; }
+.person.picked { background: var(--hover); font-weight: 600; }
+.person-add.on { background: var(--hover); }
+.chip-list { list-style: none; margin: 0 0 6px; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 4px 2px 10px; border-radius: 999px; background: var(--hover); font-size: 13px; }
+.chip-remove { display: inline-flex; border: none; background: transparent; padding: 2px; border-radius: 50%; cursor: pointer; color: inherit; }
+.chip-remove:hover { background: rgba(0, 0, 0, 0.08); }
+.dialog-hint { font-size: 12px; margin: 4px 0 8px; }
 .member-head { display: flex; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--border); }
 .member-head h2 { flex: 1; margin: 0; font-size: 16px; }
 .member-list { list-style: none; margin: 0; padding: 8px 0; overflow-y: auto; flex: 1; }

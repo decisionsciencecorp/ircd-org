@@ -1,6 +1,10 @@
 // Sidecar-backed features layered on the IRC controller: DM history,
 // threads, reactions, unread state, Activity, search, files, edits and
-// deletes, pins, saves, and Web Push.
+// deletes, pins, saves, Web Push, and group DMs.
+//
+// Group DMs are private (+i) channels named `#gdm-<id>` with sidecar
+// metadata (GET /v1/group-dms). GET /v1/channels hides them, so their
+// membership and labels come from the group-DM routes instead.
 //
 // The IRC client stays the source of live events. This module listens to
 // it, calls the sidecar API (api.js), and writes results back through
@@ -13,7 +17,17 @@
 
 import { errorText, INGEST_RETRY_MS } from './api.js';
 import { casefold, isChannelName } from './irc.js';
-import { convLabel, hasReacted, isAuthor, parseConvLabel, timelineItems } from './meta.js';
+import {
+  convLabel,
+  GROUP_DM_MAX_OTHERS,
+  GROUP_DM_MIN_OTHERS,
+  groupDmInfo,
+  hasReacted,
+  isAuthor,
+  isGroupDmName,
+  parseConvLabel,
+  timelineItems,
+} from './meta.js';
 import { oldestMsgid } from './messages.js';
 import { activeConversation, getConversation } from './state.js';
 import { createBlobCache, fileMessageUrl, uploadName } from './files.js';
@@ -68,6 +82,7 @@ export function createFeatures({
   let uploadSeq = 0;
   let openTab = null; // {key, tab}
   let channelsFetch = null;
+  let groupDmsFetch = null;
   const readTimers = new Map();
   const memberWaits = new Map();
   const fileIndex = new Map();
@@ -137,6 +152,7 @@ export function createFeatures({
     readTimers.clear();
     memberWaits.clear();
     channelsFetch = null;
+    groupDmsFetch = null;
     fileIndex.clear();
     blobs.revokeAll();
     activityOpen = false;
@@ -193,18 +209,26 @@ export function createFeatures({
   }
 
   async function loadInitial(gen) {
-    const [people, dms, channels] = await Promise.all([api.people(), api.dms(), api.channels()]);
+    const [people, dms, channels, gdms] = await Promise.all([
+      api.people(),
+      api.dms(),
+      api.channels(),
+      listGroupDms(),
+    ]);
     if (gen !== session) return;
     mutate((s) => {
       s.side.people = (people?.people || []).slice();
       s.side.members = new Set((channels?.channels || []).map(casefold));
     });
+    storeGroupDms(gdms);
     for (const c of dms?.conversations || []) {
       if (c && c.peer && !state.conversations.has(casefold(c.peer))) {
         client.apply({ type: 'openDm', nick: c.peer, focus: false });
       }
     }
-    for (const name of channels?.channels || []) {
+    // Group DMs are not in /v1/channels: rejoin them from their own list.
+    const names = [...(channels?.channels || []), ...(gdms || []).map((g) => g.conv)];
+    for (const name of names) {
       const conv = getConversation(state, name);
       if (!conv || !conv.joined) client.join(name, { focus: false });
     }
@@ -223,6 +247,7 @@ export function createFeatures({
         if (visible) client.refreshPresence();
         await refreshUnread(gen);
         await refreshActivityCount(gen);
+        if (hasGroupDms()) await fetchGroupDms(); // renames by other members
       } catch (e) {
         handleError(e, 'poll');
       }
@@ -289,6 +314,83 @@ export function createFeatures({
     return status;
   }
 
+  // ---------------------------------------------------------------- group DMs
+
+  /** GET /v1/group-dms as a list; [] from a sidecar without group DMs (404). */
+  async function listGroupDms() {
+    try {
+      const data = await api.groupDms();
+      return (data?.group_dms || []).filter((g) => g && isGroupDmName(g.conv));
+    } catch (e) {
+      if (e && e.status === 404) return [];
+      throw e;
+    }
+  }
+
+  /** Keep the listed group DMs' metadata; their keys count as memberships. */
+  function storeGroupDms(list, { replace = true } = {}) {
+    mutate((s) => {
+      const map = replace ? new Map() : s.side.groupDms;
+      for (const g of list || []) map.set(casefold(g.conv), g);
+      if (replace) {
+        // Metadata of group DMs still open here survives a list that lags behind.
+        for (const [k, g] of s.side.groupDms) {
+          if (!map.has(k) && state.conversations.has(k)) map.set(k, g);
+        }
+        for (const k of [...s.side.members]) if (isGroupDmName(k) && !map.has(k)) s.side.members.delete(k);
+      }
+      for (const g of list || []) s.side.members.add(casefold(g.conv));
+      s.side.groupDms = map;
+    });
+  }
+
+  function storeGroupDm(g) {
+    if (g && isGroupDmName(g.conv)) storeGroupDms([g], { replace: false });
+  }
+
+  function hasGroupDms() {
+    for (const c of state.conversations.values()) if (isGroupDmName(c.name)) return true;
+    return state.side.groupDms.size > 0;
+  }
+
+  /** Refresh group-DM metadata; resolves to the set of visible group-DM keys. */
+  function fetchGroupDms() {
+    if (!groupDmsFetch) {
+      const gen = session;
+      groupDmsFetch = listGroupDms().then(
+        (list) => {
+          groupDmsFetch = null;
+          if (gen === session) storeGroupDms(list);
+          return new Set(list.map((g) => casefold(g.conv)));
+        },
+        (e) => {
+          groupDmsFetch = null;
+          throw e;
+        },
+      );
+    }
+    return groupDmsFetch;
+  }
+
+  /** Metadata for a group DM just joined (an invite), once the sidecar has the JOIN. */
+  async function loadGroupDm(name) {
+    const gen = session;
+    try {
+      const g = await api.retrying(() => api.groupDm(name), { statuses: [404] });
+      if (gen === session && getConversation(state, name)) storeGroupDm(g);
+    } catch (e) {
+      if (e.status !== 404) handleError(e, 'group dm');
+    }
+  }
+
+  function selfNames() {
+    return [state.self.account, state.self.nick];
+  }
+
+  function joinedNicks(conv) {
+    return conv ? [...conv.members.values()].map((m) => m.nick) : [];
+  }
+
   // ---------------------------------------------------------------- membership
 
   function fetchChannels() {
@@ -298,6 +400,8 @@ export function createFeatures({
           channelsFetch = null;
           const set = new Set((data?.channels || []).map(casefold));
           mutate((s) => {
+            // /v1/channels never lists group DMs: keep what their own list said.
+            for (const k of s.side.members) if (isGroupDmName(k)) set.add(k);
             s.side.members = set;
           });
           return set;
@@ -325,7 +429,7 @@ export function createFeatures({
         if (delay) await api.sleep(delay);
         const conv = getConversation(state, name);
         if (gen !== session || !conv || !conv.joined) return false;
-        const set = await fetchChannels();
+        const set = isGroupDmName(name) ? await fetchGroupDms() : await fetchChannels();
         if (set.has(key)) return true;
       }
       return false;
@@ -383,10 +487,22 @@ export function createFeatures({
       api?.clear();
       return;
     }
+    acceptGroupDmInvites();
     if (state.activeKey !== lastActive) {
       const prev = lastActive;
       lastActive = state.activeKey;
       Promise.resolve().then(() => onActivated(prev));
+    }
+  }
+
+  /** Being added to a group DM needs no accept step: join it quietly. */
+  function acceptGroupDmInvites() {
+    const invites = state.invites.filter((i) => isGroupDmName(i.channel));
+    if (!invites.length || !client.isReady()) return;
+    for (const inv of invites) {
+      client.dismissInvite(inv.id);
+      const conv = getConversation(state, inv.channel);
+      if (!conv || !conv.joined) client.join(inv.channel, { focus: false });
     }
   }
 
@@ -470,6 +586,7 @@ export function createFeatures({
   function onSelfJoin(ev) {
     if (!ok()) return;
     const gen = session;
+    if (isGroupDmName(ev.channel) && !state.side.groupDms.has(casefold(ev.channel))) loadGroupDm(ev.channel);
     waitMember(ev.channel).then((member) => {
       const conv = getConversation(state, ev.channel);
       if (!member || !conv || gen !== session) return;
@@ -483,6 +600,7 @@ export function createFeatures({
     const key = casefold(ev.channel);
     mutate((s) => {
       s.side.members.delete(key);
+      s.side.groupDms.delete(key); // a group DM you left is gone from the sidebar
       if (s.side.thread && s.side.thread.key === key) s.side.thread = null;
     });
   }
@@ -853,6 +971,119 @@ export function createFeatures({
     isPerson,
     isOwn: (msg) => isAuthor(msg, self()),
 
+    // ---- group DMs
+    /** Group-DM metadata for a channel name, or null. */
+    groupDm(name) {
+      return isGroupDmName(name) ? state.side.groupDms.get(casefold(name)) || null : null;
+    },
+
+    /** {label, people, count, named} for a group DM conversation (or name). */
+    groupDmInfo(convOrName) {
+      const conv = typeof convOrName === 'string' ? getConversation(state, convOrName) : convOrName;
+      const name = typeof convOrName === 'string' ? convOrName : conv?.name;
+      return groupDmInfo(features.groupDm(name), joinedNicks(conv), selfNames());
+    },
+
+    /** Joined group DMs, for the sidebar's direct messages. */
+    groupDmList() {
+      return [...state.conversations.values()].filter((c) => c.type === 'channel' && isGroupDmName(c.name));
+    },
+
+    /**
+     * What to show for a conversation or a sidecar conv label: a group DM's
+     * label (never `#gdm-…`), a DM peer's name, or `#channel`.
+     */
+    title(convOrLabel) {
+      if (!convOrLabel) return '';
+      if (typeof convOrLabel !== 'string') {
+        return isGroupDmName(convOrLabel.name) ? features.groupDmInfo(convOrLabel).label : convOrLabel.name;
+      }
+      const p = parseConvLabel(convOrLabel);
+      if (!p) return convOrLabel;
+      if (p.type === 'dm') return p.name;
+      if (isGroupDmName(p.name)) return features.groupDmInfo(getConversation(state, p.name)?.name || p.name).label;
+      return getConversation(state, p.name)?.name || p.name;
+    },
+
+    /**
+     * New message to `people` (account names; yourself is ignored). One
+     * person opens the 1:1 DM. Two or more create (or reuse) a group DM,
+     * join its +i channel, and invite the others at once.
+     * Resolves {ok: true, name, group} or {ok: false, error}.
+     */
+    async startConversation(people, { displayName = '' } = {}) {
+      const mine = new Set(selfNames().filter(Boolean).map(casefold));
+      const seen = new Set();
+      const others = [];
+      for (const raw of people || []) {
+        const n = String(raw || '').trim().replace(/^@/, '');
+        const k = casefold(n);
+        if (!n || mine.has(k) || seen.has(k)) continue;
+        seen.add(k);
+        others.push(n);
+      }
+      if (!others.length) return { ok: false, error: 'Pick someone to message.' };
+      if (others.length > GROUP_DM_MAX_OTHERS) {
+        return { ok: false, error: `A group message can include up to ${GROUP_DM_MAX_OTHERS} other people.` };
+      }
+      if (others.length < GROUP_DM_MIN_OTHERS) {
+        const name = client.openDm(others[0]);
+        return name ? { ok: true, name, group: false } : { ok: false, error: 'That is not a valid name.' };
+      }
+      if (starting && !ok()) await starting;
+      if (!ok()) return { ok: false, error: NOTICES.needsApi };
+      if (!client.isReady()) return { ok: false, error: 'Not connected to chat right now. Try again in a moment.' };
+      const gen = session;
+      let g;
+      try {
+        g = await api.createGroupDm(others, displayName);
+      } catch (e) {
+        if (e.status !== 400) handleError(e, 'create group dm');
+        return { ok: false, error: errorText(e) };
+      }
+      if (gen !== session || !g || !isGroupDmName(g.conv)) return { ok: false, error: 'Something went wrong.' };
+      storeGroupDm(g);
+      const conv = getConversation(state, g.conv);
+      if (conv && conv.joined) client.setActive(conv.name);
+      else client.join(g.conv, { focus: true, isPrivate: true });
+      // INVITE right behind the JOIN: the server handles them in order.
+      const here = getConversation(state, g.conv);
+      for (const m of g.members || []) {
+        const k = casefold(m);
+        if (mine.has(k) || (here && here.members.has(k))) continue;
+        client.invite(m, g.conv);
+      }
+      return { ok: true, name: g.conv, group: true };
+    },
+
+    /** Rename a group DM; '' clears back to the participant list. {ok, error}. */
+    async renameGroupDm(name, displayName) {
+      if (!isGroupDmName(name)) return { ok: false, error: 'That is not a group message.' };
+      if (!needApi()) return { ok: false, error: NOTICES.needsApi };
+      try {
+        const g = await api.renameGroupDm(casefold(name), String(displayName ?? '').trim());
+        storeGroupDm(g);
+        return { ok: true };
+      } catch (e) {
+        if (e.status !== 400 && e.status !== 404) handleError(e, 'rename group dm');
+        return { ok: false, error: errorText(e) };
+      }
+    },
+
+    /** Invite more people to a group DM (they join without an accept step). Returns how many. */
+    addToGroupDm(name, people) {
+      const conv = getConversation(state, name);
+      if (!conv || !conv.joined || !isGroupDmName(conv.name)) return 0;
+      const mine = new Set(selfNames().filter(Boolean).map(casefold));
+      let n = 0;
+      for (const raw of people || []) {
+        const p = String(raw || '').trim().replace(/^@/, '');
+        if (!p || mine.has(casefold(p)) || conv.members.has(casefold(p))) continue;
+        if (client.invite(p, conv.name)) n += 1;
+      }
+      return n;
+    },
+
     /** Thread replies stay out of the timeline only when threads can be opened. */
     threadsOn: () => enabled && state.side.status !== 'off' && state.side.status !== 'down',
 
@@ -1148,7 +1379,7 @@ export function createFeatures({
       let conv = state.conversations.get(p.key);
       if (p.type === 'channel') {
         if (!conv || !conv.joined) {
-          client.toast(`You are not in ${p.name}.`);
+          client.toast(`You are not in ${features.title(label)}.`);
           return false;
         }
         client.setActive(conv.name);

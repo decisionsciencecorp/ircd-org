@@ -5,7 +5,8 @@
 //! membership in its own SQLite database, and serves them over a small
 //! authenticated JSON API. On top of that it keeps read markers, an
 //! activity feed, a full-text index, uploaded files, edits and deletes,
-//! pins, saved messages, and Web Push notifications for DMs and mentions.
+//! pins, saved messages, group-DM metadata, and Web Push notifications for
+//! DMs and mentions.
 //! It never writes to the event log and never reads dsc-ircd's own history
 //! database.
 
@@ -16,6 +17,7 @@ pub mod clock;
 pub mod config;
 pub mod edits;
 pub mod files;
+pub mod group_dms;
 pub mod ingest;
 pub mod messages;
 pub mod pins;

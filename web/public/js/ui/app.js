@@ -7,7 +7,7 @@ import { createClient } from '../core/client.js';
 import { normalizeConfig } from '../core/config.js';
 import { createFeatures, NOTICES } from '../core/features.js';
 import { casefold } from '../core/irc.js';
-import { COMMON_REACTIONS, convLabel, dividerBefore, threadItems } from '../core/meta.js';
+import { COMMON_REACTIONS, convLabel, dividerBefore, GROUP_DM_MAX_OTHERS, isGroupDmName, threadItems } from '../core/meta.js';
 import {
   bottomNavItems,
   connectionBanner,
@@ -361,7 +361,7 @@ async function main() {
   function wireDialog(dialog) {
     for (const b of dialog.querySelectorAll('[data-close]')) b.addEventListener('click', () => dialog.close());
   }
-  for (const id of ['create-dialog', 'invite-dialog', 'dm-dialog', 'topic-dialog']) wireDialog($(id));
+  for (const id of ['create-dialog', 'invite-dialog', 'dm-dialog', 'topic-dialog', 'rename-dialog']) wireDialog($(id));
 
   function confirmDialog(text, okLabel = 'Delete') {
     return new Promise((resolve) => {
@@ -388,8 +388,54 @@ async function main() {
     }
   });
 
-  // New DM: the sidecar's people list, so offline people can be messaged.
+  // New message: the sidecar's people list, so offline people can be messaged.
+  // Click a name to open a 1:1 DM, or Add several people (up to 8) for a
+  // group DM: a private channel the others are invited into at once.
+  let dmPicked = []; // names added for a group message
+  let dmBusy = false;
+
+  function dmError(text) {
+    setText($('dm-error'), text || '');
+    $('dm-error').hidden = !text;
+  }
+
+  function togglePicked(nick) {
+    const k = casefold(nick);
+    if (dmPicked.some((p) => casefold(p) === k)) {
+      dmPicked = dmPicked.filter((p) => casefold(p) !== k);
+    } else if (dmPicked.length >= GROUP_DM_MAX_OTHERS) {
+      dmError(`A group message can include up to ${GROUP_DM_MAX_OTHERS} other people.`);
+      return;
+    } else {
+      dmPicked.push(nick);
+    }
+    dmError(null);
+    $('dm-nick').value = '';
+    renderPeople();
+    $('dm-nick').focus();
+  }
+
+  function renderPicked() {
+    const ul = $('dm-selected');
+    ul.hidden = !dmPicked.length;
+    ul.replaceChildren(
+      ...dmPicked.map((p) =>
+        h(
+          'li',
+          { class: 'chip', dataset: { testid: 'dm-chip', nick: p } },
+          h('span', {}, p),
+          h('button', { type: 'button', class: 'chip-remove', 'aria-label': `Remove ${p}`, title: `Remove ${p}`, dataset: { testid: 'dm-chip-remove' }, onclick: () => togglePicked(p) }, icon('close', { size: 12 })),
+        ),
+      ),
+    );
+    const group = dmPicked.length >= 2;
+    $('dm-group').hidden = !group;
+    setText($('dm-submit'), group ? 'Start group message' : 'Open');
+    $('dm-submit').disabled = dmBusy;
+  }
+
   function renderPeople() {
+    renderPicked();
     const ul = $('dm-people');
     const people = side().people;
     if (!people) {
@@ -398,39 +444,53 @@ async function main() {
     }
     const filter = casefold($('dm-nick').value.trim().replace(/^@/, ''));
     const selfKey = casefold(state.self.nick || '');
+    const picked = new Set(dmPicked.map(casefold));
     const matches = people.filter((p) => casefold(p) !== selfKey && (!filter || casefold(p).includes(filter)));
     ul.hidden = false;
     ul.replaceChildren(
-      ...matches.map((p) =>
-        h(
+      ...matches.map((p) => {
+        const on = picked.has(casefold(p));
+        return h(
           'li',
-          {},
+          { class: 'person-row' },
           h(
             'button',
             {
               type: 'button',
-              class: 'person',
+              class: `person${on ? ' picked' : ''}`,
               dataset: { testid: 'dm-person', nick: p },
-              onclick: () => openDmFromDialog(p),
+              'aria-pressed': dmPicked.length ? String(on) : null,
+              // With people already added, a click adds or removes; otherwise it opens the DM.
+              onclick: () => (dmPicked.length ? togglePicked(p) : openDmFromDialog(p)),
             },
             h('span', { class: presenceClass(p) }),
             h('span', {}, p),
           ),
-        ),
-      ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: `btn btn-small person-add${on ? ' on' : ''}`,
+              dataset: { testid: 'dm-person-add', nick: p },
+              'aria-pressed': String(on),
+              'aria-label': on ? `Remove ${p}` : `Add ${p}`,
+              onclick: () => togglePicked(p),
+            },
+            on ? 'Added' : 'Add',
+          ),
+        );
+      }),
     );
     if (!matches.length) ul.appendChild(h('li', { class: 'muted', dataset: { testid: 'dm-people-empty' } }, 'No one by that name.'));
   }
   function openDmFromDialog(nick) {
     // Errors go in the dialog: a toast would sit behind the modal.
     if (!String(nick || '').trim()) {
-      setText($('dm-error'), 'Enter a name.');
-      $('dm-error').hidden = false;
+      dmError('Enter a name.');
       return;
     }
     if (!isValidNick(String(nick).trim().replace(/^@/, ''), 50)) {
-      setText($('dm-error'), 'That is not a valid name.');
-      $('dm-error').hidden = false;
+      dmError('That is not a valid name.');
       return;
     }
     if (client.openDm(nick)) {
@@ -439,34 +499,160 @@ async function main() {
       composer.focus();
     }
   }
+  async function startGroupFromDialog() {
+    if (dmBusy) return;
+    dmBusy = true;
+    dmError(null);
+    renderPicked();
+    const res = await features.startConversation(dmPicked, { displayName: $('dm-group-name').value });
+    dmBusy = false;
+    renderPicked();
+    if (!res.ok) {
+      dmError(res.error);
+      return;
+    }
+    $('dm-dialog').close();
+    showConversation('list');
+    composer.focus();
+  }
   $('new-dm').addEventListener('click', () => {
     $('dm-nick').value = '';
-    $('dm-error').hidden = true;
+    $('dm-group-name').value = '';
+    dmPicked = [];
+    dmBusy = false;
+    dmError(null);
     renderPeople();
     client.refreshPresence();
     $('dm-dialog').showModal();
   });
   $('dm-nick').addEventListener('input', () => {
-    $('dm-error').hidden = true;
+    dmError(null);
     renderPeople();
   });
   $('dm-form').addEventListener('submit', (e) => {
     e.preventDefault();
-    openDmFromDialog($('dm-nick').value);
+    const typed = $('dm-nick').value.trim().replace(/^@/, '');
+    if (dmPicked.length && typed) {
+      // A typed name joins the people already added.
+      const person = (side().people || []).find((p) => casefold(p) === casefold(typed));
+      if (!person) {
+        dmError('No one by that name.');
+        return;
+      }
+      if (!dmPicked.some((p) => casefold(p) === casefold(person))) togglePicked(person);
+      $('dm-nick').value = '';
+      renderPeople();
+      return;
+    }
+    if (dmPicked.length >= 2) startGroupFromDialog();
+    else openDmFromDialog(dmPicked[0] || typed);
   });
+
+  const isGroup = (conv) => Boolean(conv && conv.type === 'channel' && isGroupDmName(conv.name));
+
+  function inviteError(text) {
+    setText($('invite-error'), text || '');
+    $('invite-error').hidden = !text;
+  }
+
+  /** Group DMs: people from the sidecar list who are not in it yet. */
+  function renderInvitePeople() {
+    const conv = activeConversation(state);
+    const ul = $('invite-people');
+    const people = side().people;
+    if (!isGroup(conv) || !people) {
+      ul.hidden = true;
+      return;
+    }
+    const filter = casefold($('invite-nick').value.trim().replace(/^@/, ''));
+    const selfKey = casefold(state.self.nick || '');
+    const matches = people.filter(
+      (p) => casefold(p) !== selfKey && !conv.members.has(casefold(p)) && (!filter || casefold(p).includes(filter)),
+    );
+    ul.hidden = false;
+    ul.replaceChildren(
+      ...matches.map((p) =>
+        h(
+          'li',
+          {},
+          h(
+            'button',
+            { type: 'button', class: 'person', dataset: { testid: 'invite-person', nick: p }, onclick: () => addPeople([p]) },
+            h('span', { class: presenceClass(p) }),
+            h('span', {}, p),
+          ),
+        ),
+      ),
+    );
+    if (!matches.length) ul.appendChild(h('li', { class: 'muted', dataset: { testid: 'invite-people-empty' } }, 'No one else to add.'));
+  }
+
+  function addPeople(names) {
+    const conv = activeConversation(state);
+    if (!isGroup(conv)) return;
+    if (features.addToGroupDm(conv.name, names) > 0) {
+      $('invite-dialog').close();
+      client.toast(`Added ${names.join(', ')}.`, 'info');
+    } else {
+      inviteError('They are already here, or that is not a valid name.');
+    }
+  }
 
   function inviteDialog() {
     const conv = activeConversation(state);
     if (!conv) return;
-    setText($('invite-title'), `Invite to ${conv.name}`);
+    const group = isGroup(conv);
+    setText($('invite-title'), group ? `Add people to ${features.title(conv)}` : `Invite to ${conv.name}`);
+    setText($('invite-label'), group ? 'Name' : 'Nickname');
+    setText($('invite-submit'), group ? 'Add' : 'Invite');
     $('invite-nick').value = '';
+    inviteError(null);
+    renderInvitePeople();
     $('invite-dialog').showModal();
   }
   $('invite-button').addEventListener('click', inviteDialog);
+  $('invite-nick').addEventListener('input', () => {
+    inviteError(null);
+    renderInvitePeople();
+  });
   $('invite-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const conv = activeConversation(state);
-    if (conv && client.invite($('invite-nick').value, conv.name)) $('invite-dialog').close();
+    if (!conv) return;
+    if (isGroup(conv)) {
+      addPeople([$('invite-nick').value]);
+      return;
+    }
+    if (client.invite($('invite-nick').value, conv.name)) $('invite-dialog').close();
+  });
+
+  // Rename a group DM (sidecar display name; empty goes back to everyone's names).
+  function renameDialog() {
+    const conv = activeConversation(state);
+    if (!isGroup(conv)) return;
+    if (!features.isOk()) {
+      client.toast(NOTICES.needsApi);
+      return;
+    }
+    $('rename-input').value = features.groupDm(conv.name)?.display_name || '';
+    setText($('rename-error'), '');
+    $('rename-error').hidden = true;
+    $('rename-dialog').showModal();
+    $('rename-input').focus();
+  }
+  $('rename-button').addEventListener('click', renameDialog);
+  $('rename-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const conv = activeConversation(state);
+    if (!isGroup(conv)) return;
+    const res = await features.renameGroupDm(conv.name, $('rename-input').value);
+    if (res.ok) {
+      $('rename-dialog').close();
+      schedule();
+      return;
+    }
+    setText($('rename-error'), res.error);
+    $('rename-error').hidden = false;
   });
 
   $('conversation-topic').addEventListener('click', () => {
@@ -482,9 +668,13 @@ async function main() {
     $('topic-dialog').close();
   });
 
-  function leaveActive() {
+  async function leaveActive() {
     const conv = activeConversation(state);
     if (!conv) return;
+    if (isGroup(conv)) {
+      const ok = await confirmDialog(`Leave ${features.title(conv)}? You will need to be added again to rejoin.`, 'Leave');
+      if (!ok || state.conversations.get(conv.key) !== conv) return;
+    }
     client.leave(conv.name);
     // On a phone, leaving goes back to the list rather than into another conversation.
     if (NARROW.matches) {
@@ -636,8 +826,10 @@ async function main() {
     const isChan = conv.type === 'channel';
     const items = [];
     items.push(menuItem('header-menu-members', 'members', ui.membersOpen ? 'Hide members' : 'Show members', () => toggleMembers()));
-    if (isChan && conv.joined) items.push(menuItem('header-menu-invite', 'plus', 'Invite people', inviteDialog));
-    items.push(menuItem('header-menu-leave', 'close', isChan ? 'Leave channel' : 'Close conversation', leaveActive, isChan));
+    const group = isGroup(conv);
+    if (isChan && conv.joined) items.push(menuItem('header-menu-invite', 'plus', group ? 'Add people' : 'Invite people', inviteDialog));
+    if (group && conv.joined && features.enabled) items.push(menuItem('header-menu-rename', 'edit', 'Rename', renameDialog));
+    items.push(menuItem('header-menu-leave', 'close', group ? 'Leave conversation' : isChan ? 'Leave channel' : 'Close conversation', leaveActive, isChan));
     openPopover(e.currentTarget, h('div', { class: 'menu-list', role: 'menu', dataset: { testid: 'header-menu' } }, items));
   });
 
@@ -971,7 +1163,8 @@ async function main() {
 
   function renderSidebar() {
     const active = ui.view === 'conversation' ? state.activeKey : null;
-    const chans = channelList(state);
+    // Group DMs are channels on IRC but direct messages here.
+    const chans = channelList(state).filter((c) => !isGroupDmName(c.name));
     const chanList = $('channel-list');
     clear(chanList);
     for (const c of chans) {
@@ -999,9 +1192,38 @@ async function main() {
     }
     const dms = $('dm-list');
     clear(dms);
-    for (const d of dmList(state)) {
-      const away = userAway(state, d.name);
+    const rows = [
+      ...dmList(state).map((d) => ({ conv: d, sort: casefold(d.name) })),
+      ...features.groupDmList().map((g) => {
+        const info = features.groupDmInfo(g);
+        return { conv: g, info, sort: casefold(info.label) };
+      }),
+    ].sort((a, b) => a.sort.localeCompare(b.sort));
+    for (const { conv: d, info } of rows) {
       const unread = d.unread > 0 || d.mentions > 0;
+      if (info) {
+        dms.appendChild(
+          h(
+            'li',
+            {},
+            h(
+              'button',
+              {
+                class: `side-item group-dm${d.key === active ? ' active' : ''}${d.joined ? '' : ' dim'}${unread ? ' unread' : ''}`,
+                dataset: { testid: 'group-dm-item', conv: d.key, unread: String(unread) },
+                'aria-current': d.key === active ? 'page' : null,
+                title: info.named ? `${info.label}: ${info.people.join(', ')}` : info.label,
+                onclick: () => selectConversation(d.name),
+              },
+              h('span', { class: 'group-count', dataset: { testid: 'group-dm-count' }, 'aria-label': `${info.count} people` }, String(info.count)),
+              h('span', { class: 'name', dataset: { testid: 'group-dm-label' } }, info.label),
+              unreadBadge(d),
+            ),
+          ),
+        );
+        continue;
+      }
+      const away = userAway(state, d.name);
       dms.appendChild(
         h(
           'li',
@@ -1059,18 +1281,24 @@ async function main() {
 
   function renderHeader(conv) {
     const isChan = conv?.type === 'channel';
-    setText($('conversation-title'), conv ? conv.name : '');
-    $('lock-icon').hidden = !(isChan && conv.modes.has('i'));
+    const group = isGroup(conv);
+    const info = group ? features.groupDmInfo(conv) : null;
+    setText($('conversation-title'), conv ? features.title(conv) : '');
+    $('conversation-title').title = info ? info.people.join(', ') : '';
+    $('lock-icon').hidden = !(isChan && !group && conv.modes.has('i'));
     const topicEl = $('conversation-topic');
-    const editable = isChan && canEditTopic(state, conv);
+    const editable = isChan && !group && canEditTopic(state, conv);
     let topicText = '';
-    if (isChan) topicText = conv.topic || (editable ? 'Add a topic' : '');
+    if (group) topicText = `Group message · ${info.count} people${info.named ? `: ${info.people.join(', ')}` : ''}`;
+    else if (isChan) topicText = conv.topic || (editable ? 'Add a topic' : '');
     else if (conv) topicText = userAway(state, conv.name) ? `Away: ${state.users.get(casefold(conv.name))?.awayMessage || ''}` : 'Direct message';
     setText(topicEl, topicText);
     topicEl.classList.toggle('editable', editable);
     topicEl.disabled = !editable;
     topicEl.title = editable ? 'Edit topic' : topicText;
     $('invite-button').hidden = !(isChan && conv.joined);
+    setText($('invite-button'), group ? 'Add people' : 'Invite');
+    $('rename-button').hidden = !(group && conv.joined && features.enabled);
     $('leave-channel').hidden = !conv;
     setText($('leave-channel'), isChan ? 'Leave' : 'Close');
     $('member-count').hidden = !conv;
@@ -1143,7 +1371,7 @@ async function main() {
       );
     }
     if (conv.log.reachedStart) {
-      const what = conv.type === 'channel' ? conv.name : `your conversation with ${conv.name}`;
+      const what = conv.type === 'dm' ? `your conversation with ${conv.name}` : features.title(conv);
       return h('div', { class: 'history-top', dataset: { testid: 'history-start' } }, `This is the beginning of ${what}.`);
     }
     return null;
@@ -1218,7 +1446,7 @@ async function main() {
     $('uploads').hidden = !showList;
     $('composer-attach').hidden = !features.enabled;
     composer.setEnabled(Boolean(conv) && client.isReady());
-    composer.setPlaceholder(conv ? `Message ${conv.name}` : 'Message');
+    composer.setPlaceholder(conv ? `Message ${features.title(conv)}` : 'Message');
     $('context-bar').hidden = !(showList && conv.contextView);
     renderUploads(conv);
     if (!conv) {
@@ -1239,7 +1467,7 @@ async function main() {
     const sig = [
       conv.key, conv.log.rev, state.self.nick, conv.log.loadingOlder, canOlder, hl?.seq, editingId,
       JSON.stringify(conv.divider), side().blobRev, features.threadsOn(), ctx?.anchor, ui.toolsFor, side().status,
-      client.isReady(),
+      client.isReady(), features.title(conv),
     ].join('|');
     if (sig === ui.renderedSig) return;
     const same = ui.renderedKey === conv.key;
@@ -1311,7 +1539,7 @@ async function main() {
       ui.threadSig = null;
       return false;
     }
-    setText($('thread-conv'), conv.type === 'channel' ? conv.name : conv.name);
+    setText($('thread-conv'), features.title(conv));
     const tlist = $('thread-list');
     const root = conv.log.byMsgid.get(t.root) || null;
     const replies = threadItems(conv.log, t.root);
@@ -1384,27 +1612,32 @@ async function main() {
       return;
     }
     const titles = { activity: 'Activity', later: 'Later', search: 'Search' };
+    // Group DM labels arrive (or get renamed) after the list: redraw then too.
+    const convTitle = (label) => features.title(label);
+    const labels = [...side().groupDms.values()].map((g) => `${g.conv}=${g.display_name || ''}`).join(',');
     setText($('view-title'), titles[ui.view]);
     $('view-pane').dataset.view = ui.view;
     const body = $('view-body');
     const now = Date.now();
     if (ui.view === 'activity') {
       const a = side().activity;
-      const sig = `a|${a.items.map((i) => `${i.id}:${i.read}`).join(',')}|${a.loading}|${a.error}|${a.hasMore}|${a.loaded}`;
+      const sig = `a|${labels}|${a.items.map((i) => `${i.id}:${i.read}`).join(',')}|${a.loading}|${a.error}|${a.hasMore}|${a.loaded}`;
       if (sig === ui.viewSig) return;
       ui.viewSig = sig;
       renderActivity(body, a, {
         now,
+        title: convTitle,
         onJump: (it) => jump(it.conv, it.msgid),
         onMore: () => features.loadActivity({ more: true }),
       });
     } else if (ui.view === 'later') {
       const s = side().saves;
-      const sig = `l|${s.items.map((i) => `${i.id}:${i.done}`).join(',')}|${s.loading}|${s.error}|${s.hasMore}|${s.loaded}`;
+      const sig = `l|${labels}|${s.items.map((i) => `${i.id}:${i.done}`).join(',')}|${s.loading}|${s.error}|${s.hasMore}|${s.loaded}`;
       if (sig === ui.viewSig) return;
       ui.viewSig = sig;
       renderSaves(body, s, {
         now,
+        title: convTitle,
         onJump: (it) => jump(it.conv, it.message.msgid),
         onDone: (it, done) => features.setSaveDone(it, done),
         onRemove: (it) => features.removeSave(it),
@@ -1412,11 +1645,12 @@ async function main() {
       });
     } else {
       const s = side().search;
-      const sig = `s|${s.query}|${s.results.length}|${s.loading}|${s.error}|${s.hasMore}`;
+      const sig = `s|${labels}|${s.query}|${s.results.length}|${s.loading}|${s.error}|${s.hasMore}`;
       if (sig === ui.viewSig) return;
       ui.viewSig = sig;
       renderSearch(body, s, {
         now,
+        title: convTitle,
         terms: highlightTerms(s.query),
         onJump: (r) => jump(r.conv, r.message.msgid),
         onMore: () => features.search(null, { more: true }),
@@ -1432,7 +1666,7 @@ async function main() {
         h(
           'div',
           { class: 'invite', dataset: { testid: 'invite-notice', channel: inv.channel } },
-          h('span', { class: 'invite-text' }, `${inv.from || 'Someone'} invited you to ${inv.channel}`),
+          h('span', { class: 'invite-text' }, `${inv.from || 'Someone'} invited you to ${features.title(inv.channel)}`),
           h('button', { class: 'btn btn-small btn-primary', dataset: { testid: 'invite-accept' }, onclick: () => client.acceptInvite(inv.id) }, 'Join'),
           h('button', { class: 'btn btn-small', dataset: { testid: 'invite-dismiss' }, onclick: () => client.dismissInvite(inv.id) }, 'Dismiss'),
         ),
@@ -1597,6 +1831,7 @@ async function main() {
     }
     renderToasts();
     renderDirectory();
+    if ($('invite-dialog').open) renderInvitePeople();
     if (!$('dm-dialog').open) return;
     renderPeople();
   }
