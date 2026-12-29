@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use crate::activity::{self, Event};
 use crate::edits::{self, DELETE_TAG, EDIT_TAG};
 use crate::store::{self, Conv, NewMessage};
-use crate::{channel_meta, files, ops, push, quotes, unread};
+use crate::{channel_meta, files, ops, push, quotes, threads, unread};
 
 /// Most bytes read from the log per poll. A record is far smaller.
 pub const MAX_CHUNK: usize = 4 * 1024 * 1024;
@@ -274,6 +274,16 @@ fn apply_message(
             }
         }
         unread::advance(conn, sender, &conv_key, seq)?;
+        // Before Activity: the follow rule reads this message's mentions,
+        // and a reply re-follows a thread its sender had unfollowed.
+        threads::on_message(
+            conn,
+            &conv,
+            &rec.msgid,
+            sender,
+            &rec.text,
+            reply_to.as_deref(),
+        )?;
         let event = Event {
             conv: &conv,
             msgid: &rec.msgid,
@@ -284,16 +294,16 @@ fn apply_message(
         // Broadcast words (`@channel`, `@everyone`, `@here`) count in a
         // channel PRIVMSG only; a NOTICE never pages a whole channel.
         let broadcasts = command == "PRIVMSG";
-        activity::on_message(
-            conn,
-            &event,
-            seq,
-            &rec.text,
-            reply_to.as_deref(),
-            broadcasts,
-        )?;
+        activity::on_message(conn, &event, &rec.text, reply_to.as_deref(), broadcasts)?;
         if command == "PRIVMSG" {
-            push::on_message(conn, &conv, &rec.msgid, sender, &rec.ts)?;
+            push::on_message(
+                conn,
+                &conv,
+                &rec.msgid,
+                sender,
+                &rec.ts,
+                reply_to.as_deref(),
+            )?;
         }
     }
     Ok(if reply_to.is_some() {

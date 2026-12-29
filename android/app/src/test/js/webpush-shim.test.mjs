@@ -15,7 +15,7 @@ const VAPID = `B${'A'.repeat(86)}`;
 const ENDPOINT = { endpoint: 'https://push.example.net/up/abc', p256dh: 'BPk', auth: 'au', vapid: VAPID };
 
 /** A window with a fake app bridge; `app` answers like PushBridge.kt. */
-function setup({ permission = 'default', grant = 'granted', distributor = true } = {}) {
+function setup({ permission = 'default', grant = 'granted', distributor = true, delivery = null } = {}) {
   const sent = [];
   const listeners = [];
   let stored = null;
@@ -40,6 +40,13 @@ function setup({ permission = 'default', grant = 'granted', distributor = true }
       } else if (m.op === 'unsubscribe') {
         stored = null;
         reply({ id: m.id, ok: true, result: true });
+      } else if (m.op === 'delivery' && delivery) {
+        reply({ id: m.id, ok: true, result: delivery.answer ? delivery.answer() : delivery.state });
+      } else if (m.op === 'set-delivery' && delivery) {
+        // PushBridge.setDelivery: the old registration goes with the switch.
+        if (delivery.state.mode !== m.mode) stored = null;
+        delivery.state = { ...delivery.state, mode: m.mode, error: null };
+        reply({ id: m.id, ok: true, result: delivery.state });
       }
     },
     addEventListener(type, fn) {
@@ -198,4 +205,85 @@ test('the shim does nothing in frames or without the bridge', () => {
   vm.createContext(bare);
   vm.runInContext(SHIM, bare);
   assert.equal(bare.PushManager, undefined);
+});
+
+// ------------------------------------------------------------ delivery choice
+
+test('chatAppPush reports the delivery choice', async () => {
+  const delivery = { state: { mode: 'standard', standard: true, private: false, error: null } };
+  const env = setup({ permission: 'granted', delivery });
+  const appPush = env.win.chatAppPush;
+  assert.equal(typeof appPush.delivery, 'function');
+  assert.ok(Object.isFrozen(appPush));
+  const d = await appPush.delivery();
+  assert.equal(JSON.stringify(d), JSON.stringify({ mode: 'standard', standard: true, private: false, error: null }));
+  assert.deepEqual(env.sent.at(-1), { id: env.sent.at(-1).id, op: 'delivery' });
+
+  // The page cannot replace it.
+  assert.throws(() => {
+    env.win.chatAppPush = { delivery: () => 'x' };
+  }, TypeError);
+  assert.equal(env.win.chatAppPush, appPush);
+});
+
+test('chatAppPush validates what the app sends', async () => {
+  let answer = { mode: 'private', standard: 'yes', private: 1, error: 'no-distributor' };
+  const env = setup({ delivery: { state: null, answer: () => answer } });
+  const d = await env.win.chatAppPush.delivery();
+  assert.equal(d.mode, 'private');
+  assert.equal(d.standard, false);
+  assert.equal(d.private, false);
+  assert.equal(d.error, 'no-distributor');
+
+  answer = { mode: 'private', standard: true, private: true, error: '<img src=x>' };
+  assert.equal((await env.win.chatAppPush.delivery()).error, null);
+
+  for (const bad of [null, 'standard', { mode: 'google' }, { standard: true }]) {
+    answer = bad;
+    await assert.rejects(env.win.chatAppPush.delivery());
+  }
+});
+
+test('chatAppPush rejects unknown modes before asking the app', async () => {
+  const env = setup({ delivery: { state: { mode: 'standard', standard: true, private: true, error: null } } });
+  await tick();
+  const before = env.sent.length;
+  for (const bad of ['google', 'Private', '', null, 1, { mode: 'private' }]) {
+    await assert.rejects(env.win.chatAppPush.setDelivery(bad), TypeError);
+  }
+  assert.equal(env.sent.length, before);
+});
+
+test('switching delivery: old endpoint off at the sidecar, new one registered', async () => {
+  const delivery = { state: { mode: 'standard', standard: true, private: true, error: null } };
+  const env = setup({ permission: 'granted', delivery });
+  await tick();
+  await tick();
+  const api = fakeApi();
+  const push = pushFor(env, api);
+  assert.equal(await push.sync(), 'on');
+
+  // What features.setPushDelivery does: disable, switch in the app, sync again.
+  await push.disable();
+  assert.deepEqual(api.calls.at(-1), ['unsubscribe', 'f'.repeat(32)]);
+  const d = await env.win.chatAppPush.setDelivery('private');
+  assert.equal(d.mode, 'private');
+  assert.deepEqual(env.sent.find((m) => m.op === 'set-delivery'), { id: env.sent.find((m) => m.op === 'set-delivery').id, op: 'set-delivery', mode: 'private' });
+  assert.equal(await push.sync({ prompt: true }), 'on');
+  assert.equal(env.sent.filter((m) => m.op === 'subscribe').length, 2);
+  assert.equal((await env.win.chatAppPush.delivery()).mode, 'private');
+});
+
+test('a failed Private switch surfaces the error, with no fallback', async () => {
+  const delivery = { state: { mode: 'standard', standard: true, private: false, error: null } };
+  const env = setup({ permission: 'granted', delivery, distributor: false });
+  await tick();
+  await tick();
+  const d = await env.win.chatAppPush.setDelivery('private');
+  assert.equal(d.mode, 'private');
+  const api = fakeApi();
+  assert.equal(await pushFor(env, api).sync({ prompt: true }), 'error');
+  assert.equal(api.calls.length, 0);
+  // Still Private: nothing moved the user back to Google.
+  assert.ok(!env.sent.some((m) => m.op === 'set-delivery' && m.mode === 'standard'));
 });

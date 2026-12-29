@@ -160,6 +160,10 @@
                 <div id="dnd-presets" class="dnd-presets" data-testid="dnd-presets"></div>
                 <button id="dnd-resume" type="button" class="btn btn-quiet" data-testid="dnd-resume" hidden>Resume notifications</button>
                 <button id="quiet-off" type="button" class="btn btn-quiet" data-testid="quiet-off" hidden>Turn off quiet hours</button>
+                <button id="user-menu-notifications" type="button" class="btn btn-quiet user-menu-item" data-testid="user-menu-notifications" aria-haspopup="dialog">
+                  <span class="user-menu-glyph" data-icon="bell" data-icon-size="16"></span>
+                  <span>Notification settings</span>
+                </button>
               </section>
               <button id="sign-out" class="btn btn-quiet" data-testid="sign-out">Sign out</button>
             </div>
@@ -181,6 +185,7 @@
             <button id="header-search" class="icon-btn narrow-only" data-testid="header-search" title="Search" aria-label="Search" data-icon="search" hidden></button>
             <button id="rename-button" class="btn btn-small wide-only" data-testid="rename-button" hidden>Rename</button>
             <button id="invite-button" class="btn btn-small wide-only" data-testid="invite-button" hidden>Invite</button>
+            <button id="notify-button" class="btn btn-small wide-only" data-testid="notify-button" aria-haspopup="menu" hidden>Notifications</button>
             <button id="mute-button" class="btn btn-small wide-only" data-testid="mute-button" aria-haspopup="menu" hidden>Mute</button>
             <button id="leave-channel" class="btn btn-small wide-only" data-testid="leave-channel" hidden>Leave</button>
             <button id="member-count" class="btn btn-small member-count" data-testid="member-count" aria-expanded="false" hidden>
@@ -220,6 +225,10 @@
           <span id="archived-text" data-testid="archived-text">This channel is archived. It is read-only.</span>
           <button id="archived-unarchive" type="button" class="btn btn-small" data-testid="archived-unarchive" hidden>Unarchive</button>
         </div>
+        <div id="paused-note" class="paused-note" data-testid="paused-note" role="status" hidden>
+          <span class="paused-moon" aria-hidden="true" data-icon="moon" data-icon-size="14"></span>
+          <span id="paused-note-text" data-testid="paused-note-text"></span>
+        </div>
         <div id="composer-error" class="composer-error" data-testid="composer-error" role="alert" hidden></div>
         <form id="composer" class="composer" data-testid="composer" autocomplete="off">
           <div id="composer-toolbar" class="composer-toolbar" data-testid="composer-toolbar" role="toolbar" aria-label="Formatting">
@@ -256,6 +265,7 @@
         <header class="member-head">
           <button id="thread-back" type="button" class="icon-btn back-btn narrow-only" data-testid="thread-back" aria-label="Back to conversation" data-icon="back"></button>
           <h2>Thread <span id="thread-conv" class="muted thread-conv" data-testid="thread-conv"></span></h2>
+          <button id="thread-follow" type="button" class="btn btn-small thread-follow" data-testid="thread-follow" aria-pressed="false" hidden>Follow</button>
           <button id="thread-close" class="icon-btn wide-only" data-testid="thread-close" aria-label="Close thread" data-icon="close"></button>
         </header>
         <div id="thread-list" class="messages thread-list" data-testid="thread-list" role="log" aria-live="polite"></div>
@@ -442,6 +452,57 @@
         <button id="status-save" type="button" class="btn btn-primary" data-testid="status-save">Save</button>
       </footer>
     </div>
+  </dialog>
+
+  <dialog id="notify-settings-dialog" class="dialog notify-settings-dialog" data-testid="notify-settings-dialog" aria-labelledby="notify-settings-title">
+    <form id="notify-settings-form" class="dialog-body" novalidate>
+      <header class="dialog-head"><h2 id="notify-settings-title">Notification settings</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
+      <fieldset class="notify-fieldset" data-testid="notify-default-level">
+        <legend>Notify me about</legend>
+        <label class="check"><input type="radio" name="notify-level" value="mentions" data-testid="notify-default-mentions"> Direct messages and mentions</label>
+        <label class="check"><input type="radio" name="notify-level" value="all" data-testid="notify-default-all"> Everything</label>
+        <p class="muted dialog-hint">Group messages notify for everything unless you change them. Direct messages always notify.</p>
+      </fieldset>
+      <label class="check"><input id="notify-threads" type="checkbox" data-testid="notify-threads"> Replies in threads I follow</label>
+      <fieldset class="notify-fieldset">
+        <legend>Keywords</legend>
+        <p class="muted dialog-hint">A message in a channel or group with one of these words notifies you like a mention.</p>
+        <div class="keyword-row">
+          <input id="keyword-input" data-testid="keyword-input" maxlength="60" placeholder="Add a word or phrase" aria-label="Keyword" autocomplete="off">
+          <button id="keyword-add" type="button" class="btn btn-small" data-testid="keyword-add">Add</button>
+        </div>
+        <ul id="keyword-list" class="keyword-list" data-testid="keyword-list"></ul>
+      </fieldset>
+      <fieldset class="notify-fieldset">
+        <legend>Quiet hours</legend>
+        <label class="check"><input id="quiet-enabled" type="checkbox" data-testid="quiet-enabled"> Pause notifications every day</label>
+        <div class="quiet-times">
+          <label for="quiet-start">From</label>
+          <input id="quiet-start" type="time" data-testid="quiet-start" required>
+          <label for="quiet-end">to</label>
+          <input id="quiet-end" type="time" data-testid="quiet-end" required>
+        </div>
+      </fieldset>
+      <section id="push-delivery" class="notify-fieldset push-delivery" data-testid="push-delivery" aria-labelledby="push-delivery-title" hidden>
+        <h3 id="push-delivery-title" class="notify-legend">Notification delivery</h3>
+        <label class="check"><input type="radio" name="push-delivery" value="standard" data-testid="push-delivery-standard"> Standard (Google push)</label>
+        <p id="push-delivery-standard-unavailable" class="muted dialog-hint" data-testid="push-delivery-standard-unavailable" hidden>Standard is unavailable on this phone (it needs Google Play services). Choose Private instead.</p>
+        <label class="check"><input type="radio" name="push-delivery" value="private" data-testid="push-delivery-private"> Private (UnifiedPush)</label>
+        <p class="muted dialog-hint">Private delivers through a UnifiedPush app you install, such as ntfy. Nothing goes through Google.</p>
+        <p id="push-delivery-status" class="muted" data-testid="push-delivery-status" role="status" hidden></p>
+        <p id="push-delivery-error" class="login-error" data-testid="push-delivery-error" role="alert" hidden></p>
+      </section>
+      <fieldset class="notify-fieldset">
+        <legend>Exceptions</legend>
+        <p id="notify-exceptions-empty" class="muted dialog-hint" data-testid="notify-exceptions-empty">No conversation has its own setting. Use the Notifications menu in a conversation to change one.</p>
+        <ul id="notify-exceptions" class="notify-exceptions" data-testid="notify-exceptions"></ul>
+      </fieldset>
+      <p id="notify-settings-error" class="login-error" data-testid="notify-settings-error" role="alert" hidden></p>
+      <footer class="dialog-foot">
+        <button type="button" class="btn" data-close data-testid="notify-settings-cancel">Cancel</button>
+        <button id="notify-settings-save" type="submit" class="btn btn-primary" data-testid="notify-settings-save">Save</button>
+      </footer>
+    </form>
   </dialog>
 
   <dialog id="topic-dialog" class="dialog" data-testid="topic-dialog">

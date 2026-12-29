@@ -52,10 +52,12 @@ const ACTIVITY_TEXT = {
   broadcast: (it, title) => [`${it.actor} notified everyone in `, h('strong', {}, title(it.conv))],
   // @here: every member for now (presence is not tracked yet).
   here: (it, title) => [`${it.actor} notified everyone here in `, h('strong', {}, title(it.conv))],
+  // One of your notification keywords (Notification settings).
+  keyword: (it, title) => [`${it.actor} used one of your keywords in `, h('strong', {}, title(it.conv))],
 };
-const ACTIVITY_ICON = { mention: 'at', reply: 'thread', reaction: 'smile', broadcast: 'megaphone', here: 'megaphone' };
-/** Short tag shown on broadcast items, so they stand apart from direct mentions. */
-const ACTIVITY_TAG = { broadcast: '@channel', here: '@here' };
+const ACTIVITY_ICON = { mention: 'at', reply: 'thread', reaction: 'smile', broadcast: 'megaphone', here: 'megaphone', keyword: 'search' };
+/** Short tag shown on broadcast and keyword items, so they stand apart from direct mentions. */
+const ACTIVITY_TAG = { broadcast: '@channel', here: '@here', keyword: 'Keyword' };
 
 // `title(label)` names a conversation (group DMs by their label, never `#gdm-…`).
 export function renderActivity(container, list, { now, onJump, onMore, title = convDisplay }) {
@@ -94,7 +96,7 @@ export function renderActivity(container, list, { now, onJump, onMore, title = c
     );
   }
   container.replaceChildren(
-    status(list, { empty: 'Nothing new. Mentions, @channel and @here, thread replies, and reactions show up here.', testid: 'activity' }) || '',
+    status(list, { empty: 'Nothing new. Mentions, @channel and @here, keywords, thread replies, and reactions show up here.', testid: 'activity' }) || '',
     ul,
     moreButton(list, 'activity-more', onMore) || '',
   );
@@ -655,7 +657,7 @@ export function renderUnreads(
  * returns the (cached) inline reply form, so typed text and focus survive
  * re-renders.
  */
-export function renderThreads(container, t, { title = convDisplay, isUnread, renderMsgs, replyBox, onOpen, onMore }) {
+export function renderThreads(container, t, { title = convDisplay, isUnread, renderMsgs, replyBox, onOpen, onMore, onFollow = null }) {
   const view = h('div', { class: 'triage-view threads-view', dataset: { testid: 'threads-view' } });
   if (t.unavailable) {
     view.appendChild(h('p', { class: 'list-status muted', dataset: { testid: 'threads-unavailable' } }, 'Threads need a newer version of the history service.'));
@@ -698,7 +700,24 @@ export function renderThreads(container, t, { title = convDisplay, isUnread, ren
             convHeading(it.conv, title),
             h('span', { class: 'muted triage-counts', dataset: { testid: 'threads-count', count: String(it.replyCount) } }, plural(it.replyCount, 'reply', 'replies')),
           ),
-          h('span', { class: 'triage-actions' }, h('button', { type: 'button', class: 'btn btn-small', dataset: { testid: 'threads-open' }, onclick: () => onOpen(it) }, 'Open thread')),
+          h(
+            'span',
+            { class: 'triage-actions' },
+            onFollow
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn btn-small btn-quiet',
+                    'aria-pressed': String(it.following !== false),
+                    dataset: { testid: 'threads-follow', following: String(it.following !== false) },
+                    onclick: () => onFollow(it),
+                  },
+                  it.following !== false ? 'Unfollow' : 'Follow',
+                )
+              : null,
+            h('button', { type: 'button', class: 'btn btn-small', dataset: { testid: 'threads-open' }, onclick: () => onOpen(it) }, 'Open thread'),
+          ),
         ),
         msgs,
         replyBox(it),

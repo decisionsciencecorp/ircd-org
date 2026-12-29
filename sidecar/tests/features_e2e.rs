@@ -362,7 +362,10 @@ async fn org_chat_features_survive_restart() {
 
     // ---- Directory.
     let (_, people) = get(addr, "/v1/people", &carol).await;
-    assert_eq!(people, json!({"people": ["alice", "bob", "carol"], "dnd_active": false}));
+    assert_eq!(
+        people,
+        json!({"people": ["alice", "bob", "carol"], "dnd_active": false, "paused": []})
+    );
     let (_, chans) = get(addr, "/v1/channels", &bob).await;
     assert_eq!(chans, json!({"channels": ["#lab"]}));
 
@@ -1402,6 +1405,218 @@ async fn web_push_for_dms_and_mentions() {
     running.stop().await.unwrap();
 }
 
+/// Subscribe a fresh browser for `token` at `http://{push_addr}/ok/{name}`:
+/// its private key, auth secret, and subscription id.
+async fn browser_sub(
+    addr: SocketAddr,
+    token: &str,
+    push_addr: SocketAddr,
+    name: &str,
+) -> (EphemeralPrivateKey, Vec<u8>, String) {
+    let (key, public, auth) = browser_keys();
+    let (status, sub) = send(
+        addr,
+        "POST",
+        "/v1/push/subscribe",
+        token,
+        Some(json!({
+            "endpoint": format!("http://{push_addr}/ok/{name}"),
+            "p256dh": public,
+            "auth": b64url(&auth),
+            "label": name,
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{sub}");
+    (key, auth, sub["id"].as_str().unwrap().to_string())
+}
+
+/// How many pushes went to `path` so far.
+fn pushes_to(inbox: &Inbox, path: &str) -> usize {
+    inbox.lock().unwrap().iter().filter(|p| p.path == path).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn alert_rules_for_group_dms_threads_and_keywords() {
+    let (push_addr, inbox) = fake_push_service().await;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let accounts = dir.path().join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    let key = dir.path().join("push-keys").join("vapid.pem");
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\n\n[push]\nvapid_key_file = \"{}\"\nsubject = \"mailto:ops@example.test\"\n\
+         allow_insecure_endpoints = true\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+        key.display(),
+    ))
+    .unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    let (_, k) = get(addr, "/v1/push/vapid-public-key", &alice).await;
+    let vapid_key = b64url_decode(k["public_key"].as_str().unwrap()).unwrap();
+    let gdm = "#gdm-0000000000e2";
+    let gdm_path = "/v1/notify-levels/%23gdm-0000000000e2";
+    let mut joins = Vec::new();
+    for who in ["alice", "bob", "carol"] {
+        joins.push(record(&format!("jl-{who}"), "JOIN", who, "#lab", "", json!({})));
+        joins.push(record(&format!("jg-{who}"), "JOIN", who, gdm, "", json!({})));
+    }
+    append(&log, &joins);
+
+    // alice watches a phrase; the defaults are otherwise unchanged.
+    let (s, p) = send(
+        addr,
+        "PUT",
+        "/v1/preferences/notifications",
+        &alice,
+        Some(json!({"keywords": ["Release Train"]})),
+    )
+    .await;
+    assert_eq!(s, 200, "{p}");
+    assert_eq!(
+        (p["notify_level"].as_str(), p["notify_threads"].as_bool(), p["keywords"].clone()),
+        (Some("mentions"), Some(true), json!(["Release Train"]))
+    );
+
+    // 1. A top-level group DM message alerts (group DMs default to `all`);
+    //    a plain #lab message does not (alice's level there is `mentions`).
+    let (b1, b1_auth, b1_id) = browser_sub(addr, &alice, push_addr, "b1").await;
+    append(
+        &log,
+        &[
+            fresh(record("lab0", "PRIVMSG", "bob", "#lab", "plain", json!({}))),
+            fresh(record("g1", "PRIVMSG", "bob", gdm, "lunch?", json!({}))),
+        ],
+    );
+    let at = pushed_to(&inbox, "/ok/b1").await;
+    let p = {
+        let got = inbox.lock().unwrap();
+        open_push(&got[at], &vapid_key, push_addr, b1, &b1_auth)
+    };
+    assert_eq!((p["kind"].as_str(), p["conv"].as_str()), (Some("message"), Some(gdm)));
+    assert_eq!(p["msgid"], "g1");
+    assert!(p.get("root").is_none());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(pushes_to(&inbox, "/ok/b1"), 1, "lab0 stayed quiet");
+    let path = format!("/v1/push/subscribe/{b1_id}");
+    assert_eq!(send(addr, "DELETE", &path, &alice, None).await.0, 204);
+
+    // 2. A reply in a thread alice does not follow is quiet, even with her
+    //    keyword in it; the same phrase in a top-level message alerts.
+    let (b2, b2_auth, b2_id) = browser_sub(addr, &alice, push_addr, "b2").await;
+    append(
+        &log,
+        &[
+            fresh(record("t1", "PRIVMSG", "carol", "#lab", "plan?", json!({}))),
+            fresh(record(
+                "t1a",
+                "PRIVMSG",
+                "bob",
+                "#lab",
+                "release train first",
+                json!({"+draft/reply": "t1"}),
+            )),
+            fresh(record("k1", "PRIVMSG", "carol", "#lab", "The release  train is late", json!({}))),
+        ],
+    );
+    let at = pushed_to(&inbox, "/ok/b2").await;
+    let p = {
+        let got = inbox.lock().unwrap();
+        open_push(&got[at], &vapid_key, push_addr, b2, &b2_auth)
+    };
+    assert_eq!((p["kind"].as_str(), p["msgid"].as_str()), (Some("mention"), Some("k1")));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(pushes_to(&inbox, "/ok/b2"), 1, "t1a stayed quiet");
+    let (_, feed) = get(addr, "/v1/activity", &alice).await;
+    let top = &feed["items"][0];
+    assert_eq!((top["kind"].as_str(), top["msgid"].as_str()), (Some("keyword"), Some("k1")));
+    let (_, u) = get(addr, "/v1/unread", &alice).await;
+    assert_eq!(conv(&u, "#lab")["mentions"], 1, "keywords count as mentions");
+    let path = format!("/v1/push/subscribe/{b2_id}");
+    assert_eq!(send(addr, "DELETE", &path, &alice, None).await.0, 204);
+
+    // 3. alice follows t1: earlier replies are read, and the next reply
+    //    alerts as `reply` with its root.
+    let (_, t) = get(addr, "/v1/threads/t1", &alice).await;
+    assert_eq!(t["following"], false);
+    let (s, t) = send(addr, "PUT", "/v1/threads/t1/follow", &alice, None).await;
+    assert_eq!(s, 200, "{t}");
+    assert_eq!((t["following"].as_bool(), t["unread_count"].as_i64()), (Some(true), Some(0)));
+    let (_, f) = get(addr, "/v1/threads/following", &alice).await;
+    assert!(f["roots"].as_array().unwrap().contains(&json!("t1")), "{f}");
+    let (b3, b3_auth, _) = browser_sub(addr, &alice, push_addr, "b3").await;
+    append(
+        &log,
+        &[fresh(record("t1b", "PRIVMSG", "bob", "#lab", "step two", json!({"+draft/reply": "t1"})))],
+    );
+    let at = pushed_to(&inbox, "/ok/b3").await;
+    let p = {
+        let got = inbox.lock().unwrap();
+        open_push(&got[at], &vapid_key, push_addr, b3, &b3_auth)
+    };
+    assert_eq!(
+        (p["kind"].as_str(), p["msgid"].as_str(), p["root"].as_str()),
+        (Some("reply"), Some("t1b"), Some("t1"))
+    );
+
+    // 4. Unfollow, and turn the group DM down to mentions: neither a reply
+    //    nor a group DM message alerts any more.
+    let (s, t) = send(addr, "DELETE", "/v1/threads/t1/follow", &alice, None).await;
+    assert_eq!((s, t["following"].as_bool()), (200, Some(false)));
+    let (s, l) = send(addr, "PUT", gdm_path, &alice, Some(json!({"level": "mentions"}))).await;
+    assert_eq!(s, 200, "{l}");
+    assert_eq!(l, json!({"conv": gdm, "level": "mentions"}));
+    append(
+        &log,
+        &[
+            fresh(record("t1c", "PRIVMSG", "bob", "#lab", "step three", json!({"+draft/reply": "t1"}))),
+            fresh(record("g2", "PRIVMSG", "bob", gdm, "coffee?", json!({}))),
+        ],
+    );
+    eventually(addr, "/v1/threads/t1", &bob, |b| {
+        b["replies"].as_array().is_some_and(|r| r.len() == 3)
+    })
+    .await;
+    eventually(addr, &format!("/v1/messages?conv={}", enc(gdm)), &bob, |b| {
+        b.to_string().contains("coffee?")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        pushes_to(&inbox, "/ok/b3"),
+        1,
+        "an unfollowed reply and a turned-down group DM are quiet"
+    );
+
+    running.stop().await.unwrap();
+
+    // Follow choices, levels, and keywords survive a restart.
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let (_, t) = get(addr, "/v1/threads/t1", &alice).await;
+    assert_eq!(t["following"], false);
+    let (_, f) = get(addr, "/v1/threads/following", &alice).await;
+    assert_eq!(f["unfollowed"], json!(["t1"]));
+    let (_, l) = get(addr, "/v1/notify-levels", &alice).await;
+    assert_eq!(l, json!({"levels": [{"conv": gdm, "level": "mentions"}]}));
+    let (_, p) = get(addr, "/v1/preferences/notifications", &alice).await;
+    assert_eq!(p["keywords"], json!(["Release Train"]));
+    // Clearing the override brings the group DM default (`all`) back.
+    assert_eq!(send(addr, "DELETE", gdm_path, &alice, None).await.0, 204);
+    let (_, l) = get(addr, "/v1/notify-levels", &alice).await;
+    assert_eq!(l, json!({"levels": []}));
+    running.stop().await.unwrap();
+}
+
 // ---------------------------------------------------------------- scheduled send
 
 /// Lines a fake IRC server received, and how many connections it took.
@@ -1807,6 +2022,7 @@ async fn mutes_and_dnd_over_http_survive_restart() {
     assert_eq!(people["dnd_active"], true);
     let (_, people) = get(addr, "/v1/people", &bob).await;
     assert_eq!(people["dnd_active"], false);
+    assert_eq!(people["paused"], json!(["alice"]), "others see who is paused");
 
     running.stop().await.unwrap();
 

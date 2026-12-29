@@ -163,4 +163,39 @@ class DeepLinkTest {
         // Nothing from the label appears unescaped.
         assertFalse(js.contains("');alert"))
     }
+
+    // ------------------------------------------------------------ threads
+
+    @Test
+    fun threadReplyOpensTheThread() {
+        assertEquals(
+            Target.Conversation("#general", "dsc-2", "dsc-1"),
+            DeepLink.parse(open, "#general", "dsc-2", "dsc-1"),
+        )
+        // A bad root is dropped; the message still opens.
+        assertEquals(Target.Conversation("#general", "dsc-2"), DeepLink.parse(open, "#general", "dsc-2", "a/b"))
+        assertEquals(
+            "https://chat.example.com/?conv=%23general#/c/%23general/t/dsc-1/m/dsc-2",
+            DeepLink.startUrl(origin, Target.Conversation("#general", "dsc-2", "dsc-1")),
+        )
+        assertEquals(
+            "https://chat.example.com/?conv=%23general#/c/%23general/t/dsc-1",
+            DeepLink.startUrl(origin, Target.Conversation("#general", null, "dsc-1")),
+        )
+        // The root itself: just the thread.
+        assertEquals(
+            "https://chat.example.com/?conv=%23general#/c/%23general/t/dsc-1",
+            DeepLink.startUrl(origin, Target.Conversation("#general", "dsc-1", "dsc-1")),
+        )
+    }
+
+    @Test
+    fun openScriptCarriesTheRoot() {
+        val js = DeepLink.openScript("#lab", "dsc-2", "dsc-1")
+        assertTrue(js.contains("type:'push-open',conv:c,msgid:m,root:r"))
+        assertTrue(js.startsWith("(function(c,m,r)"))
+        assertTrue(js.endsWith("(\"\\u0023lab\",\"dsc\\u002D2\",\"dsc\\u002D1\")"))
+        assertTrue(DeepLink.openScript("#lab", null, "dsc-1").contains("conv:c,root:r"))
+        assertEquals(DeepLink.openScript("#lab", "dsc-2"), DeepLink.openScript("#lab", "dsc-2", "');alert(1)//"))
+    }
 }

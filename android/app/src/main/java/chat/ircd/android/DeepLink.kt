@@ -15,6 +15,9 @@ package chat.ircd.android
  * - hands both to the open page as the service worker's `push-open`
  *   message, so nothing reloads.
  *
+ * A thread reply's tap also carries the thread root in [EXTRA_ROOT] and
+ * opens the thread (`#/c/<label>/t/<root>/m/<msgid>`).
+ *
  * Without a usable message id the tap opens the conversation alone.
  *
  * Pure JVM: callers pass the intent's fields, not the Intent.
@@ -23,6 +26,7 @@ object DeepLink {
     const val ACTION_OPEN_CONVERSATION = "chat.ircd.android.action.OPEN_CONVERSATION"
     const val EXTRA_CONV = "conv"
     const val EXTRA_MSGID = "msgid"
+    const val EXTRA_ROOT = "root"
 
     /** The msgid shape web/public/js/core/permalink.js accepts. */
     private val MSGID = Regex("[A-Za-z0-9._~:+=@-]{1,128}")
@@ -34,8 +38,8 @@ object DeepLink {
         /** Open the chat at its start page (launcher, or nothing to open). */
         data object Home : Target()
 
-        /** Open this conversation, at message [msgid] when there is one. */
-        data class Conversation(val label: String, val msgid: String? = null) : Target()
+        /** Open this conversation, at message [msgid] when there is one, in thread [root] when there is one. */
+        data class Conversation(val label: String, val msgid: String? = null, val root: String? = null) : Target()
     }
 
     /**
@@ -43,10 +47,10 @@ object DeepLink {
      * [ACTION_OPEN_CONVERSATION] intent opens [Target.Home]: the activity is
      * exported for the launcher, so other apps can send it anything.
      */
-    fun parse(action: String?, conv: String?, msgid: String? = null): Target {
+    fun parse(action: String?, conv: String?, msgid: String? = null, root: String? = null): Target {
         if (action != ACTION_OPEN_CONVERSATION) return Target.Home
         val label = validLabel(conv) ?: return Target.Home
-        return Target.Conversation(label, validMsgid(msgid))
+        return Target.Conversation(label, validMsgid(msgid), validMsgid(root))
     }
 
     fun validMsgid(raw: String?): String? = raw?.takeIf { MSGID.matches(it) }
@@ -89,20 +93,38 @@ object DeepLink {
         is Target.Conversation -> {
             val c = encodeUriComponent(target.label)
             val id = validMsgid(target.msgid)
-            if (id == null) "$origin/?conv=$c" else "$origin/?conv=$c#/c/$c/m/${encodeUriComponent(id)}"
+            val root = validMsgid(target.root)
+            when {
+                root != null && id != null && id != root ->
+                    "$origin/?conv=$c#/c/$c/t/${encodeUriComponent(root)}/m/${encodeUriComponent(id)}"
+                root != null -> "$origin/?conv=$c#/c/$c/t/${encodeUriComponent(root)}"
+                id != null -> "$origin/?conv=$c#/c/$c/m/${encodeUriComponent(id)}"
+                else -> "$origin/?conv=$c"
+            }
         }
     }
 
     /**
      * JavaScript that gives an open page the label exactly as the web
-     * client's service worker does (`{type: "push-open", conv, msgid}` on
-     * navigator.serviceWorker). Evaluates to true when it was delivered.
+     * client's service worker does (`{type: "push-open", conv, msgid, root}`
+     * on navigator.serviceWorker). Evaluates to true when it was delivered.
      */
-    fun openScript(label: String, msgid: String? = null): String {
+    fun openScript(label: String, msgid: String? = null, root: String? = null): String {
         val id = validMsgid(msgid)
-        val params = if (id == null) "c" else "c,m"
-        val data = if (id == null) "conv:c" else "conv:c,msgid:m"
-        val args = if (id == null) jsString(label) else "${jsString(label)},${jsString(id)}"
+        val r = validMsgid(root)
+        val params = StringBuilder("c")
+        val data = StringBuilder("conv:c")
+        val args = StringBuilder(jsString(label))
+        if (id != null) {
+            params.append(",m")
+            data.append(",msgid:m")
+            args.append(',').append(jsString(id))
+        }
+        if (r != null) {
+            params.append(",r")
+            data.append(",root:r")
+            args.append(',').append(jsString(r))
+        }
         return "(function($params){try{var sw=navigator.serviceWorker;" +
             "if(sw&&typeof MessageEvent==='function'){" +
             "sw.dispatchEvent(new MessageEvent('message',{data:{type:'push-open',$data}}));return true}" +

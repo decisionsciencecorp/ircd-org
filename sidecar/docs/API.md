@@ -271,8 +271,13 @@ A message and its direct replies, oldest first. `limit` as above (applies to
 replies).
 
 ```json
-{"parent": { ...message... }, "replies": [ ... ], "has_more": false}
+{"parent": { ...message... }, "replies": [ ... ], "has_more": false,
+ "following": true}
 ```
+
+`following` is whether the caller [follows](#following-threads) the thread
+the message belongs to (its own thread for a root, the root's thread for a
+reply); a root with no replies can be followed too.
 
 Returns `404` when the message does not exist **or** the caller may not see
 its conversation (not a party to the DM, or not a current channel member), so
@@ -280,11 +285,32 @@ the response does not reveal whether a msgid exists.
 
 ### Threads index
 
-A thread is a top-level message (the **root**) with at least one reply. The
-caller **follows** a thread when they wrote its root or replied to it. A
+A thread is a top-level message (the **root**) with at least one reply. A
 followed thread is listed only while the caller can still see its
 conversation (DM party, or current channel member); leaving a channel hides
 its threads, rejoining brings them back.
+
+#### Following threads
+
+By default an account **follows** a root when it
+
+- wrote the root,
+- replied to it,
+- was directly `@mentioned` (as `@account`, the way Activity `mention`
+  items are found, while able to see the conversation) in the root or any
+  reply; user group handles, `@channel`, `@everyone`, and `@here` do not
+  count, or
+- is either party of the 1:1 DM the root is in.
+
+An explicit choice (`PUT` / `DELETE /v1/threads/{msgid}/follow`) wins over
+that default, in both directions, with one exception: **replying** to a
+thread after unfollowing it removes the unfollow, so the reply follows the
+thread again. Any top-level message may be followed, even before it has
+replies. Following marks the replies so far read (the thread marker moves to
+the newest reply).
+
+The same rule decides who gets Activity `reply` items, who can get a
+`keyword` item for a reply, `GET /v1/threads`, and Web Push for replies.
 
 Each account has one read marker per thread. The **effective** marker is
 the later of:
@@ -321,7 +347,8 @@ replies, else `404`.
       ],
       "participants": ["alice", "bob", "carol"],
       "unread_count": 2,
-      "last_read": "dsc4190"
+      "last_read": "dsc4190",
+      "following": true
     }
   ],
   "has_more": false
@@ -339,6 +366,8 @@ replies, else `404`.
   anyone but the caller.
 - `last_read`: the newest reply at or before the effective marker, or
   `null`.
+- `following`: whether the caller follows the thread; always `true` here,
+  and the current state in the responses of the read and follow routes.
 
 ### `POST /v1/threads/{msgid}/read`
 
@@ -350,6 +379,49 @@ not. `200` with the thread in the `GET /v1/threads` item shape
 `404` when `msgid` does not exist, is in a conversation the caller cannot
 see, or is itself a reply (not a root).
 
+### `PUT /v1/threads/{msgid}/follow`
+
+Follow the thread rooted at `msgid` (body ignored). Idempotent. Also marks
+its current replies read. `200` with the thread in the `GET /v1/threads`
+item shape:
+
+```json
+{"conv": "#lab", "root": { ...message..., "msgid": "dsc4182" },
+ "reply_count": 0, "latest_replies": [], "participants": ["carol"],
+ "unread_count": 0, "last_read": null, "following": true}
+```
+
+`404` as for `POST /v1/threads/{msgid}/read`; `400` for a bad msgid.
+
+### `DELETE /v1/threads/{msgid}/follow`
+
+Unfollow (an explicit choice that overrides the default; see
+[Following threads](#following-threads)). Idempotent. `200` with the same
+shape, `"following": false`. Errors as for `PUT`.
+
+### `GET /v1/threads/following?limit=N`
+
+The caller's follow state in a compact form, so a client can decide live
+(WebSocket) alerts for replies without a request per message. `limit`
+defaults to 500 and is clamped to 1..1000 (each list).
+
+```json
+{"roots": ["dsc4201", "dsc4182"], "unfollowed": ["dsc3990"], "has_more": false}
+```
+
+- `roots`: visible roots the caller follows that have replies or were
+  followed explicitly, by latest activity (newest reply, else the root),
+  newest first.
+- `unfollowed`: visible roots the caller explicitly unfollowed, newest root
+  first.
+- `has_more`: `roots` was cut at `limit` (the oldest were left out).
+
+A root in neither list follows the default rule: a client that sees a new
+reply to a root it does not know can treat it as followed when the caller
+wrote the root, replied, is `@mentioned` in it, or it is a 1:1 DM; and it
+should add the root to its own copy of `roots` when the caller replies or is
+mentioned in a reply, and drop it from `unfollowed` when the caller replies.
+
 ## Directory and conversations
 
 ### `GET /v1/people`
@@ -357,11 +429,16 @@ see, or is itself a reply (not a root).
 Configured account names, sorted case-insensitively, and whether the
 **caller** is paused right now: `dnd_active` is `true` while the caller's
 `dnd_until` is in the future or the caller is inside their quiet hours (see
-[Mutes and do-not-disturb](#mutes-and-do-not-disturb)). It says nothing about
-other people.
+[Mutes and do-not-disturb](#mutes-and-do-not-disturb)).
+
+`paused` lists the people (spelled as in `people`, the caller included)
+currently in do-not-disturb or quiet hours, so a client can show that a
+message may not notify them right away. Nothing else about anyone's
+preferences is exposed: not when the pause ends, nor whether it is DND or
+quiet hours.
 
 ```json
-{"people": ["alice", "bob", "carol"], "dnd_active": false}
+{"people": ["alice", "bob", "carol"], "dnd_active": false, "paused": ["carol"]}
 ```
 
 ### `GET /v1/channels`
@@ -530,7 +607,8 @@ Every channel the caller belongs to (by name), then every DM conversation
 - `unread`: top-level (not thread reply), not deleted messages after the
   marker from anyone but the caller.
 - `mentions`: messages after the marker (thread replies included) that
-  mention the caller (see `mention` under Activity).
+  mention the caller or match one of their keywords (Activity `mention` and
+  `keyword` items).
 - `last_read`: the newest message in the conversation at or before the
   marker, or `null`.
 - `muted`, `mute_mentions`: the caller's [mute](#mutes-and-do-not-disturb)
@@ -624,13 +702,27 @@ Items are written during ingest:
 | `mention` | Each account named as `@account` that can see the conversation. The `@` must start the text or follow a character that cannot be part of a nick (anything but a letter, a digit, a backtick, or one of `_ - [ ] \ ^ { } \|`), and is followed by `[A-Za-z0-9_-]+`, compared case-insensitively. `bob@example.com` is not a mention. `@handle` of a [user group](#user-groups) is a mention of every group member who can see the conversation. | the message |
 | `broadcast` | `@channel` or `@everyone` in a **channel PRIVMSG**: every current member of the channel. | the message |
 | `here` | `@here` in a **channel PRIVMSG**: every current member of the channel. Presence is not tracked yet, so this reaches the same people as `broadcast`; only the kind differs, so a client can label it. | the message |
-| `reply` | The thread root's author and everyone who replied earlier in that thread, if they can see it and are not already notified by the same message | the reply |
+| `keyword` | A message in a **channel or group DM** containing one of the account's [`keywords`](#notification-preferences) as a whole word or phrase, for each current member with keywords. For a thread reply, only accounts that [follow the thread](#following-threads). Never in 1:1 DMs. | the message |
+| `reply` | Everyone who [follows the thread](#following-threads) and can see it, if not already notified by the same message | the reply |
 | `reaction` | The author of the reacted message | the reacted message |
 
 The actor is never notified. Each account gets at most one item per message,
 the most specific one: `mention` (direct or through a group), then
-`broadcast`, then `here`, then `reply`. A message with both `@here` and
-`@channel` is a `broadcast`.
+`broadcast`, then `here`, then `keyword`, then `reply`. A message with both
+`@here` and `@channel` is a `broadcast`.
+
+**Mention-like** kinds are `mention`, `broadcast`, `here`, and `keyword`:
+they push as mentions and pass a mute with `mute_mentions: true`. `mention`
+and `keyword` items count in `GET /v1/unread`'s `mentions` badge.
+
+Keyword matching: the message text and each keyword are folded the same
+way (Unicode lowercase, IRC formatting and other control characters
+dropped, each run of whitespace one space). A keyword matches when it
+occurs literally (never as a pattern) and each end that is a letter, digit,
+or `_` (any script) does not touch another letter, digit, or `_`. So
+`deploy` matches "Deploy now" and "(deploy)" but not "redeploy" or
+"deploy_now"; `c++` matches "learning c++". Keywords are matched only for
+new messages, not when history is backfilled.
 
 Broadcast words (`channel`, `everyone`, `here`):
 
@@ -641,8 +733,9 @@ Broadcast words (`channel`, `everyone`, `here`):
 - Only people who are members when the message is ingested are notified;
   joining later does not add items for older broadcasts.
 
-Web Push (see below) queues every kind except `reply` and `reaction`, so
-`broadcast` and `here` items push like mentions.
+Web Push (see below) decides from these items too: mention-like items
+push as `mention`; a `reply` item is one input of the
+[decision order](#web-push).
 
 Removing a reaction removes its item. Deleting
 a message removes every item about it. Items in a conversation the account
@@ -1519,7 +1612,7 @@ can read or change another account's mutes or preferences.
 
 A mute is keyed by `(account, conv)`. What it holds back:
 
-| | plain message | `mention` / `broadcast` / `here` for the caller |
+| | anything else | `mention` / `broadcast` / `here` / `keyword` for the caller |
 |---|---|---|
 | `mute_mentions: false` (default) | held back | held back |
 | `mute_mentions: true` | held back | **notifies** |
@@ -1528,7 +1621,8 @@ So `mute_mentions: true` means "mute this conversation, but let mentions of
 me through". The web client applies the same rule to its sidebar: a muted
 conversation is dimmed and shows no unread dot or count; when the mute has
 `mute_mentions: true`, a conversation with unread direct or group mentions
-(the `mentions` count of `GET /v1/unread`) still shows its mention badge.
+or keyword matches (the `mentions` count of `GET /v1/unread`) still shows
+its mention badge.
 `@channel` / `@here` are not in that count, so they break through a mute for
 push only.
 
@@ -1563,13 +1657,18 @@ One row per account:
 | `dnd_until` | RFC 3339 time; everything is paused until then. Stored normalized to UTC (`...Z`). A past time is kept but inactive. | `null` |
 | `quiet_start`, `quiet_end` | `HH:MM`, daily quiet hours: start inclusive, end exclusive; may wrap past midnight (`22:00`..`07:00`); equal values are an empty window. Set both or neither. | `null` |
 | `quiet_tz` | `UTC` or a fixed offset `+HH:MM` / `-HH:MM` (at most 14:00) that quiet hours are read in. The sidecar has no time zone database, so clients send the current offset (the web client re-sends it when it changes, e.g. at a DST switch). `null` means UTC. | `null` |
-| `desktop_mode` | `all`, `mentions`, or `none`: what the client should show as desktop notifications. `none` also holds back every Web Push. | `all` |
+| `desktop_mode` | Legacy: `all`, `mentions`, or `none`. Only `none` matters to the server: it holds back every Web Push (and clients treat it as "no alerts at all"). Rows stored before `notify_level` existed read `all`, so it is not a level. | `all` |
+| `notify_level` | `mentions` or `all`: the default level of **channels**. At `all`, every top-level message in a channel alerts; at `mentions`, only mention-like ones. Group DMs default to `all` regardless; a [per-conversation level](#notify-levels) overrides both. | `mentions` |
+| `notify_threads` | `true` or `false`: replies in threads the account [follows](#following-threads) alert. | `true` |
+| `keywords` | Up to 20 words or phrases, each 2 to 60 characters after trimming (inner whitespace collapsed to one space), with at least one letter or digit and no control characters. Case-insensitive repeats are dropped (the first spelling is kept). Matching is described under [Activity](#activity). | `[]` |
 
 ### `GET /v1/preferences/notifications`
 
 ```json
 {"dnd_until": "2026-12-29T13:00:00.000Z", "quiet_start": "22:00",
  "quiet_end": "07:00", "quiet_tz": "+01:00", "desktop_mode": "all",
+ "notify_level": "mentions", "notify_threads": true,
+ "keywords": ["release train", "deploy"],
  "dnd_active": true, "quiet_active": false}
 ```
 
@@ -1579,10 +1678,54 @@ quiet hours alone.
 
 ### `PUT /v1/preferences/notifications`
 
-A partial update: fields that are absent keep their value, `null` (or `""`)
-clears one (`desktop_mode` back to `all`). Values are strings or `null`.
-`200` with the full object as above. `400` for an unknown field, a bad
-value, or only one of `quiet_start` / `quiet_end`.
+A partial update: fields that are absent keep their value, `null` (or `""`
+for the string fields) resets one to its default (`desktop_mode` `all`,
+`notify_level` `mentions`, `notify_threads` `true`, `keywords` `[]`).
+`notify_threads` is a boolean, `keywords` an array of strings (it replaces
+the whole list), the rest strings.
+
+```json
+{"notify_level": "all", "keywords": ["  Release   Train ", "deploy", "DEPLOY"]}
+```
+
+stores `"keywords": ["Release Train", "deploy"]`. `200` with the full object
+as above. `400` for an unknown field, a bad value, more than 20 keywords, a
+keyword out of bounds, or only one of `quiet_start` / `quiet_end`.
+
+### Notify levels
+
+A per-conversation level for a channel or group DM, private to the caller:
+`all` (every top-level message alerts) or `mentions` (only mention-like
+ones). The **effective level** of a channel or group DM is its override,
+else `all` for a group DM (`#gdm-...`), else the account's `notify_level`.
+1:1 DMs have no level: they always alert (see [Web Push](#web-push)).
+
+### `GET /v1/notify-levels`
+
+```json
+{"levels": [{"conv": "#gdm-1a2b3c4d5e6f", "level": "mentions"},
+            {"conv": "#lab", "level": "all"}]}
+```
+
+By conversation.
+
+### `PUT /v1/notify-levels/{conv}`
+
+`{conv}` is a percent-encoded `#channel` (a group DM is its `#gdm-`
+channel). Body `{"level": "all"}` or `{"level": "mentions"}`. `200`:
+
+```json
+{"conv": "#lab", "level": "all"}
+```
+
+`400` for an `@peer` address, a bad address, or a missing or bad `level`;
+`404` for a channel the caller is not a member of; `409` past 1000
+overrides.
+
+### `DELETE /v1/notify-levels/{conv}`
+
+Remove the override (back to the default). `204` whether or not there was
+one; no membership check. `400` for an `@peer` or bad address.
 
 ## Sidebar sections
 
@@ -1651,25 +1794,42 @@ Optional: only with a `[push]` section in the config. Without it every
 route here answers `404` `{"error": "push is not configured"}` (after the
 usual `401` check), and clients should hide their notification controls.
 
-The sidecar sends a push to every subscription of the recipient when ingest
-sees a new `PRIVMSG` that is
+When ingest sees a new `PRIVMSG`, every account that has at least one
+subscription, is not the sender, and can see the conversation (a party of
+the DM, or a current member of the channel or group DM) is considered. The
+**decision order** picks at most one push `kind` per recipient; the first
+rule that applies wins:
 
-- a DM to them (from someone else), or
-- a mention of them in the Activity feed: every Activity kind except `reply`
-  and `reaction`, so group mentions and `broadcast` / `here` items push as
-  soon as ingest records them (payload `kind` is `mention` for all of them).
+1. **Mention-like**: the recipient got a `mention`, `broadcast`, `here`, or
+   `keyword` [Activity](#activity) item for this message → `mention`.
+2. **Followed thread reply**: the message is a reply, the recipient
+   [follows](#following-threads) the thread, and their `notify_threads` is
+   `true` → `reply`.
+3. **1:1 DM**: the message is in a 1:1 DM, and it is top-level or a reply in
+   a thread the recipient follows → `dm`. (So a reply in a DM thread the
+   recipient unfollowed alerts only through rule 1.)
+4. **Level `all`**: the message is **top-level** in a channel or group DM
+   whose [effective level](#notify-levels) for the recipient is `all` →
+   `message`.
+5. Otherwise nothing. In particular a reply in a thread the recipient does
+   not follow never alerts through level `all`, and with
+   `notify_threads: false` a reply in a followed channel or group DM thread
+   alerts only through rule 1.
 
-A DM that also mentions the recipient pushes once. Messages whose `ts` is
-more than 10 minutes from the sidecar's clock are not pushed, so a replay
-of the event log (a fresh database, a log rotation) does not push old
-history.
+Then the result is **held back** (nothing is queued) when the recipient is
+in do-not-disturb or quiet hours, has `desktop_mode: "none"`, or
+[muted](#mutes-and-do-not-disturb) the conversation, unless the mute has
+`mute_mentions: true` and rule 1 applied. The check happens when the
+message is ingested: a push held back is not sent later when DND ends. Each
+recipient gets at most one push per message (to each of their
+subscriptions). Messages whose `ts` is more than 10 minutes from the
+sidecar's clock are not pushed, so a replay of the event log (a fresh
+database, a log rotation) does not push old history.
 
-Nothing is queued for a recipient who is in do-not-disturb or quiet hours,
-whose `desktop_mode` is `none`, or who [muted](#mutes-and-do-not-disturb)
-the conversation (a mute with `mute_mentions: true` still lets a mention,
-`broadcast`, or `here` through; a DM is a mention only when it also
-`@`-mentions the recipient). The check happens when the message is
-ingested: a push held back is not sent later when DND ends.
+Clients deciding live alerts from the WebSocket should mirror this order,
+with `GET /v1/threads/following` for rule 2 and 3, `GET /v1/notify-levels`
+and `GET /v1/preferences/notifications` for rule 4, and their own keyword
+match (same folding as under [Activity](#activity)) for rule 1.
 
 Delivery runs in the background, oldest first: payloads are encrypted with
 `aes128gcm` (RFC 8291) and the request is signed with VAPID (RFC 8292,
@@ -1686,7 +1846,16 @@ Push payload (the JSON the service worker receives):
  "msgid": "dsc-0f3a", "ts": "2026-12-28T15:04:09.870Z"}
 ```
 
-`kind` is `dm` or `mention`. `conv` is the conversation address as the
+`kind` is `mention`, `reply`, `dm`, or `message` (rules 1 to 4 above). A
+`reply` push (and any other push for a thread reply) adds `"root"`, the
+thread's root msgid, so a click can open the thread:
+
+```json
+{"v": 1, "kind": "reply", "conv": "#lab", "from": "bob",
+ "msgid": "dsc-0f40", "root": "dsc-0f3a", "ts": "2026-12-28T15:05:00.000Z"}
+```
+
+`conv` is the conversation address as the
 recipient uses it (`#channel` or `@peer`). `body` (the message text without
 control characters, at most 200 characters) is added only when the
 operator sets `push_preview = true`: by default no message text passes

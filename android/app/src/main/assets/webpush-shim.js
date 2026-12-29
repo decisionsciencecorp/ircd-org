@@ -18,6 +18,17 @@
 //
 // The app answers over window.chatNative (androidx.webkit
 // addWebMessageListener, restricted to the configured origin).
+//
+// One app-only addition, for Notification settings > Notification delivery
+// (web/public/js/core/features.js): window.chatAppPush
+//
+//   delivery()        -> Promise<{mode, standard, private, error}>
+//   setDelivery(mode) -> the same, after switching ("standard" | "private")
+//
+// mode is the current choice; standard/private say whether each can work
+// on this device; error is a short code ("no-distributor",
+// "standard-unavailable", ...) or null. Anything else from the app is
+// rejected.
 (function () {
   'use strict';
   var bridge = window.chatNative;
@@ -173,6 +184,34 @@
       },
     });
   }
+
+  // ------------------------------------------------------------ delivery choice
+
+  var MODES = ['standard', 'private'];
+  var ERROR_RE = /^[a-z][a-z0-9_-]{0,39}$/i;
+
+  function deliveryOf(d) {
+    if (!d || typeof d !== 'object' || MODES.indexOf(d.mode) < 0) throw new DOMException('bad delivery state', 'AbortError');
+    return Object.freeze({
+      mode: d.mode,
+      standard: d.standard === true,
+      private: d.private === true,
+      error: typeof d.error === 'string' && ERROR_RE.test(d.error) ? d.error : null,
+    });
+  }
+
+  var appPush = Object.freeze({
+    delivery: function () {
+      return call('delivery').then(deliveryOf);
+    },
+    setDelivery: function (mode) {
+      if (typeof mode !== 'string' || MODES.indexOf(mode) < 0) {
+        return Promise.reject(new TypeError('mode must be "standard" or "private"'));
+      }
+      return call('set-delivery', { mode: mode }).then(deliveryOf);
+    },
+  });
+  Object.defineProperty(window, 'chatAppPush', { value: appPush, configurable: false, writable: false });
 
   bridge.postMessage(JSON.stringify({ id: 0, op: 'hello' }));
 })();

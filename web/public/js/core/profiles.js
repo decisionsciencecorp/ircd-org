@@ -289,7 +289,8 @@ export function shownName(profile, nick) {
 }
 
 /**
- * Presence for the profile card: 'dnd' (only known for yourself), 'offline',
+ * Presence for the profile card: 'dnd' (yourself; others' pause is a separate
+ * card row from GET /v1/people `paused`), 'offline',
  * 'away', or 'online'.
  */
 export function presenceOf({ offline = false, away = false, dnd = false } = {}) {

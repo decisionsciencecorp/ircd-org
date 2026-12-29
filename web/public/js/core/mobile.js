@@ -92,10 +92,12 @@ export function historyPlan(have, want) {
  * `forward`: offer Forward (features.canForward: the sidecar is up and the
  * message was sent).
  */
-export function messageActions({ own = false, where = 'main', pinned = false, threads = true, sheet = false, link = true, forward = false } = {}) {
+export function messageActions({ own = false, where = 'main', pinned = false, threads = true, sheet = false, link = true, forward = false, following = null } = {}) {
   const out = [];
   if (sheet) out.push({ id: 'react', label: 'Add reaction', icon: 'smile' });
   if (where === 'main' && threads) out.push({ id: 'reply', label: 'Reply in thread', icon: 'thread' });
+  // A top-level message's thread (`following` is null when it does not apply).
+  if (threads && following !== null) out.push({ id: 'follow', label: following ? 'Unfollow thread' : 'Follow thread', icon: following ? 'bellOff' : 'bell' });
   if (own) out.push({ id: 'edit', label: 'Edit message', icon: 'edit' });
   out.push({ id: 'pin', label: pinned ? 'Unpin from conversation' : 'Pin to conversation', icon: 'pin' });
   out.push({ id: 'save', label: 'Save for later', icon: 'bookmark' });
@@ -131,6 +133,8 @@ export function runMessageAction(id, { features, conv, msg, ui = {} }) {
       return ui.copyLink ? ui.copyLink() : false;
     case 'forward':
       return ui.forward ? ui.forward() : false;
+    case 'follow':
+      return ui.follow ? ui.follow() : false;
     default:
       return false;
   }

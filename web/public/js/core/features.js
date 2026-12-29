@@ -44,12 +44,28 @@
 // /v1/channels/{channel}/meta). Archived channels leave the forward targets,
 // and uploads and pins there are refused up front.
 //
-// Desktop notifications (opt-in): a DM or mention that arrives while the tab
-// is hidden, passes mute and do-not-disturb (notify-prefs.js alertFor), and
-// finds notification permission granted shows a browser Notification, unless
-// Web Push is on (the service worker shows that one). Permission is only
-// asked by enableNotifications(), from the user's click; never on load.
-// The same rule sets side.tabAlert (the tab-title dot).
+// Desktop notifications (opt-in): a message that arrives while the tab is
+// hidden and alerts by the sidecar's push rule (notify-prefs.js alertFor:
+// mention-like including your keywords, a reply in a thread you follow, a
+// 1:1 DM, or a top-level message at level `all`; then mutes, do-not-disturb
+// and `desktop_mode`), with notification permission granted, shows a
+// browser Notification, unless Web Push is on (the service worker shows
+// that one). Permission is only asked by enableNotifications(), from the
+// user's click; never on load. The same rule sets side.tabAlert (the
+// tab-title dot).
+//
+// Notification levels and following: GET /v1/notify-levels and
+// GET /v1/threads/following load on each session start (an older sidecar's
+// 404 leaves the defaults); your own replies, @mentions of you in replies,
+// and the thread route's `following` keep the followed set current.
+// GET /v1/people `paused` (refreshed with the unread poll) says who is in
+// do-not-disturb or quiet hours.
+//
+// Android app (`appPush`, the webpush-shim.js `window.chatAppPush`): the
+// notification delivery choice, Standard (Google push) or Private
+// (UnifiedPush). Switching deletes this device's subscription at the
+// sidecar, asks the app to switch, and subscribes again; a failure is
+// reported, never answered by moving back to the other mode.
 //
 // Injected: client, api, timers {setTimeout, clearTimeout}, now(), location,
 // isVisible(), createObjectURL/revokeObjectURL, push (core/push.js, or
@@ -77,7 +93,26 @@ import { byteLength, createDraftStore, DRAFT_SYNC_MS, draftKey, MAX_DRAFT_BYTES 
 import { createBlobCache, fileMessageUrl, uploadName } from './files.js';
 import { isSearchable, searchQueryError } from './search.js';
 import { DEFAULT_BROADCAST_CONFIRM, groupIndex, isGroupHandle } from './text.js';
-import { alertFor, alertPreview, dndActive as prefsDndActive, dndPresetBody, muteOf, quietTzStale, tzOffset } from './notify-prefs.js';
+import {
+  alertBody,
+  alertFor,
+  alertPreview,
+  dndActive as prefsDndActive,
+  dndPresetBody,
+  effectiveLevel,
+  emptyFollow,
+  followsThread,
+  LEVEL_ALL,
+  LEVEL_MENTIONS,
+  matchesKeywords,
+  mentionsMeDirectly,
+  muteOf,
+  noteFollow,
+  notifyExceptions,
+  quietTzStale,
+  tzOffset,
+  DELIVERY_MODES,
+} from './notify-prefs.js';
 import { createTriage } from './triage.js';
 import { createSectionStore } from './sections.js';
 import { canForwardMessage, createQuoteResolver, forwardTargets } from './forward.js';
@@ -103,6 +138,8 @@ export const THREAD_READ_DELAY_MS = 2_000;
 export const NOTICES = {
   down: 'History, threads, search, and files are unavailable right now. Chat still works.',
   needsApi: 'That needs the history service, which is not available right now.',
+  levelsOld: 'Notification levels need a newer version of the history service.',
+  followOld: 'Following threads needs a newer version of the history service.',
 };
 
 export function createFeatures({
@@ -121,6 +158,7 @@ export function createFeatures({
   isHidden = () => false,
   focusWindow = () => {},
   onNotificationOpen = null,
+  appPush = globalThis.chatAppPush || null,
 }) {
   const state = client.state;
   const config = client.config;
@@ -147,6 +185,7 @@ export function createFeatures({
   let groupDmsFetch = null;
   const readTimers = new Map();
   const memberWaits = new Map();
+  const followPending = new Set(); // roots with a follow / unfollow in flight
   const fileIndex = new Map();
   const drafts = createDraftStore({ storage, now });
   const draftTimers = new Map(); // draft key -> debounce timer
@@ -370,6 +409,7 @@ export function createFeatures({
     draftTimers.clear();
     draftChains.clear();
     memberWaits.clear();
+    followPending.clear();
     channelsFetch = null;
     groupDmsFetch = null;
     fileIndex.clear();
@@ -457,8 +497,7 @@ export function createFeatures({
     if (serverDrafts) drafts.merge(serverDrafts);
     publishDrafts();
     mutate((s) => {
-      s.side.people = (people?.people || []).slice();
-      s.side.notify.dndActive = Boolean(people?.dnd_active);
+      storePeople(s, people);
       s.side.members = new Set((channels?.channels || []).map(casefold));
     });
     storeGroupDms(gdms);
@@ -478,7 +517,73 @@ export function createFeatures({
     await refreshActivityCount(gen);
     await refreshGroups(gen);
     await refreshNotify(gen);
+    await refreshLevels(gen);
+    await refreshFollowing(gen);
     if (gen === session) await sections.load();
+    if (gen === session) loadPushDelivery();
+  }
+
+  /** GET /v1/people: the directory, your own pause, and who else is paused. */
+  function storePeople(s, people) {
+    s.side.people = (people?.people || []).slice();
+    s.side.notify.dndActive = Boolean(people?.dnd_active);
+    s.side.paused = new Set((Array.isArray(people?.paused) ? people.paused : []).filter((n) => typeof n === 'string').map(casefold));
+  }
+
+  async function refreshPeople(gen = session) {
+    const people = await api.people();
+    if (gen !== session) return;
+    const before = [...state.side.paused].sort().join(',');
+    const after = (Array.isArray(people?.paused) ? people.paused : []).map((n) => casefold(String(n))).sort().join(',');
+    const names = (people?.people || []).join(',');
+    if (before === after && names === (state.side.people || []).join(',')) return;
+    mutate((s) => storePeople(s, people));
+  }
+
+  /** GET /v1/notify-levels. Best effort: an older sidecar (404) keeps the defaults. */
+  async function refreshLevels(gen = session) {
+    let data;
+    try {
+      data = await api.notifyLevels();
+    } catch (e) {
+      if (!(e && e.status === 404)) log('api notify levels failed', e && e.status);
+      return;
+    }
+    if (gen !== session) return;
+    mutate((s) => {
+      s.side.notifyLevels = new Map();
+      for (const it of data?.levels || []) {
+        const p = parseConvLabel(it?.conv);
+        if (p && p.type === 'channel' && (it.level === LEVEL_ALL || it.level === LEVEL_MENTIONS)) {
+          s.side.notifyLevels.set(p.key, { conv: it.conv, level: it.level });
+        }
+      }
+      s.side.notifyLevelsRev += 1;
+    });
+  }
+
+  /**
+   * GET /v1/threads/following. Best effort: an older sidecar (404) leaves
+   * the default rule alone (you wrote the root, replied, were mentioned, or
+   * it is a 1:1 DM).
+   */
+  async function refreshFollowing(gen = session) {
+    let data;
+    try {
+      data = await api.threadFollowing({ limit: 1000 });
+    } catch (e) {
+      if (!(e && e.status === 404)) log('api thread following failed', e && e.status);
+      return;
+    }
+    if (gen !== session) return;
+    mutate((s) => {
+      const f = emptyFollow();
+      for (const r of data?.roots || []) if (typeof r === 'string') f.roots.add(r);
+      for (const r of data?.unfollowed || []) if (typeof r === 'string') f.unfollowed.add(r);
+      f.loaded = true;
+      f.rev = s.side.follow.rev + 1;
+      s.side.follow = f;
+    });
   }
 
   // ---------------------------------------------------------------- mute and do-not-disturb
@@ -593,6 +698,7 @@ export function createFeatures({
         if (visible) client.refreshPresence();
         await refreshUnread(gen);
         await refreshActivityCount(gen);
+        await refreshPeople(gen); // who is paused (do-not-disturb, quiet hours)
         if (hasGroupDms()) await fetchGroupDms(); // renames by other members
       } catch (e) {
         handleError(e, 'poll');
@@ -973,32 +1079,87 @@ export function createFeatures({
     }
   }
 
+  /**
+   * A conversation for follow decisions: an object, an open conversation's
+   * name, or a sidecar label (`#chan` / `@peer`; a conversation not open
+   * here gets an empty stand-in, so only the follow sets decide).
+   */
+  function followConv(x) {
+    if (!x) return null;
+    if (typeof x === 'object') return x;
+    const name = String(x);
+    if (name.startsWith('#') || name.startsWith('@')) {
+      const p = parseConvLabel(name);
+      if (!p) return null;
+      return state.conversations.get(p.key) || { key: p.key, name: p.name, type: p.type, log: { byMsgid: new Map(), items: [] } };
+    }
+    return getConversation(state, name);
+  }
+
+  /** The viewer's keywords (GET /v1/preferences/notifications), or []. */
+  function keywords() {
+    const k = state.side.notify.prefs?.keywords;
+    return Array.isArray(k) ? k : [];
+  }
+
+  /** Whether the viewer follows the thread rooted at `root` in `conv` (core/notify-prefs.js). */
+  function isFollowing(conv, root, { except = null } = {}) {
+    if (!conv || !root) return false;
+    const me = self();
+    const rootMsg = conv.log.byMsgid.get(root) || null;
+    return followsThread(state.side.follow, root, {
+      dm: conv.type === 'dm',
+      rootMine: Boolean(rootMsg && isAuthor(rootMsg, me)),
+      rootMentionsMe: Boolean(rootMsg && mentionsMeDirectly(rootMsg.text, me)),
+      replied: conv.log.items.some((m) => m !== except && m.replyTo === root && isAuthor(m, me)),
+    });
+  }
+
+  /** A keyword match counts in channels and group DMs, for replies only in followed threads. */
+  function keywordHit(conv, msg, follows) {
+    if (conv.type !== 'channel' || (msg.replyTo && !follows)) return false;
+    return matchesKeywords(msg.text, keywords());
+  }
+
+  /** The level of a channel or group DM for alerts; null for a 1:1 DM. */
+  function levelOf(conv) {
+    if (!conv || conv.type !== 'channel') return null;
+    return effectiveLevel(state.side.notifyLevels.get(conv.key)?.level, {
+      groupDm: isGroupDmName(conv.name),
+      defaultLevel: state.side.notify.prefs?.notify_level,
+    });
+  }
+
   function onIncoming(ev) {
     const conv = getConversation(state, ev.target);
     const msg = ev.msg;
     if (!conv || !msg) return;
+    const reply = Boolean(msg.replyTo);
+    // Follow state as it was before this message (the sidecar decides the same way).
+    const follows = reply ? isFollowing(conv, msg.replyTo, { except: msg }) : false;
+    const keyword = keywordHit(conv, msg, follows);
+    // Keyword matches count in the mentions badge, like the sidecar's `keyword` items.
+    const mention = Boolean(ev.mention) || keyword;
     const here = conv.key === state.activeKey && visible && !conv.manualUnread;
     if (here) {
       scheduleRead(conv);
-    } else if (!msg.replyTo || ev.mention) {
-      client.apply({ type: 'bumpUnread', target: conv.name, mention: Boolean(ev.mention), top: !msg.replyTo });
+    } else if (!reply || mention) {
+      client.apply({ type: 'bumpUnread', target: conv.name, mention, top: !reply });
     }
-    let notify = Boolean(ev.mention);
-    if (!notify && msg.replyTo) {
-      const root = conv.log.byMsgid.get(msg.replyTo);
-      const me = self();
-      notify = Boolean(
-        (root && isAuthor(root, me)) ||
-          conv.log.items.some((m) => m !== msg && m.replyTo === msg.replyTo && isAuthor(m, me)),
-      );
-    }
-    if (notify) bumpActivity();
+    // Activity: mention-like items, and `reply` items for followers of the thread.
+    if (mention || (reply && follows)) bumpActivity();
     if (msg.fileId && !msg.file && ok()) resolveFile(conv, msg);
-    alertIncoming(conv, msg, Boolean(ev.mention));
+    alertIncoming(conv, msg, { mention, follows });
+    // Being @mentioned in a reply follows the thread (unless you unfollowed it).
+    if (reply && mentionsMeDirectly(msg.text, self())) {
+      mutate((s) => {
+        noteFollow(s.side.follow, msg.replyTo, 'mention');
+      });
+    }
     // An open thread pane on screen reads its new replies.
     const t = state.side.thread;
-    if (here && msg.replyTo && t && t.key === conv.key && t.root === msg.replyTo) scheduleThreadRead(t.root);
-    triage.onIncoming({ label: convLabel(conv), msg, mention: Boolean(ev.mention) });
+    if (here && reply && t && t.key === conv.key && t.root === msg.replyTo) scheduleThreadRead(t.root);
+    triage.onIncoming({ label: convLabel(conv), msg, mention });
   }
 
   /** POST /v1/threads/{root}/read, best effort (an older sidecar answers 404). */
@@ -1049,29 +1210,48 @@ export function createFeatures({
     });
   }
 
+  /**
+   * The alert kind for a new message from someone else in `conv`
+   * (core/notify-prefs.js alertFor, the sidecar's push rule), or null.
+   */
+  function alertKindFor(conv, msg, { mention = false, follows = false } = {}) {
+    if (msg.kind === 'notice' || isAuthor(msg, self())) return null;
+    const prefs = state.side.notify.prefs;
+    return alertFor({
+      dm: conv.type === 'dm',
+      reply: Boolean(msg.replyTo),
+      mention,
+      follows,
+      notifyThreads: prefs?.notify_threads !== false,
+      level: levelOf(conv) || LEVEL_MENTIONS,
+      mute: muteOf(state.side.mutes, conv),
+      dnd: features.dndActive(),
+      desktopMode: prefs?.desktop_mode || 'all',
+    });
+  }
+
   /** A new message from someone else: tab-title dot and desktop notification. */
-  function alertIncoming(conv, msg, mention) {
-    if (msg.kind === 'notice' || isAuthor(msg, self())) return;
-    const dm = conv.type === 'dm';
-    if (!alertFor({ dm, mention, mute: muteOf(state.side.mutes, conv), dnd: features.dndActive() })) return;
+  function alertIncoming(conv, msg, flags) {
+    const kind = alertKindFor(conv, msg, flags);
+    if (!kind) return;
     if (!isHidden()) return;
     if (!state.side.tabAlert) {
       mutate((s) => {
         s.side.tabAlert = true;
       });
     }
-    showNotification(conv, msg, dm);
+    showNotification(conv, msg, kind);
   }
 
-  function showNotification(conv, msg, dm) {
+  function showNotification(conv, msg, kind) {
     if (notifyPermission() !== 'granted') return;
     if (state.side.push === 'on') return; // Web Push shows it (sw.js); never two
-    if (state.side.notify.prefs?.desktop_mode === 'none') return;
+    const dm = conv.type === 'dm';
     const label = convLabel(conv);
     const from = msg.author || 'Someone';
     const title = dm ? from : `${from} in ${features.title(conv)}`;
     const text = alertPreview(msg.text);
-    const body = msg.kind === 'action' ? `* ${from} ${text}` : text || (dm ? 'Sent you a message' : 'Mentioned you');
+    const body = msg.kind === 'action' ? `* ${from} ${text}` : text || alertBody(kind);
     const target = { conv: label, msgid: msg.msgid || null, root: msg.replyTo || null };
     let n;
     try {
@@ -1153,6 +1333,65 @@ export function createFeatures({
       s.side.groupDms.delete(key); // a group DM you left is gone from the sidebar
       if (s.side.thread && s.side.thread.key === key) s.side.thread = null;
     });
+  }
+
+  // ---------------------------------------------------------------- Android push delivery
+
+  /** A delivery state from the app, checked field by field; null if malformed. */
+  function deliveryState(d) {
+    if (!d || typeof d !== 'object' || !DELIVERY_MODES.includes(d.mode)) return null;
+    return {
+      mode: d.mode,
+      standard: d.standard === true,
+      private: d.private === true,
+      error: typeof d.error === 'string' && d.error ? d.error.slice(0, 40) : null,
+      busy: false,
+    };
+  }
+
+  async function loadPushDelivery() {
+    if (!appPush || typeof appPush.delivery !== 'function') return null;
+    try {
+      const d = deliveryState(await appPush.delivery());
+      if (d) {
+        mutate((s) => {
+          s.side.pushDelivery = { ...d, busy: Boolean(s.side.pushDelivery?.busy) };
+        });
+      }
+      return d;
+    } catch (e) {
+      log('push delivery failed', e && e.message);
+      return null;
+    }
+  }
+
+  async function setPushDelivery(mode) {
+    if (!appPush || typeof appPush.setDelivery !== 'function' || !DELIVERY_MODES.includes(mode)) return false;
+    const cur = state.side.pushDelivery;
+    if (cur?.busy) return false;
+    if (cur && cur.mode === mode && state.side.push === 'on') return true;
+    const setBusy = (busy, extra = {}) => mutate((s) => {
+      s.side.pushDelivery = { ...(s.side.pushDelivery || { mode, standard: false, private: false }), ...extra, busy };
+    });
+    setBusy(true, { error: null });
+    let status = null;
+    try {
+      // The old endpoint goes first: at the sidecar, then in the app.
+      if (push && ok()) await push.disable();
+      const d = deliveryState(await appPush.setDelivery(mode));
+      if (!d || d.mode !== mode) throw new Error('rejected');
+      setBusy(true, { ...d, error: null });
+      if (push && ok()) status = await syncPush(session, { prompt: true });
+      const after = (await loadPushDelivery()) || d;
+      const error = status === null || status === 'on' ? null : after.error || (status === 'denied' ? 'denied' : 'failed');
+      setBusy(false, { ...after, error });
+      return status === 'on';
+    } catch (e) {
+      log('push delivery switch failed', e && e.message);
+      const after = await loadPushDelivery();
+      setBusy(false, { ...(after || {}), error: after?.error || 'failed' });
+      return false;
+    }
   }
 
   // ---------------------------------------------------------------- tags, DMs, reconcile
@@ -1271,6 +1510,9 @@ export function createFeatures({
           t.error = null;
           t.hasMore = Boolean(data.has_more);
         }
+        // The sidecar's follow state for this thread (absent on an older sidecar).
+        const r = data.parent?.reply_to || data.parent?.msgid || root;
+        if (typeof data.following === 'boolean' && !followPending.has(r)) noteFollow(s.side.follow, r, 'known', data.following);
       });
     } catch (e) {
       if (gen !== session) return;
@@ -1640,6 +1882,171 @@ export function createFeatures({
     resumeNotifications: () => putPrefs({ dnd_until: null }),
     /** Turn quiet hours off. */
     clearQuietHours: () => putPrefs({ quiet_start: null, quiet_end: null, quiet_tz: null }),
+
+    // ---- notification settings, levels, keywords, following
+    /** The viewer's keywords (for highlighting and alerts). */
+    keywords,
+    /**
+     * Save the Notification settings dialog (core/notify-prefs.js
+     * settingsBody). Resolves {ok} or {ok: false, error} with text for the
+     * dialog; nothing is toasted.
+     */
+    async saveNotificationSettings(body) {
+      if (!ok()) return { ok: false, error: NOTICES.needsApi };
+      const gen = session;
+      try {
+        const prefs = await api.putNotificationPrefs(body);
+        if (gen === session) mutate((s) => storePrefs(s, prefs));
+        return { ok: true };
+      } catch (e) {
+        handleError(e, 'notification prefs');
+        return { ok: false, error: errorText(e) };
+      }
+    },
+    /** Re-read preferences, mutes, and levels (the settings dialog opened). */
+    async refreshNotifySettings() {
+      if (!ok()) return;
+      const gen = session;
+      await refreshNotify(gen);
+      await refreshLevels(gen);
+    },
+    /**
+     * A channel's or group DM's level: {override, effective, groupDm}, or
+     * null for a 1:1 DM (no level: DMs always alert).
+     */
+    notifyLevelOf(conv) {
+      if (!conv || conv.type !== 'channel') return null;
+      return {
+        override: state.side.notifyLevels.get(conv.key)?.level || null,
+        effective: levelOf(conv),
+        groupDm: isGroupDmName(conv.name),
+      };
+    },
+    /** Set (`all` | `mentions`) or with null remove a conversation's level. */
+    async setNotifyLevel(conv, level) {
+      if (!conv || conv.type !== 'channel' || !needApi()) return false;
+      const key = conv.key;
+      const label = convLabel(conv);
+      const before = state.side.notifyLevels.get(key) || null;
+      const next = level === LEVEL_ALL || level === LEVEL_MENTIONS ? { conv: label, level } : null;
+      const apply = (v) => mutate((s) => {
+        if (v) s.side.notifyLevels.set(key, v);
+        else s.side.notifyLevels.delete(key);
+        s.side.notifyLevelsRev += 1;
+      });
+      apply(next);
+      try {
+        if (next) await api.putNotifyLevel(label, level);
+        else await api.deleteNotifyLevel(label);
+        return true;
+      } catch (e) {
+        apply(before);
+        client.toast(e && e.status === 404 && !next ? NOTICES.levelsOld : errorText(e));
+        handleError(e, 'notify level');
+        return false;
+      }
+    },
+    /** Conversations with a level override or a mute, for the settings dialog. */
+    notifyExceptions: () => notifyExceptions({ levels: state.side.notifyLevels, mutes: state.side.mutes, title: (l) => features.title(l) }),
+    /** Back to the defaults for one exception row: no level override, no mute. */
+    async resetException(row) {
+      if (!row || !needApi()) return false;
+      const p = parseConvLabel(row.conv);
+      const conv = (p && state.conversations.get(p.key)) || (p ? { key: p.key, name: p.name, type: p.type } : null);
+      if (!conv) return false;
+      let done = true;
+      if (row.level) {
+        const before = state.side.notifyLevels.get(row.key) || null;
+        mutate((s) => {
+          s.side.notifyLevels.delete(row.key);
+          s.side.notifyLevelsRev += 1;
+        });
+        try {
+          await api.deleteNotifyLevel(row.conv);
+        } catch (e) {
+          mutate((s) => {
+            if (before) s.side.notifyLevels.set(row.key, before);
+            s.side.notifyLevelsRev += 1;
+          });
+          client.toast(errorText(e));
+          handleError(e, 'notify level');
+          done = false;
+        }
+      }
+      if (row.muted) done = (await setMuteState(conv, null)) && done;
+      return done;
+    },
+
+    /** Whether you follow the thread rooted at `root` in a conversation (object, name, or label). */
+    isFollowing(convOrName, root) {
+      return isFollowing(followConv(convOrName), root);
+    },
+    /**
+     * Follow (`follow` true) or unfollow a thread: PUT / DELETE
+     * /v1/threads/{root}/follow. Optimistic; rolled back with a toast on
+     * failure. Following also marks the replies read.
+     */
+    async setFollowing(convOrName, root, follow) {
+      const conv = followConv(convOrName);
+      if (!conv || !root || !needApi()) return false;
+      const f = state.side.follow;
+      const before = { roots: f.roots.has(root), unfollowed: f.unfollowed.has(root), off: f.off.has(root) };
+      const was = isFollowing(conv, root);
+      const want = Boolean(follow);
+      followPending.add(root);
+      mutate((s) => {
+        noteFollow(s.side.follow, root, want);
+      });
+      triage.setFollowing(root, want);
+      const gen = session;
+      try {
+        const item = await (want ? api.followThread(root) : api.unfollowThread(root));
+        if (gen !== session) return false;
+        const now = typeof item?.following === 'boolean' ? item.following : want;
+        mutate((s) => {
+          noteFollow(s.side.follow, root, now);
+        });
+        triage.setFollowing(root, now);
+        return true;
+      } catch (e) {
+        if (gen !== session) return false;
+        mutate((s) => {
+          const g = s.side.follow;
+          for (const k of ['roots', 'unfollowed', 'off']) {
+            if (before[k]) g[k].add(root);
+            else g[k].delete(root);
+          }
+          g.rev += 1;
+        });
+        triage.setFollowing(root, was);
+        client.toast(e && e.status === 404 ? NOTICES.followOld : errorText(e));
+        handleError(e, 'follow');
+        return false;
+      } finally {
+        followPending.delete(root);
+      }
+    },
+
+    /** Whether `nick` is in do-not-disturb or quiet hours (GET /v1/people `paused`). */
+    isPaused(nick) {
+      if (!nick) return false;
+      const k = casefold(nick);
+      if ([state.self.nick, state.self.account].some((n) => n && casefold(n) === k)) return features.dndActive();
+      return state.side.paused.has(k);
+    },
+
+    // ---- Android app: notification delivery
+    /** {mode, standard, private, error, busy} inside the Android app; null elsewhere. */
+    pushDelivery: () => state.side.pushDelivery,
+    /** Ask the app for its delivery state again. */
+    loadPushDelivery,
+    /**
+     * Switch delivery (`standard` | `private`): delete this device's
+     * subscription at the sidecar (DELETE /v1/push/subscribe/{id}) and in the
+     * app, switch, and subscribe again. Resolves true when notifications are
+     * on afterwards. A failure stays on the chosen mode and sets `error`.
+     */
+    setPushDelivery,
 
     isOk: ok,
     isPerson,

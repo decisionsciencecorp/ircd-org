@@ -83,8 +83,10 @@ class Api:
         return json.loads(raw) if raw else None
 
 
-def run(name, doc, flow, users=("alice", "bob"), extra=()):
-    """`extra`: more lab accounts with no browser (for raw IRC clients)."""
+def run(name, doc, flow, users=("alice", "bob"), extra=(), configure=None, init_scripts=None, launch_args=None):
+    """`extra`: more lab accounts with no browser (for raw IRC clients).
+    `configure(stack)` runs before the stack starts and may return a cleanup
+    callable. `init_scripts`: {page key: [scripts]} added before sign-in."""
     ap = argparse.ArgumentParser(description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--shots", default="e2e-shots")
     ap.add_argument("--headed", action="store_true")
@@ -107,7 +109,10 @@ def run(name, doc, flow, users=("alice", "bob"), extra=()):
 
     signal.signal(signal.SIGTERM, on_term)
     ok = False
+    cleanup = None
     try:
+        if configure:
+            cleanup = configure(stack)
         stack.start()
         with sync_playwright() as pw:
             c = Ctx()
@@ -124,11 +129,14 @@ def run(name, doc, flow, users=("alice", "bob"), extra=()):
                 shot(page, c.shots, f"{name}-{label}-390x844.png")
 
             c.mobile = mobile
-            browser = pw.chromium.launch(headless=not args.headed)
+            browser = pw.chromium.launch(headless=not args.headed, args=launch_args or [])
             try:
                 for key, user in zip("ABCD", users):
                     c.users[key] = (user, stack.accounts[user])
-                    page = browser.new_context(ignore_https_errors=True, viewport=DESKTOP).new_page()
+                    ctx = browser.new_context(ignore_https_errors=True, viewport=DESKTOP)
+                    for script in (init_scripts or {}).get(key, ()):
+                        ctx.add_init_script(script)
+                    page = ctx.new_page()
                     c.watch.attach(page, key)
                     c.pages[key] = page
                     sign_in_remember(page, c.base, user, stack.accounts[user])
@@ -136,6 +144,7 @@ def run(name, doc, flow, users=("alice", "bob"), extra=()):
                     expect(channel_item(page, "#general")).to_be_visible(timeout=15_000)
                     c.api[key] = Api(c, key)
                 c.a, c.b = c.pages["A"], c.pages["B"]
+                c.browser = browser
                 flow(c)
                 c.watch.check()
                 log("PASS")
@@ -157,6 +166,8 @@ def run(name, doc, flow, users=("alice", "bob"), extra=()):
         log("FAIL")
     finally:
         stack.close()
+        if cleanup:
+            cleanup()
     return 0 if ok else 1
 
 

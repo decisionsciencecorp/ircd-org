@@ -69,4 +69,44 @@ class BridgeMessageTest {
         assertEquals("granted", JSONObject(BridgeMessage.state("granted")).getString("permission"))
         assertEquals("resubscribe", JSONObject(BridgeMessage.resubscribe()).getString("event"))
     }
+
+    @Test
+    fun parsesDeliveryOps() {
+        assertEquals(BridgeMessage.Request(7, "delivery", null), BridgeMessage.parse("""{"id":7,"op":"delivery"}"""))
+        assertEquals(
+            BridgeMessage.Request(8, "set-delivery", null, PushMode.PRIVATE),
+            BridgeMessage.parse("""{"id":8,"op":"set-delivery","mode":"private"}"""),
+        )
+        assertEquals(
+            PushMode.STANDARD,
+            BridgeMessage.parse("""{"id":9,"op":"set-delivery","mode":"standard"}""")?.mode,
+        )
+        // Only set-delivery carries a mode.
+        assertNull(BridgeMessage.parse("""{"id":9,"op":"delivery","mode":"private"}""")?.mode)
+        for (m in listOf(
+            """{"id":1,"op":"set-delivery"}""",
+            """{"id":1,"op":"set-delivery","mode":"google"}""",
+            """{"id":1,"op":"set-delivery","mode":"Private"}""",
+            """{"id":1,"op":"set-delivery","mode":1}""",
+            """{"id":1,"op":"set-delivery","mode":null}""",
+            """{"id":1,"op":"set_delivery","mode":"private"}""",
+        )) {
+            assertNull(m, BridgeMessage.parse(m))
+        }
+    }
+
+    @Test
+    fun deliveryState() {
+        val on = BridgeMessage.delivery(PushChoice.State(PushMode.STANDARD, canStandard = true, canPrivate = false, error = null))
+        assertEquals("standard", on.getString("mode"))
+        assertTrue(on.getBoolean("standard"))
+        assertEquals(false, on.getBoolean("private"))
+        assertTrue(on.isNull("error"))
+
+        val off = BridgeMessage.delivery(PushChoice.State(PushMode.PRIVATE, false, true, "no-distributor"))
+        assertEquals("private", off.getString("mode"))
+        assertEquals("no-distributor", off.getString("error"))
+        val wrapped = JSONObject(BridgeMessage.ok(10, off)).getJSONObject("result")
+        assertEquals("private", wrapped.getString("mode"))
+    }
 }

@@ -402,6 +402,12 @@ export function createApi({
     threads: ({ before, limit } = {}) => get('/v1/threads', { before, limit }),
     /** Mark a thread's replies read; returns the thread in the list shape. */
     threadRead: (msgid) => request('POST', `/v1/threads/${seg(msgid)}/read`),
+    /** Follow the thread rooted at `msgid`; returns the thread in the list shape (`following: true`). */
+    followThread: (msgid) => request('PUT', `/v1/threads/${seg(msgid)}/follow`, { json: {} }),
+    /** Unfollow it (an explicit choice); same shape, `following: false`. */
+    unfollowThread: (msgid) => request('DELETE', `/v1/threads/${seg(msgid)}/follow`),
+    /** {roots: [msgid], unfollowed: [msgid], has_more}: the caller's follow state for live alerts. */
+    threadFollowing: ({ limit } = {}) => get('/v1/threads/following', { limit }),
     messages: (conv, { before, limit, topLevel } = {}) =>
       get('/v1/messages', { conv, before, limit, top_level: topLevel ? 1 : undefined }),
     context: (msgid, { limit } = {}) => get(`/v1/messages/${seg(msgid)}/context`, { limit }),
@@ -450,10 +456,16 @@ export function createApi({
     mute: (conv, muteMentions = false) =>
       request('PUT', `/v1/mutes/${seg(conv)}`, { json: { mute_mentions: Boolean(muteMentions) } }),
     unmute: (conv) => request('DELETE', `/v1/mutes/${seg(conv)}`),
-    /** {dnd_until, quiet_start, quiet_end, quiet_tz, desktop_mode, dnd_active, quiet_active} */
+    /** {dnd_until, quiet_start, quiet_end, quiet_tz, desktop_mode, notify_level, notify_threads, keywords, dnd_active, quiet_active} */
     notificationPrefs: () => get('/v1/preferences/notifications'),
     /** Partial update: absent fields keep, null clears. Returns the full object. */
     putNotificationPrefs: (fields) => request('PUT', '/v1/preferences/notifications', { json: { ...(fields || {}) } }),
+    /** {levels: [{conv, level}]}: the caller's per-conversation notify levels. */
+    notifyLevels: () => get('/v1/notify-levels'),
+    /** Set a channel's or group DM's level (`all` | `mentions`); returns {conv, level}. */
+    putNotifyLevel: (conv, level) => request('PUT', `/v1/notify-levels/${seg(conv)}`, { json: { level } }),
+    /** Remove the override (back to the default). */
+    deleteNotifyLevel: (conv) => request('DELETE', `/v1/notify-levels/${seg(conv)}`),
 
     // ---------------------------------------------------------------- sidebar sections
     /** {sections: [{id, name, collapsed, convs}]}: the caller's own custom sections, in order. */

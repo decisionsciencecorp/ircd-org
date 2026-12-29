@@ -11,6 +11,10 @@ import org.json.JSONObject
  *  "ts": "2026-12-28T15:04:09.870Z", "body": "only with push_preview"}
  * ```
  *
+ * `kind` is `mention`, `reply` (in a thread the user follows), `dm`, or
+ * `message` (a conversation set to all new messages). A thread reply also
+ * names its `root`, and a tap opens the thread.
+ *
  * Title and text follow the web client's service worker (web/public/sw.js,
  * notificationFor), so a push reads the same in a browser and in the app.
  */
@@ -21,17 +25,20 @@ data class PushPayload(
     val from: String,
     val body: String?,
     val msgid: String?,
+    /** The thread root of a reply, when the payload names a valid one. */
+    val root: String? = null,
 ) {
     val isDm: Boolean get() = kind == "dm"
 
     // Group DMs (`#gdm-...`) are named by the page; the raw channel name never shows.
+    // A 1:1 DM (`@peer`) is titled by the sender alone, whatever the kind.
     val title: String get() = when {
-        isDm || conv == null -> from
+        isDm || conv == null || conv.startsWith("@") -> from
         conv.startsWith("#gdm-", ignoreCase = true) -> "$from in a group message"
         else -> "$from in $conv"
     }
 
-    val text: String get() = body ?: if (isDm) "Sent you a message" else "Mentioned you"
+    val text: String get() = body ?: KIND_TEXT[kind] ?: KIND_TEXT.getValue("mention")
 
     /** Notifications for one conversation replace each other (sw.js: tag `conv:<label>`). */
     val tag: String get() = if (conv != null) "conv:$conv" else "chat"
@@ -39,6 +46,14 @@ data class PushPayload(
     companion object {
         /** Longest field kept from a payload; the sidecar sends far less. */
         const val MAX_FIELD_CHARS = 300
+
+        /** Text when the operator keeps message previews off (sw.js KIND_TEXT). */
+        val KIND_TEXT = mapOf(
+            "dm" to "Sent you a message",
+            "mention" to "Mentioned you",
+            "reply" to "Replied in a thread",
+            "message" to "New message",
+        )
 
         /** Parse UTF-8 payload bytes; null for anything that is not a JSON object. */
         fun parse(bytes: ByteArray): PushPayload? {
@@ -59,6 +74,7 @@ data class PushPayload(
                 from = str("from") ?: "Someone",
                 body = str("body"),
                 msgid = str("msgid"),
+                root = DeepLink.validMsgid(str("root")),
             )
         }
     }

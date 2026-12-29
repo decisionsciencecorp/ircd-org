@@ -5,11 +5,14 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- Camera capture goes through the camera app (ACTION_IMAGE_CAPTURE), so
-         the app itself needs no CAMERA permission. -->
+         the app itself needs no CAMERA permission. Google Play services is
+         queried only to say whether Standard (Google push) delivery can
+         work on this device. -->
     <queries>
         <intent>
             <action android:name="android.media.action.IMAGE_CAPTURE" />
         </intent>
+        <package android:name="com.google.android.gms" />
     </queries>
 
     <application

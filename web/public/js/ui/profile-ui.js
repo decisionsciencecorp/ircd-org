@@ -95,7 +95,7 @@ export function statusBadge(view, nick, { where, customEmoji = null, now = Date.
  * The profile card. `presence` is core/profiles.js presenceOf(); actions:
  * onMessage() (others), onEdit() and onStatus() (yourself).
  */
-export function profileCard({ view, nick, isSelf, presence, customEmoji = null, now = Date.now(), onMessage, onEdit, onStatus }) {
+export function profileCard({ view, nick, isSelf, presence, paused = false, customEmoji = null, now = Date.now(), onMessage, onEdit, onStatus }) {
   const p = view ? view.get(nick) : null;
   const st = view ? view.status(nick) : null;
   const shown = (p && p.displayName) || nick;
@@ -123,6 +123,15 @@ export function profileCard({ view, nick, isSelf, presence, customEmoji = null, 
       h('span', { class: `presence ${presence === 'online' ? '' : presence}`.trim(), 'aria-hidden': 'true' }),
       h('span', {}, PRESENCE_LABEL[presence] || presence),
     ),
+    // Someone else in do-not-disturb or quiet hours (yourself: the presence says so).
+    paused && presence !== 'dnd'
+      ? h(
+          'div',
+          { class: 'profile-card-row profile-card-paused', dataset: { testid: 'profile-card-paused' } },
+          h('span', { class: 'paused-glyph', 'aria-hidden': 'true' }, icon('moon', { size: 14 })),
+          h('span', {}, 'Notifications paused'),
+        )
+      : null,
     st
       ? h(
           'div',

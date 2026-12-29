@@ -424,3 +424,42 @@ test('service worker: a group DM push never shows the raw #gdm- name', async () 
   assert.equal(n.title, 'bob in a group message');
   assert.equal(n.options.data.conv, '#gdm-0000000000aa', 'a click still opens it');
 });
+
+test('service worker: reply and message pushes have their own wording; a reply click opens its thread', async () => {
+  const w = loadWorker();
+  await w.fire('push', pushEvent({ v: 1, kind: 'reply', conv: '#lab', from: 'bob', msgid: 'dsc-9', root: 'dsc-1' }));
+  await w.fire('push', pushEvent({ v: 1, kind: 'message', conv: '#gdm-0a1b2c3d4e5f', from: 'carol', msgid: 'dsc-10' }));
+  await w.fire('push', pushEvent({ v: 1, kind: 'reply', conv: '@bob', from: 'bob', msgid: 'dsc-11', root: 'dsc-3' }));
+  await w.fire('push', pushEvent({ v: 1, kind: 'reply', conv: '#lab', from: 'bob', msgid: 'dsc-12', root: 'bad root!' }));
+  const shown = w.plain(w.shown);
+  assert.deepEqual(shown.map((n) => [n.title, n.options.body]), [
+    ['bob in #lab', 'Replied in a thread'],
+    ['carol in a group message', 'New message'],
+    ['bob', 'Replied in a thread'],
+    ['bob in #lab', 'Replied in a thread'],
+  ]);
+  assert.deepEqual(shown[0].options.data, { conv: '#lab', msgid: 'dsc-9', root: 'dsc-1' });
+  assert.deepEqual(shown[3].options.data, { conv: '#lab', msgid: 'dsc-12' }, 'a bad root is dropped');
+
+  // A click with a window open passes the root; with none, the thread permalink opens.
+  const front = clientWindow('https://chat.test/', { focused: true });
+  const w2 = loadWorker({ windows: [front] });
+  await w2.fire('notificationclick', clickEvent({ conv: '#lab', msgid: 'dsc-9', root: 'dsc-1' }));
+  assert.deepEqual(front.messages, [{ type: 'push-open', conv: '#lab', msgid: 'dsc-9', root: 'dsc-1' }]);
+  const w3 = loadWorker({ windows: [] });
+  await w3.fire('notificationclick', clickEvent({ conv: '#lab', msgid: 'dsc-9', root: 'dsc-1' }));
+  await w3.fire('notificationclick', clickEvent({ conv: '#lab', root: 'dsc-1' }));
+  assert.deepEqual(w3.opened, ['/?conv=%23lab#/c/%23lab/t/dsc-1/m/dsc-9', '/?conv=%23lab#/c/%23lab/t/dsc-1']);
+  const hash = new URL(w3.opened[0], 'https://chat.test').hash;
+  assert.deepEqual(parsePermalink(hash), { conv: '#lab', msgid: 'dsc-9', root: 'dsc-1' });
+});
+
+test('Notification settings (#slice19): the dialog, header menu, and follow button exist with their test ids', () => {
+  const html = read('index.html');
+  for (const id of [
+    'notify-settings-dialog', 'notify-default-mentions', 'notify-default-all', 'notify-threads', 'keyword-input', 'keyword-add',
+    'keyword-list', 'quiet-enabled', 'quiet-start', 'quiet-end', 'notify-exceptions', 'push-delivery', 'push-delivery-standard',
+    'push-delivery-private', 'notify-settings-save', 'user-menu-notifications', 'notify-button', 'thread-follow', 'paused-note',
+  ]) assert.match(html, new RegExp(`data-testid="${id}"`), id);
+  assert.match(read('sw.js'), /'\/js\/ui\/notify-settings\.js'/);
+});

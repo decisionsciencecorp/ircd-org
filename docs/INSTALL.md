@@ -207,8 +207,8 @@ Open the page, sign in with an `[[accounts]]` name, and confirm the channel list
 ## 6. Android app (optional)
 
 `android/` is a thin native wrapper around the same web client. It adds
-background notifications through UnifiedPush and opens the message when
-a notification is tapped. Details: [android/README.md](../android/README.md).
+background notifications (Google push by default, UnifiedPush as an opt-in
+"Private" setting) and opens the message when a notification is tapped. Details: [android/README.md](../android/README.md).
 
 Server side, nothing new is needed beyond a working install with `apiEnabled`
 true and a `[push]` section in the sidecar config (sidecar `docs/API.md`,
@@ -227,9 +227,11 @@ gradle wrapper --gradle-version 8.14.3 \
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Add `-PorgChat.fcm=true` to bundle the embedded FCM distributor for phones
-without a UnifiedPush app. It needs no `google-services.json`. Never commit
-one, or any key.
+The normal build bundles the embedded FCM distributor (`orgChat.fcm`, on by
+default) for Standard (Google push) delivery. It needs no
+`google-services.json`. Never commit one, or any key. Add
+`-PorgChat.fcm=false` for a build without Google code; users then need a
+UnifiedPush app.
 
 Each device needs a runtime config file. No URL is compiled in. Start from
 [android/org-chat.properties.example](../android/org-chat.properties.example):
@@ -248,10 +250,13 @@ adb push org-chat.properties \
 Alternatively, the user can pick the file on the app's setup screen. The file
 holds no passwords; users sign in on the page.
 
-For notifications, each user installs a UnifiedPush distributor such as ntfy,
-unless the build used `-PorgChat.fcm=true`. They then tap **Enable
-notifications** in the user menu. The sidecar accepts only public `https://`
-push endpoints, so a self-hosted ntfy server needs a public HTTPS name.
+For notifications, users tap **Enable notifications** in the user menu.
+Delivery is Standard (Google push, needs Google Play services) unless the
+user picks **Private (UnifiedPush)** under **Notification settings >
+Notification delivery**. Private needs a UnifiedPush distributor app such as
+ntfy; the app never moves a Private user back to Google on its own. The
+sidecar accepts only public `https://` push endpoints, so a self-hosted ntfy
+server needs a public HTTPS name.
 
 ## Related
 

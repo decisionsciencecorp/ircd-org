@@ -8,8 +8,9 @@ import org.unifiedpush.android.connector.data.PushMessage
 
 /**
  * UnifiedPush events. Runs when the app is in the background or not running:
- * the distributor (ntfy or another, or the embedded FCM one with
- * -PorgChat.fcm=true) starts it for each push.
+ * the distributor (the embedded FCM one for Standard delivery, or ntfy or
+ * another UnifiedPush app for Private) starts it for each push. Endpoint
+ * events name their instance; [PushHub] ignores the other mode's.
  *
  * The sidecar encrypts every push with the keys the connector generated
  * (RFC 8291), and the connector decrypts it before [onMessage]. Payloads
@@ -20,10 +21,10 @@ class ChatPushService : PushService() {
         val keys = endpoint.pubKeySet
         if (keys == null) {
             Log.w(TAG, "endpoint without Web Push keys; ignoring")
-            PushHub.onFailed("no-keys")
+            PushHub.onFailed(applicationContext, instance, "no-keys")
             return
         }
-        PushHub.onNewEndpoint(applicationContext, endpoint.url, keys.pubKey, keys.auth)
+        PushHub.onNewEndpoint(applicationContext, instance, endpoint.url, keys.pubKey, keys.auth)
     }
 
     override fun onMessage(message: PushMessage, instance: String) {
@@ -40,11 +41,11 @@ class ChatPushService : PushService() {
 
     override fun onRegistrationFailed(reason: FailedReason, instance: String) {
         Log.w(TAG, "registration failed: $reason")
-        PushHub.onFailed(reason.name)
+        PushHub.onFailed(applicationContext, instance, reason.name)
     }
 
     override fun onUnregistered(instance: String) {
-        PushHub.onUnregistered(applicationContext)
+        PushHub.onUnregistered(applicationContext, instance)
     }
 
     private companion object {

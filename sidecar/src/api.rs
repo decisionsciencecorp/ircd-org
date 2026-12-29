@@ -494,10 +494,20 @@ async fn thread(
     let me = caller(&st, &headers)?;
     check_name(&msgid, "bad msgid")?;
     let limit = clamp_limit(q.limit.as_deref())?;
-    let t = with_db(&st, move |c| store::thread(c, &me, &msgid, limit))
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    Ok(Json(json!(t)))
+    let (t, following) = with_db(&st, move |c| {
+        let Some(t) = store::thread(c, &me, &msgid, limit)? else {
+            return Ok(None);
+        };
+        // The follow state of the thread this message belongs to.
+        let root = t.parent.reply_to.as_deref().unwrap_or(&t.parent.msgid);
+        let following = crate::threads::is_following(c, &me, root)?;
+        Ok(Some((t, following)))
+    })
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    let mut body = json!(t);
+    body["following"] = Value::from(following);
+    Ok(Json(body))
 }
 
 #[cfg(test)]
@@ -1058,9 +1068,11 @@ mod tests {
         assert_eq!(b["parent"]["reactions"][0]["reaction"], "👍");
         assert_eq!(b["replies"][0]["msgid"], "c2");
         assert_eq!(b["has_more"], false);
+        assert!(b["following"].is_boolean(), "{b}");
         let (s, _, b) = call(&fx.app, get_req("/v1/threads/d1?limit=5", Some(&alice))).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["replies"][0]["msgid"], "d6");
+        assert_eq!(b["following"], true, "a party of the DM follows its threads");
         let (s, _, _) = call(&fx.app, get_req("/v1/threads/zz", Some(&alice))).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
     }

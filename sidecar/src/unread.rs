@@ -111,7 +111,8 @@ pub struct ConvUnread {
     pub conv: String,
     /// Top-level messages from other people after the marker.
     pub unread: i64,
-    /// Messages after the marker that mention the account.
+    /// Messages after the marker that mention the account (Activity
+    /// `mention` or `keyword`).
     pub mentions: i64,
     /// Newest message at or before the marker, or `null`.
     pub last_read: Option<String>,
@@ -135,7 +136,7 @@ pub fn summary(conn: &Connection, me: &str, conv: &Conv) -> Result<ConvUnread> {
     )?;
     let mentions: i64 = conn.query_row(
         "SELECT COUNT(*) FROM activity a JOIN messages m ON m.msgid = a.msgid
-          WHERE a.account = ?1 AND a.kind = 'mention' AND a.conv = ?2
+          WHERE a.account = ?1 AND a.kind IN ('mention', 'keyword') AND a.conv = ?2
             AND m.seq > ?3 AND m.deleted = 0",
         params![me_key, key, mark],
         |r| r.get(0),
@@ -206,7 +207,8 @@ pub struct FeedConv {
 /// `mentions` above zero, newest feed message first. Muted conversations
 /// are left out unless `include_muted`. A conversation's messages are the
 /// ones its counts are made of: top-level messages from others after the
-/// marker, plus replies after the marker that mention `me`; never deleted.
+/// marker, plus replies after the marker that mention `me` (or match a
+/// keyword); never deleted.
 pub fn feed(
     conn: &Connection,
     me: &str,
@@ -227,7 +229,8 @@ pub fn feed(
             "WHERE conv = ?1 AND seq > ?2 AND deleted = 0
                AND ((reply_to IS NULL AND (account IS NULL OR lower(account) <> ?3))
                     OR msgid IN (SELECT msgid FROM activity
-                                  WHERE account = ?3 AND kind = 'mention' AND conv = ?1))
+                                  WHERE account = ?3 AND kind IN ('mention', 'keyword')
+                                    AND conv = ?1))
              ORDER BY seq DESC LIMIT ?4",
             params![key, mark, me_key, i64::from(per_conv) + 1],
         )?;
@@ -771,7 +774,8 @@ mod tests {
 
         let (s, b) = fx.send("POST", "/v1/read/all", Some(&alice), None).await;
         assert_eq!(s, StatusCode::OK, "{b}");
-        assert_eq!(b, json!({"conversations": 4, "threads": 0}));
+        // c1's thread: alice follows it, mentioned in the reply c4.
+        assert_eq!(b, json!({"conversations": 4, "threads": 1}));
         let (_, b) = fx.get("/v1/unreads/feed?include_muted=1", Some(&alice)).await;
         assert_eq!(b, json!({"conversations": [], "unread": 0, "mentions": 0}));
         let (_, u) = fx.get("/v1/unread", Some(&alice)).await;

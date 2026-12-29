@@ -113,9 +113,12 @@ export function messagePermalink(loc, conv, msg) {
  * `notification` so a message that is gone falls back to its conversation.
  * null when there is no usable message (the caller opens the conversation).
  */
-export function notificationLink(conv, msgid) {
-  if (typeof conv !== 'string' || !conv || !validMsgid(msgid)) return null;
-  const link = parsePermalink(permalinkHash({ conv, msgid }));
+export function notificationLink(conv, msgid, root = null) {
+  if (typeof conv !== 'string' || !conv) return null;
+  const r = validMsgid(root) ? root : null;
+  if (!validMsgid(msgid) && !r) return null;
+  // A thread reply's push names its root: the link opens the thread.
+  const link = parsePermalink(permalinkHash({ conv, msgid: validMsgid(msgid) ? msgid : null, root: r }));
   return link.malformed ? null : { ...link, notification: true };
 }
 

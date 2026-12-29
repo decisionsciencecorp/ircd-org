@@ -65,6 +65,8 @@ async function boot({
   // Desktop notifications: a fake Notification constructor and tab state.
   Notification = null,
   hidden = false,
+  // The Android app's delivery bridge (webpush-shim.js window.chatAppPush), or null.
+  appPush = null,
 } = {}) {
   const clock = createFakeClock();
   const sc = sidecar || createFakeSidecar();
@@ -115,6 +117,7 @@ async function boot({
       focus.count += 1;
     },
     onNotificationOpen: (target, opened) => focus.opened.push([target.conv, opened]),
+    appPush,
   });
   if (resume) assert.equal(await features.resume(), true);
   else assert.equal(features.signIn(account, password, { remember }), true);
@@ -2692,4 +2695,318 @@ test('profiles: an older sidecar (404) leaves nicks and the rest of the session 
   assert.equal(t.state.side.status, 'ok');
   assert.equal(t.features.profiles.available, false);
   assert.equal(t.features.profiles.name('bob'), 'bob');
+});
+
+// ---------------------------------------------------------------- slice 19: levels, keywords, following
+
+const REPLY_IN = (conv, id, root, text, from = 'bob') => `@msgid=${id};account=${from};+draft/reply=${root} :${from}!${from}@dsc.local PRIVMSG ${conv} :${text}`;
+const shownBodies = (N) => N.shown.map((n) => n.options.body);
+
+test('alerts mirror the sidecar: group DMs, levels, followed and unfollowed replies, notify_threads', async () => {
+  const N = fakeNotification({ permission: 'granted' });
+  const t = await boot({
+    Notification: N,
+    hidden: true,
+    setup(sc) {
+      sc.addGroupDm({ conv: GDM, members: ['alice', 'bob', 'carol'] });
+    },
+  });
+  const { features } = t;
+  await joinGdm(t);
+  await settle(t.clock, 500);
+
+  // A group DM alerts for every top-level message by default; a channel does not.
+  await t.recv(`@msgid=g1;account=bob :bob!bob@dsc.local PRIVMSG ${GDM} :lunch at noon?`);
+  await t.recv(IN_GENERAL('c1', 'plain channel chatter'));
+  assert.deepEqual(shownBodies(N), ['lunch at noon?']);
+  assert.equal(N.shown[0].title, 'bob in bob, carol');
+  assert.deepEqual(features.notifyLevelOf(t.conv(GDM)), { override: null, effective: 'all', groupDm: true });
+  assert.equal(features.notifyLevelOf(t.conv('bob')), null, '1:1 DMs have no level');
+
+  // Per-channel "All new messages".
+  assert.equal(await features.setNotifyLevel(t.conv('#general'), 'all'), true);
+  assert.deepEqual(t.sc.callsTo('PUT', '/v1/notify-levels/.*').at(-1).body, { level: 'all' });
+  assert.equal(t.sc.callsTo('PUT', '/v1/notify-levels/.*').at(-1).path, '/v1/notify-levels/%23general');
+  await t.recv(IN_GENERAL('c2', 'now everything alerts'));
+  assert.equal(N.shown.at(-1).options.body, 'now everything alerts');
+  // ...but never a reply in a thread you do not follow (bob wrote dsc1).
+  const before = N.shown.length;
+  await t.recv(REPLY_IN('#general', 'c3', 'dsc1', 'a reply in a thread alice ignores'));
+  assert.equal(N.shown.length, before);
+  // Just mentions on the group DM.
+  assert.equal(await features.setNotifyLevel(t.conv(GDM), 'mentions'), true);
+  await t.recv(`@msgid=g2;account=bob :bob!bob@dsc.local PRIVMSG ${GDM} :quiet now`);
+  assert.equal(N.shown.length, before);
+  // Default again.
+  assert.equal(await features.setNotifyLevel(t.conv('#general'), null), true);
+  assert.equal(t.sc.callsTo('DELETE', '/v1/notify-levels/.*').length, 1);
+  await t.recv(IN_GENERAL('c4', 'back to mentions only'));
+  assert.equal(N.shown.length, before);
+
+  // Replying follows the thread; the next reply alerts as `reply`.
+  assert.equal(features.isFollowing(t.conv('#general'), 'dsc2'), false);
+  t.client.sendMessage('#general', 'my two cents', { replyTo: 'dsc2' });
+  assert.equal(features.isFollowing(t.conv('#general'), 'dsc2'), true);
+  await t.recv(REPLY_IN('#general', 'c5', 'dsc2', 'thanks, agreed'));
+  assert.equal(N.shown.at(-1).options.body, 'thanks, agreed');
+  assert.equal(N.shown.at(-1).title, 'bob in #general');
+  assert.deepEqual(N.shown.at(-1).options.data, { conv: '#general', msgid: 'c5', root: 'dsc2' });
+
+  // Unfollow: replies are quiet again (and the choice reached the sidecar).
+  assert.equal(await features.setFollowing(t.conv('#general'), 'dsc2', false), true);
+  assert.equal(t.sc.callsTo('DELETE', '/v1/threads/dsc2/follow').length, 1);
+  const n2 = N.shown.length;
+  await t.recv(REPLY_IN('#general', 'c6', 'dsc2', 'more thoughts'));
+  assert.equal(N.shown.length, n2);
+  // Replying again undoes the unfollow, as on the sidecar.
+  t.client.sendMessage('#general', 'one more', { replyTo: 'dsc2' });
+  assert.equal(features.isFollowing('#general', 'dsc2'), true);
+
+  // notify_threads off: followed replies are quiet; mentions still alert.
+  assert.equal((await features.saveNotificationSettings({ notify_threads: false })).ok, true);
+  await t.recv(REPLY_IN('#general', 'c7', 'dsc2', 'quiet reply'));
+  assert.equal(N.shown.length, n2);
+  await t.recv(REPLY_IN('#general', 'c8', 'dsc2', '@alice loud reply'));
+  assert.equal(N.shown.at(-1).options.body, '@alice loud reply');
+});
+
+test('keywords alert like mentions in channels and group DMs, count in the badge, and follow the thread rule', async () => {
+  const N = fakeNotification({ permission: 'granted' });
+  const t = await boot({
+    Notification: N,
+    hidden: true,
+    setup(sc) {
+      sc.prefs.set('alice', { keywords: ['deploy', 'Release Train'] });
+    },
+  });
+  const { features } = t;
+  assert.deepEqual(features.keywords(), ['deploy', 'Release Train']);
+  t.setVisible(false); // #general is not on screen: its badge counts
+  await t.recv(IN_GENERAL('k1', 'Time to DEPLOY now'));
+  await t.recv(IN_GENERAL('k2', 'we redeploy later'));
+  await t.recv(IN_GENERAL('k3', 'the release\t  train leaves'));
+  assert.deepEqual(shownBodies(N), ['Time to DEPLOY now', 'the release train leaves']);
+  assert.equal(t.conv('#general').mentions, 2, 'keyword matches count in the mentions badge');
+  // A reply in a thread alice does not follow: the keyword is quiet.
+  await t.recv(REPLY_IN('#general', 'k4', 'dsc1', 'deploy in a thread'));
+  assert.equal(N.shown.length, 2);
+  // Followed (alice wrote nothing, but she follows it explicitly): it alerts as a mention.
+  assert.equal(await features.setFollowing('#general', 'dsc1', true), true);
+  assert.equal(await features.saveNotificationSettings({ notify_threads: false }).then((r) => r.ok), true);
+  await t.recv(REPLY_IN('#general', 'k5', 'dsc1', 'deploy done'));
+  assert.equal(N.shown.at(-1).options.body, 'deploy done');
+  // Muted with mute_mentions: keywords break through like mentions.
+  await features.mute(t.conv('#general'), { muteMentions: true });
+  await t.recv(IN_GENERAL('k6', 'deploy again'));
+  assert.equal(N.shown.at(-1).options.body, 'deploy again');
+  await features.mute(t.conv('#general'));
+  await t.recv(IN_GENERAL('k7', 'deploy muted'));
+  assert.equal(N.shown.at(-1).options.body, 'deploy again');
+});
+
+test('following: GET /v1/threads/following, the thread route, mentions in replies, and DM threads', async () => {
+  const N = fakeNotification({ permission: 'granted' });
+  const t = await boot({
+    Notification: N,
+    hidden: true,
+    setup(sc) {
+      sc.follows.push({ account: 'alice', root: 'dsc3', following: false });
+      sc.defaultFollows.set('alice', ['dsc1']);
+      sc.on('GET', '/v1/threads/(dsc[0-9]+)', (req) => ({ parent: apiMsg(req.params[0], 'bob', 'root'), replies: [], has_more: false, following: req.params[0] === 'dsc2' }));
+    },
+  });
+  const { features, state } = t;
+  assert.equal(state.side.follow.loaded, true);
+  assert.equal(features.isFollowing('#general', 'dsc1'), true, 'listed in roots');
+  assert.equal(features.isFollowing('#general', 'dsc3'), false, 'explicitly unfollowed');
+  // An @mention in a reply follows (unless explicitly unfollowed).
+  await t.recv(REPLY_IN('#general', 'f1', 'dsc2', 'hey @alice look', 'carol'));
+  assert.equal(features.isFollowing('#general', 'dsc2'), true);
+  await t.recv(REPLY_IN('#general', 'f2', 'dsc3', '@alice still unfollowed', 'carol'));
+  assert.equal(features.isFollowing('#general', 'dsc3'), false);
+  // Opening a thread records the sidecar's answer.
+  t.client.setActive('#general');
+  features.openThread('#general', 'dsc2');
+  await settle(t.clock, 200);
+  assert.equal(features.isFollowing('#general', 'dsc2'), true);
+  // Opening one the sidecar says is not followed turns the default off.
+  await t.recv(IN_GENERAL('dsc9', 'a root that mentions @alice'));
+  assert.equal(features.isFollowing('#general', 'dsc9'), true, 'mentioned in the root: followed by default');
+  features.openThread('#general', 'dsc9');
+  await settle(t.clock, 200);
+  assert.equal(features.isFollowing('#general', 'dsc9'), false, 'the sidecar said no');
+
+  // A 1:1 DM thread follows by default; unfollowed, its replies only alert on mentions.
+  await t.recv(DM_FROM_BOB('dmroot', 'thread starter'));
+  assert.equal(features.isFollowing('bob', 'dmroot'), true);
+  await t.recv(REPLY_IN('alice', 'dmr1', 'dmroot', 'first DM reply'));
+  assert.equal(N.shown.at(-1).options.body, 'first DM reply');
+  assert.equal(await features.setFollowing('@bob', 'dmroot', false), true);
+  const n = N.shown.length;
+  await t.recv(REPLY_IN('alice', 'dmr2', 'dmroot', 'second DM reply'));
+  assert.equal(N.shown.length, n);
+  await t.recv(REPLY_IN('alice', 'dmr3', 'dmroot', '@alice third'));
+  assert.equal(N.shown.length, n + 1);
+
+  // A failure rolls back with a toast; an older sidecar says why.
+  t.sc.followOff = true;
+  assert.equal(await features.setFollowing('#general', 'dsc1', false), false);
+  assert.equal(features.isFollowing('#general', 'dsc1'), true);
+  assert.equal(state.toasts.at(-1).text, NOTICES.followOld);
+});
+
+test('following: an older sidecar without the routes keeps the default rule', async () => {
+  const t = await boot({ setup: (sc) => (sc.followOff = true, sc.levelsOff = true) });
+  const { features, state } = t;
+  assert.equal(state.side.follow.loaded, false);
+  assert.equal(state.side.notifyLevels.size, 0);
+  assert.equal(features.isFollowing('#general', 'dsc1'), false);
+  t.client.sendMessage('#general', 'reply', { replyTo: 'dsc1' });
+  assert.equal(features.isFollowing('#general', 'dsc1'), true);
+  assert.equal(features.isFollowing('#general', null), false);
+  assert.equal(features.isFollowing('#nowhere', 'x'), false);
+  assert.equal(await features.setNotifyLevel(t.conv('#general'), null), false);
+  assert.equal(state.toasts.at(-1).text, NOTICES.levelsOld);
+});
+
+test('Threads view: follow and unfollow from the list', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.threadList = [threadItem('#general', apiMsg('dsc1', 'bob', 'root'), [apiMsg('r1', 'carol', 'reply')], { unread: 1 })];
+    },
+  });
+  const { features } = t;
+  await features.openThreads();
+  const it = features.triage.store.threads.items[0];
+  assert.equal(it.following, true);
+  assert.equal(await features.setFollowing(it.conv, it.rootId, false), true);
+  assert.equal(features.triage.store.threads.items[0].following, false);
+  assert.equal(await features.setFollowing(it.conv, it.rootId, true), true);
+  assert.equal(features.triage.store.threads.items[0].following, true);
+  assert.equal(features.triage.store.threads.items[0].unreadCount, 0, 'following marks replies read');
+  assert.equal(features.triage.setFollowing('nope', true), false);
+});
+
+test('notification settings: save, exceptions, reset, and paused people', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.levels.push({ account: 'alice', conv: '#general', level: 'all' });
+      sc.mutes.push({ account: 'alice', conv: '@bob', mute_mentions: true, created: '2026-12-28T10:00:00.000Z' });
+      sc.prefs.set('carol', { dnd_until: '2099-01-01T00:00:00.000Z' });
+    },
+  });
+  const { features, state, sc } = t;
+  assert.deepEqual(
+    features.notifyExceptions().map((r) => [r.conv, r.level, r.muted, r.muteMentions]),
+    [['#general', 'all', false, false], ['@bob', null, true, true]],
+  );
+  // Paused people from GET /v1/people.
+  assert.equal(features.isPaused('carol'), true);
+  assert.equal(features.isPaused('Carol'), true);
+  assert.equal(features.isPaused('bob'), false);
+  assert.equal(features.isPaused(''), false);
+  assert.equal(features.isPaused('alice'), false, 'yourself: your own DND');
+  // The poll picks up a change.
+  sc.prefs.set('bob', { dnd_until: '2099-01-01T00:00:00.000Z' });
+  await settle(t.clock, UNREAD_POLL_MS + 100, 1000);
+  assert.equal(features.isPaused('bob'), true);
+
+  const r = await features.saveNotificationSettings({ notify_level: 'all', notify_threads: false, keywords: ['ship it'], quiet_start: '23:00', quiet_end: '07:00', quiet_tz: '+00:00' });
+  assert.equal(r.ok, true);
+  assert.equal(features.notificationPrefs().notify_level, 'all');
+  assert.deepEqual(features.keywords(), ['ship it']);
+  const bad = await features.saveNotificationSettings({ notify_level: 'loud' });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /notify_level/);
+
+  for (const row of features.notifyExceptions()) assert.equal(await features.resetException(row), true);
+  assert.deepEqual(features.notifyExceptions(), []);
+  assert.equal(sc.levels.length, 0);
+  assert.equal(sc.mutes.length, 0);
+  assert.equal(await features.resetException(null), false);
+  await features.refreshNotifySettings();
+  assert.deepEqual(features.notifyExceptions(), []);
+});
+
+/** A stand-in for webpush-shim.js window.chatAppPush with a native side. */
+function fakeAppPush({ mode = 'standard', standard = true, priv = true, failMode = null } = {}) {
+  const app = {
+    state: { mode, standard, private: priv, error: null },
+    calls: [],
+    async delivery() {
+      app.calls.push(['delivery']);
+      return { ...app.state };
+    },
+    async setDelivery(m) {
+      app.calls.push(['setDelivery', m]);
+      app.state.mode = m;
+      app.state.error = null;
+      return { ...app.state };
+    },
+  };
+  app.failMode = failMode;
+  return app;
+}
+
+test('Android delivery: switching deletes the old subscription, persists the choice, and never falls back', async () => {
+  const env = fakePushBrowser({ permission: 'granted' });
+  const app = fakeAppPush();
+  // The native subscribe fails for Private when no distributor is installed.
+  const realSubscribe = env.reg.pushManager.subscribe;
+  env.reg.pushManager.subscribe = async (opts) => {
+    if (app.state.mode === app.failMode) {
+      app.state.error = 'no-distributor';
+      throw new Error('no-distributor');
+    }
+    return realSubscribe(opts);
+  };
+  const t = await boot({ setup: (sc) => (sc.pushKey = VAPID_KEY), push: pushFor(env), appPush: app });
+  const { features, state, sc } = t;
+  assert.equal(state.side.push, 'on');
+  assert.deepEqual(features.pushDelivery(), { mode: 'standard', standard: true, private: true, error: null, busy: false });
+  const firstSub = sc.pushSubs[0].id;
+
+  // Standard -> Private: the old endpoint is deleted, the app switches, a new one registers.
+  assert.equal(await features.setPushDelivery('private'), true);
+  assert.equal(sc.callsTo('DELETE', '/v1/push/subscribe/.*').at(-1).path, `/v1/push/subscribe/${firstSub}`);
+  assert.deepEqual(app.calls.filter((c) => c[0] === 'setDelivery'), [['setDelivery', 'private']]);
+  assert.equal(state.side.pushDelivery.mode, 'private');
+  assert.equal(state.side.push, 'on');
+  assert.equal(sc.pushSubs.length, 1);
+  // Same mode while on: nothing to do.
+  assert.equal(await features.setPushDelivery('private'), true);
+  assert.equal(app.calls.filter((c) => c[0] === 'setDelivery').length, 1);
+
+  // Private without a distributor: an error, and the choice stays Private.
+  app.failMode = 'private';
+  await features.setPushDelivery('standard');
+  assert.equal(await features.setPushDelivery('private'), false);
+  assert.equal(state.side.pushDelivery.mode, 'private', 'never moved back to Google');
+  assert.equal(state.side.pushDelivery.error, 'no-distributor');
+  assert.equal(state.side.push, 'error');
+
+  // Bad input and a malformed answer from the app.
+  assert.equal(await features.setPushDelivery('google'), false);
+  app.setDelivery = async () => ({ mode: 'weird' });
+  assert.equal(await features.setPushDelivery('standard'), false);
+  assert.equal(state.side.pushDelivery.error, 'no-distributor');
+  app.delivery = async () => {
+    throw new Error('bridge gone');
+  };
+  assert.equal(await features.loadPushDelivery(), null);
+});
+
+test('Android delivery: absent outside the app; Standard unavailable is reported', async () => {
+  const t = await boot();
+  assert.equal(t.features.pushDelivery(), null);
+  assert.equal(await t.features.setPushDelivery('private'), false);
+  assert.equal(await t.features.loadPushDelivery(), null);
+
+  const app = fakeAppPush({ standard: false });
+  const u = await boot({ appPush: app });
+  assert.deepEqual(u.features.pushDelivery(), { mode: 'standard', standard: false, private: true, error: null, busy: false });
+  // Sidecar push off: the choice is saved and nothing else happens.
+  assert.equal(await u.features.setPushDelivery('private'), false);
+  assert.equal(u.features.pushDelivery().mode, 'private');
+  assert.equal(u.features.pushDelivery().error, null);
 });

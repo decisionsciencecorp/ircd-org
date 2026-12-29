@@ -9,6 +9,7 @@ import { quoteView, showsBody } from '../core/forward.js';
 import { buildRows, formatFull, formatTime, initials, nickHue } from '../core/format.js';
 import { parseFormatted, parseInlines } from '../core/format_text.js';
 import { casefold } from '../core/irc.js';
+import { keywordSegments } from '../core/notify-prefs.js';
 import { tokenize } from '../core/text.js';
 import { h } from './dom.js';
 import { icon } from './icons.js';
@@ -26,6 +27,28 @@ export function customEmojiNode(name, customEmoji, { testid = 'custom-emoji' } =
 }
 
 function appendPlain(parent, text, state) {
+  // The viewer's notification keywords (core/notify-prefs.js keywordSegments).
+  const kw = state.mentionCtx?.keywords;
+  if (kw && kw.length) {
+    const parts = keywordSegments(text, kw);
+    if (parts.some((p) => p.keyword)) {
+      for (const p of parts) {
+        if (!p.keyword) {
+          appendEmoji(parent, p.text, state);
+          continue;
+        }
+        state.keywordHit = true;
+        const el = h('mark', { class: 'keyword-hit', title: 'One of your keywords', dataset: { testid: 'keyword-hit' } });
+        appendEmoji(el, p.text, state);
+        parent.appendChild(el);
+      }
+      return;
+    }
+  }
+  appendEmoji(parent, text, state);
+}
+
+function appendEmoji(parent, text, state) {
   const custom = state.customEmoji;
   if (!custom || !text.includes(':')) {
     parent.appendChild(document.createTextNode(text));
@@ -92,13 +115,15 @@ function appendInlines(parent, nodes, selfNick, state) {
  * Render formatted message text with DOM nodes only. Links, mentions, and
  * custom emoji (`customEmoji`: {has(name), url(name), failed(name)}) stay in
  * non-code text. `mentionCtx` (optional) is passed to tokenize(): {channel,
- * groups, selfAccount, fromSelf} for broadcast and group mentions.
+ * groups, selfAccount, fromSelf} for broadcast and group mentions; its
+ * `keywords` (the viewer's notification keywords) are highlighted in plain
+ * text (`keywordHit` in the result).
  */
 export function renderText(text, selfNick, customEmoji = null, mentionCtx = null) {
   const frag = document.createDocumentFragment();
-  const state = { mentionsSelf: false, customEmoji, mentionCtx };
+  const state = { mentionsSelf: false, keywordHit: false, customEmoji, mentionCtx };
   const blocks = parseFormatted(text);
-  if (!blocks.length) return { frag, mentionsSelf: false };
+  if (!blocks.length) return { frag, mentionsSelf: false, keywordHit: false };
   for (const block of blocks) {
     if (block.type === 'pre') {
       frag.appendChild(
@@ -122,7 +147,7 @@ export function renderText(text, selfNick, customEmoji = null, mentionCtx = null
       frag.appendChild(el);
     }
   }
-  return { frag, mentionsSelf: state.mentionsSelf };
+  return { frag, mentionsSelf: state.mentionsSelf, keywordHit: state.keywordHit };
 }
 
 function toolButton(name, label, testid, onclick) {
@@ -311,9 +336,11 @@ export function messageNode(msg, header, opts) {
       groups: opts.groups || null,
       selfAccount: opts.selfAccount || null,
       fromSelf,
+      // Keywords alert in channels and group DMs only, and never for your own lines.
+      keywords: !fromSelf && opts.isChannel !== false && kind !== 'notice' ? opts.keywords || null : null,
     };
     const r = renderText(kind === 'action' ? `${msg.author} ${msg.text}` : msg.text, selfNick, opts.customEmoji || null, mentionCtx);
-    mentionsSelf = r.mentionsSelf && msg.author !== selfNick;
+    mentionsSelf = (r.mentionsSelf || r.keywordHit) && msg.author !== selfNick;
     textNode = h(
       'div',
       { class: 'msg-text', dataset: { testid: 'message-text' } },

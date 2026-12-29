@@ -22,7 +22,7 @@ import {
   runMessageAction as runAction,
   sheetStack,
 } from '../core/mobile.js';
-import { DND_PRESETS, dndStatusText, sidebarFlags, sideItemClass } from '../core/notify-prefs.js';
+import { CONV_LEVEL_LABELS, DND_PRESETS, dndPresetLabel, dndStatusText, LEVEL_LABELS, sidebarFlags, sideItemClass } from '../core/notify-prefs.js';
 import { displayOrder, layoutSidebar, MAX_SECTION_NAME } from '../core/sections.js';
 import {
   COPY_DONE,
@@ -70,6 +70,7 @@ import { createEmojiPicker } from './emoji-picker.js';
 import { hydrateIcons, icon } from './icons.js';
 import { renderMessages } from './messages-view.js';
 import { avatarNode, createProfileEditor, createStatusEditor, profileCard, statusBadge } from './profile-ui.js';
+import { createNotifySettings } from './notify-settings.js';
 import { createScheduleDialog } from './schedule-dialog.js';
 import { createShortcutsDialog, createSwitcher } from './switcher.js';
 import {
@@ -425,7 +426,7 @@ async function main() {
     navigator.serviceWorker.addEventListener('message', (e) => {
       const msg = e.data || {};
       if (msg.type === 'push-open' && typeof msg.conv === 'string') {
-        const link = notificationLink(msg.conv, msg.msgid);
+        const link = notificationLink(msg.conv, msg.msgid, typeof msg.root === 'string' ? msg.root : null);
         pendingOpen = link ? null : msg.conv;
         if (link) permalinks.queue(link);
         else tryPendingOpen();
@@ -499,25 +500,43 @@ async function main() {
     pushButton.hidden = !(status === 'prompt' || status === 'error' || features.notifyPermission() === 'prompt');
   }
 
-  // Do-not-disturb presets in the user menu (core/notify-prefs.js).
+  // Do-not-disturb presets in the user menu (core/notify-prefs.js). The
+  // quiet-hours one opens Notification settings at its quiet hours (22:00 to
+  // 08:00 until you pick your own) and shows the chosen times once set.
   const dndPresets = $('dnd-presets');
+  const presetButtons = new Map();
   for (const p of DND_PRESETS) {
-    dndPresets.appendChild(
-      h(
-        'button',
-        {
-          type: 'button',
-          class: 'btn btn-quiet dnd-preset',
-          dataset: { testid: `dnd-preset-${p.id}` },
-          onclick: () => {
-            $('user-menu').hidden = true;
-            features.pauseNotifications(p.id);
-          },
+    const b = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn-quiet dnd-preset',
+        dataset: { testid: `dnd-preset-${p.id}` },
+        'aria-haspopup': p.id === 'quiet' ? 'dialog' : null,
+        onclick: () => {
+          $('user-menu').hidden = true;
+          if (p.id === 'quiet') openNotifySettings({ quiet: true });
+          else features.pauseNotifications(p.id);
         },
-        p.label,
-      ),
+      },
+      p.label,
     );
+    presetButtons.set(p.id, b);
+    dndPresets.appendChild(b);
   }
+  // Notification settings (ui/notify-settings.js).
+  const notifySettings = createNotifySettings({ dialog: $('notify-settings-dialog'), features, $ });
+  function openNotifySettings({ quiet = false } = {}) {
+    closePopover();
+    userMenu.hidden = true;
+    $('user-menu-button').setAttribute('aria-expanded', 'false');
+    if (!features.isOk()) {
+      client.toast(NOTICES.needsApi);
+      return;
+    }
+    notifySettings.open({ quiet });
+  }
+  $('user-menu-notifications').addEventListener('click', () => openNotifySettings());
   $('dnd-resume').addEventListener('click', () => {
     $('user-menu').hidden = true;
     features.resumeNotifications();
@@ -538,6 +557,8 @@ async function main() {
     $('dnd-status').hidden = !active;
     $('dnd-resume').hidden = !(on && prefs?.dnd_until && Date.parse(prefs.dnd_until) > Date.now());
     $('quiet-off').hidden = !(on && prefs?.quiet_start);
+    for (const p of DND_PRESETS) setText(presetButtons.get(p.id), dndPresetLabel(p, prefs));
+    presetButtons.get('quiet').dataset.set = String(Boolean(prefs?.quiet_start && prefs?.quiet_end));
   }
 
   // User menu / away
@@ -648,6 +669,7 @@ async function main() {
       nick,
       isSelf: isSelfName(nick),
       presence: cardPresence(nick),
+      paused: !isSelfName(nick) && features.isPaused(nick),
       customEmoji: emojiView(),
       now: Date.now(),
       onMessage: () => {
@@ -662,7 +684,7 @@ async function main() {
       onStatus: openStatusEditor,
     });
   }
-  const cardSig = (nick) => [side().profilesRev, customEmoji?.rev, cardPresence(nick), Math.floor(Date.now() / 60_000)].join('|');
+  const cardSig = (nick) => [side().profilesRev, customEmoji?.rev, cardPresence(nick), features.isPaused(nick), Math.floor(Date.now() / 60_000)].join('|');
   /** Open (or, from the same anchor, close) the profile card for `nick`. */
   function openProfileCard(nick, anchor) {
     if (!nick || !anchor) return;
@@ -1266,6 +1288,53 @@ async function main() {
       menuItem('conv-menu-mute-mentions', 'at', 'Mute, but notify me on mentions', () => features.mute(conv, { muteMentions: true })),
     ];
   }
+  /**
+   * Notifications menu items for a channel or group DM: All new messages,
+   * Just mentions, or the default (core/notify-prefs.js levels). A 1:1 DM
+   * has no level (it always notifies) and gets a note instead.
+   */
+  function levelItems(conv) {
+    if (!conv || !features.enabled) return [];
+    const lv = features.notifyLevelOf(conv);
+    if (!lv) return [h('p', { class: 'menu-heading', dataset: { testid: 'notify-menu-dm-note' } }, 'Direct messages always notify you.')];
+    const def = lv.groupDm ? CONV_LEVEL_LABELS.all : LEVEL_LABELS[features.notificationPrefs()?.notify_level === 'all' ? 'all' : 'mentions'];
+    const choice = (testid, label, value) => {
+      const on = lv.override === value;
+      const b = menuItem(testid, on ? 'check' : 'bell', label, () => features.setNotifyLevel(conv, value));
+      b.setAttribute('role', 'menuitemradio');
+      b.setAttribute('aria-checked', String(on));
+      b.dataset.checked = String(on);
+      return b;
+    };
+    return [
+      h('p', { class: 'menu-heading' }, 'Notify me about'),
+      choice('notify-level-all', CONV_LEVEL_LABELS.all, 'all'),
+      choice('notify-level-mentions', CONV_LEVEL_LABELS.mentions, 'mentions'),
+      choice('notify-level-default', `Default (${def})`, null),
+    ];
+  }
+  function openNotifyMenu(anchor, conv) {
+    if (!conv) return;
+    const mute = muteItems(conv);
+    openPopover(
+      anchor,
+      h(
+        'div',
+        { class: 'menu-list', role: 'menu', dataset: { testid: 'notify-menu' } },
+        levelItems(conv),
+        mute.length ? h('p', { class: 'menu-heading' }, 'Mute') : null,
+        mute,
+      ),
+    );
+  }
+  $('notify-button').addEventListener('click', (e) => {
+    const conv = activeConversation(state);
+    if (!pop.hidden && popAnchor === e.currentTarget) {
+      closePopover();
+      return;
+    }
+    openNotifyMenu(e.currentTarget, conv);
+  });
   $('mute-button').addEventListener('click', (e) => {
     const conv = activeConversation(state);
     if (!conv) return;
@@ -1433,6 +1502,7 @@ async function main() {
         remove: () => confirmDelete(conv, msg),
         copyLink: () => copyMessageLink(conv, msg),
         forward: () => openForward(msg),
+        follow: () => features.setFollowing(conv, msg.msgid, !features.isFollowing(conv, msg.msgid)),
       },
     });
   }
@@ -1453,7 +1523,9 @@ async function main() {
    */
   function actionsFor(conv, msg, where, { sheet = false } = {}) {
     const own = features.isOwn(msg);
-    const items = messageActions({ own, where, pinned: msg.pinned, threads: features.threadsOn(), sheet, forward: features.canForward(msg) });
+    // Follow / Unfollow the thread of a top-level message (in the timeline or as a thread's root).
+    const following = features.isOk() && msg.msgid && !msg.replyTo ? features.isFollowing(conv, msg.msgid) : null;
+    const items = messageActions({ own, where, pinned: msg.pinned, threads: features.threadsOn(), sheet, forward: features.canForward(msg), following });
     const moderate = !own && Boolean(msg.author) && features.moderation.canModerateTarget(conv, msg.author);
     return messageMenuActions(items, { archived: archivedConv(conv), moderate });
   }
@@ -1499,6 +1571,7 @@ async function main() {
     if (isChan && conv.joined) items.push(menuItem('header-menu-invite', 'plus', group ? 'Add people' : 'Invite people', inviteDialog));
     if (group && conv.joined && features.enabled) items.push(menuItem('header-menu-rename', 'edit', 'Rename', renameDialog));
     if (isModeratable(conv) && conv.joined) items.push(menuItem('header-menu-settings', 'edit', 'Channel settings', () => openSettings()));
+    if (features.enabled) items.push(menuItem('header-menu-notifications', 'bell', 'Notifications…', () => openNotifyMenu($('header-more'), conv)));
     items.push(...muteItems(conv));
     if (sectionsOn()) items.push(menuItem('conv-menu-move', 'folder', 'Move to section…', () => openMoveMenu($('header-more'), conv)));
     items.push(menuItem('header-menu-leave', 'close', group ? 'Leave conversation' : isChan ? 'Leave channel' : 'Close conversation', leaveActive, isChan));
@@ -1902,6 +1975,11 @@ async function main() {
     ui.focusThread = !NARROW.matches;
     schedule();
   }
+  $('thread-follow').addEventListener('click', () => {
+    const t = side().thread;
+    const conv = t && state.conversations.get(t.key);
+    if (conv) features.setFollowing(conv, t.root, !features.isFollowing(conv, t.root));
+  });
   $('thread-close').addEventListener('click', () => features.closeThread());
 
   // ---------------------------------------------------------------- files
@@ -2177,6 +2255,7 @@ async function main() {
       selfAccount: state.self.account,
       isChannel: p?.type === 'channel',
       groups: features.groupIndex(),
+      keywords: features.keywords(),
       now: Date.now(),
       toolsOn: false,
       threadsOn: false,
@@ -2315,7 +2394,9 @@ async function main() {
   }
 
   /** Signature of the user groups, for render caches (group highlights). */
-  const groupsSig = () => side().groups.list.map((g) => `${g.handle}:${(g.members || []).join(',')}`).join(';');
+  // User groups and your keywords: both change how message text renders.
+  const groupsSig = () =>
+    `${side().groups.list.map((g) => `${g.handle}:${(g.members || []).join(',')}`).join(';')}|${features.keywords().join('\u0001')}`;
 
   // Outbound `+typing`: one notifier per composer, best effort (no toasts).
   const typingTimers = {
@@ -2484,6 +2565,25 @@ async function main() {
     $('login-submit').disabled = busy;
   }
 
+  /** The crescent for someone in do-not-disturb or quiet hours (GET /v1/people `paused`), or null. */
+  function pausedGlyph(nick, testid) {
+    if (!features.enabled || !features.isPaused(nick)) return null;
+    return h(
+      'span',
+      { class: 'paused-glyph', role: 'img', title: 'Notifications paused', 'aria-label': 'Notifications paused', dataset: { testid } },
+      icon('moon', { size: 12 }),
+    );
+  }
+
+  /** A 1:1 DM with someone paused: a short note above the composer. */
+  function renderPausedNote(conv, showList) {
+    const peer = conv && conv.type === 'dm' && showList && !isSelfName(conv.name) ? conv.name : null;
+    const paused = Boolean(peer && features.enabled && features.isPaused(peer));
+    $('paused-note').hidden = !paused;
+    $('paused-note').dataset.nick = paused ? peer : '';
+    setText($('paused-note-text'), paused ? `${personName(peer)} has paused notifications and may not see your message right away.` : '');
+  }
+
   /** Sidebar flags for `c`, honoring its mute (core/notify-prefs.js). */
   function sideFlags(c) {
     return sidebarFlags(c, features.muteOf(c));
@@ -2607,6 +2707,7 @@ async function main() {
           h('span', { class: presenceClass(d.name), dataset: { testid: 'dm-presence' }, 'aria-label': userOffline(state, d.name) ? 'offline' : away ? 'away' : 'active' }),
         ),
         h('span', { class: 'name', title: personName(d.name) !== d.name ? `@${d.name}` : null }, personName(d.name)),
+        pausedGlyph(d.name, 'dm-paused'),
         statusBadge(profileView(), d.name, { where: 'dm', customEmoji: emojiView(), now: Date.now() }),
         draftPencil(d.key !== active && features.hasDraft(d)),
         mutedGlyph(flags),
@@ -2755,6 +2856,9 @@ async function main() {
     $('leave-channel').hidden = !conv;
     const mute = conv ? features.muteOf(conv) : null;
     $('mute-button').hidden = !(conv && features.enabled);
+    $('notify-button').hidden = !(conv && features.enabled);
+    const lv = conv ? features.notifyLevelOf(conv) : null;
+    $('notify-button').dataset.level = lv?.override || '';
     setText($('mute-button'), mute?.muted ? 'Unmute' : 'Mute');
     $('mute-button').setAttribute('aria-pressed', String(Boolean(mute?.muted)));
     setText($('leave-channel'), isChan ? 'Leave' : 'Close');
@@ -2831,6 +2935,7 @@ async function main() {
             },
             h('span', { class: presence, dataset: { testid: 'member-presence' } }),
             h('span', { class: 'member-name', title: personName(m.nick) !== m.nick ? `@${m.nick}` : null }, personName(m.nick), isSelfMember ? ' (you)' : ''),
+            pausedGlyph(m.nick, 'member-paused'),
             statusBadge(profileView(), m.nick, { where: 'member', customEmoji: emojiView(), now: Date.now() }),
             m.away && m.awayMessage ? h('span', { class: 'away-text' }, m.awayMessage) : null,
             m.op ? h('span', { class: 'badge', title: 'Channel operator' }, 'op') : null,
@@ -2951,6 +3056,7 @@ async function main() {
     composer.setScheduleAvailable(Boolean(conv) && scheduleOn());
     composer.setPlaceholder(conv ? `Message ${features.title(conv)}` : 'Message');
     $('context-bar').hidden = !(showList && conv.contextView);
+    renderPausedNote(conv, showList);
     renderUploads(conv);
     if (!conv) {
       renderTabPane(null, 'messages');
@@ -2990,6 +3096,7 @@ async function main() {
       selfAccount: state.self.account,
       isChannel: conv.type === 'channel',
       groups: features.groupIndex(),
+      keywords: features.keywords(),
       now: Date.now(),
       top: historyTop(conv),
       dividerId,
@@ -3058,6 +3165,14 @@ async function main() {
       return false;
     }
     setText($('thread-conv'), features.title(conv));
+    // Follow / Unfollow (sidecar PUT / DELETE /v1/threads/{root}/follow).
+    const followBtn = $('thread-follow');
+    const following = features.isFollowing(conv, t.root);
+    followBtn.hidden = !features.isOk();
+    setText(followBtn, following ? 'Unfollow' : 'Follow');
+    followBtn.setAttribute('aria-pressed', String(following));
+    followBtn.dataset.following = String(following);
+    followBtn.title = following ? 'Stop getting notified about replies' : 'Get notified about new replies';
     const tlist = $('thread-list');
     const root = conv.log.byMsgid.get(t.root) || null;
     const replies = threadItems(conv.log, t.root);
@@ -3088,6 +3203,7 @@ async function main() {
       selfAccount: state.self.account,
       isChannel: conv.type === 'channel',
       groups: features.groupIndex(),
+      keywords: features.keywords(),
       now: Date.now(),
       top,
       highlightMsgid: hl?.msgid || null,
@@ -3268,6 +3384,7 @@ async function main() {
         replyBox: threadReplyBox,
         onOpen: openThreadItem,
         onMore: () => triage.loadMoreThreads(),
+        onFollow: (it) => features.setFollowing(it.conv, it.rootId, it.following === false),
       });
     }
     body.scrollTop = top;
@@ -3481,7 +3598,7 @@ async function main() {
       if (scheduled && (scheduled.loaded || scheduled.loading)) scheduled.reset();
       if (scheduleDialog.isOpen()) $('schedule-dialog').close();
       // Moderation dialogs belong to the signed-in account.
-      for (const id of ['settings-dialog', 'moderate-dialog', 'bans-dialog', 'profile-dialog', 'status-dialog']) if ($(id).open) $(id).close();
+      for (const id of ['settings-dialog', 'moderate-dialog', 'bans-dialog', 'profile-dialog', 'status-dialog', 'notify-settings-dialog']) if ($(id).open) $(id).close();
       // Profiles and avatar blob URLs belong to the signed-in session.
       if (profiles.loaded || profiles.avatarCount) profiles.reset();
       // The next sign-in starts with no switcher history.
@@ -3534,6 +3651,7 @@ async function main() {
     renderSidebar();
     renderPushControl();
     renderDnd();
+    notifySettings.refresh();
     refreshProfileCard();
     profileEditor.refresh(side().profilesRev);
     statusEditor.refresh(`${side().profilesRev}|${customEmoji?.rev}`);

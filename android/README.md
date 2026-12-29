@@ -2,9 +2,10 @@
 
 A thin native wrapper around the web client (`web/public/`) for Android 8.0
 (API 26) and later. It adds what a browser tab cannot do on a phone:
-notifications for DMs and mentions while the app is closed, through
-[UnifiedPush](https://unifiedpush.org/), and a tap that opens the
-conversation.
+notifications while the app is closed, and a tap that opens the
+conversation or thread. Notifications use Google push by default, with
+[UnifiedPush](https://unifiedpush.org/) as an opt-in private alternative
+(see "Notification delivery").
 
 - One WebView on the operator's HTTPS origin, read at runtime from a file on
   the device. Nothing about an org (URL, account, key) is compiled in.
@@ -12,7 +13,7 @@ conversation.
   inputs open the system picker, with the camera app as an extra choice; the
   page uploads what is picked through its usual path (`POST /v1/files`).
 - Push is the sidecar's Web Push (`[push]`, sidecar `docs/API.md`). The
-  app's distributor endpoint is registered at `POST /v1/push/subscribe` by
+  app's push endpoint is registered at `POST /v1/push/subscribe` by
   the page itself, with the page's own bearer token.
 - No native iOS, no TWA. (A TWA could not hand pushes to the app.)
 
@@ -31,7 +32,8 @@ origin-restricted `addWebMessageListener` bridge:
    place the page asks, as in a browser. The app asks for Android's
    notification permission (API 33+).
 2. `push.js` fetches the sidecar's VAPID key and calls `subscribe()`. The app
-   registers with the UnifiedPush distributor using that key. The
+   registers with the distributor for the chosen delivery (below) using
+   that key. The
    distributor returns an endpoint (an `https://` URL on the push server),
    and the UnifiedPush connector generates the P-256 key and auth secret.
 3. `push.js` posts `{endpoint, p256dh, auth, label}` to
@@ -83,7 +85,7 @@ Java properties, UTF-8, at most 16 KiB. See
 | Key | Required | Meaning |
 | --- | --- | --- |
 | `origin` | yes | `https://host[:port]`, the origin that serves `web/public/` and `/config.json`. No path, query, or user name. Only this origin loads in the app; other links open in the browser. |
-| `unifiedpush_distributor` | no | Package name of the distributor to use when the user has not picked one, for example `io.heckel.ntfy`. |
+| `unifiedpush_distributor` | no | Package name of the distributor to use for Private delivery when the user has not picked one, for example `io.heckel.ntfy`. |
 
 Unknown keys are ignored. Do not put passwords or tokens in this file. The
 app reads none, and the user signs in on the page.
@@ -111,27 +113,49 @@ the reason. Tap **Try again** after pushing the file.
 The origin needs a certificate the device trusts. The app accepts system CAs
 only, with no user CAs and no cleartext.
 
-## Push distributors
+## Notification delivery
 
-The user installs one UnifiedPush distributor, for example ntfy. With
-exactly one installed, the app uses it. With several, the app uses
-`unifiedpush_distributor`, then the system default, then asks. With none, the
-app explains what to install, and **Enable notifications** stays in the
-menu.
+Decided in Doc #2144. In the app, **Notification settings** (user menu) has a
+**Notification delivery** choice. Browsers never show it.
+
+- **Standard (Google push)**, the default. The normal build bundles
+  UnifiedPush's embedded FCM distributor
+  (`org.unifiedpush.android:embedded-fcm-distributor` 3.1.0,
+  `orgChat.fcm=true`). Because the sidecar signs with VAPID, the endpoint is
+  Google's FCM Web Push endpoint (`https://fcm.googleapis.com/...`) and no
+  gateway is involved. The library does not read `google-services.json`, so
+  the build needs no Firebase project and no file from the operator.
+  `.gitignore` blocks `google-services.json` anyway. Never commit one, or any
+  key. Standard always uses the embedded distributor, even when a
+  UnifiedPush app is installed. It needs Google Play services. Without them
+  (or in a `-PorgChat.fcm=false` build) the setting says Standard is
+  unavailable and offers Private.
+- **Private (UnifiedPush)**, opt-in. The user installs a UnifiedPush
+  distributor app, for example ntfy. With exactly one installed, the app uses
+  it. With several, it uses `unifiedpush_distributor`, then the one saved
+  earlier, then asks. Private never uses the embedded FCM distributor. With
+  no distributor app, the app explains what to install and the setting shows
+  the error. The user is never moved back to Google without choosing it.
+
+The choice is stored on the device. Switching deletes the old endpoint at the
+sidecar (`DELETE /v1/push/subscribe/{id}`, by the page), unregisters the old
+registration in the app, and registers with the new distributor. Each mode
+has its own UnifiedPush instance (`fcm` for Standard, `default` for
+Private), so a late answer for the old registration cannot replace the new
+one. Installs from before the choice keep Private when they already had an
+endpoint from a UnifiedPush app; everything else starts on Standard.
+
+The selection logic is plain Kotlin (`PushChoice.kt`) with JVM tests. The page
+reaches it through the shim's `window.chatAppPush`
+(`delivery()`, `setDelivery("standard" | "private")`, both resolving to
+`{mode, standard, private, error}`), carried as the bridge ops `delivery`
+and `set-delivery`. Both sides reject anything else.
 
 The sidecar accepts only public `https://` endpoints (sidecar `docs/API.md`).
 A self-hosted ntfy server therefore needs a public HTTPS name.
 
-### FCM (optional)
-
-For devices without a distributor app, build with `-PorgChat.fcm=true`.
-That adds UnifiedPush's embedded FCM distributor
-(`org.unifiedpush.android:embedded-fcm-distributor`). Because the sidecar
-signs with VAPID, the endpoint is Google's FCM Web Push endpoint
-(`https://fcm.googleapis.com/...`) and no gateway is involved. That library
-does not read `google-services.json`, so the build needs no Firebase project
-and no file from the operator. The flag is off by default. `.gitignore`
-blocks `google-services.json` anyway. Never commit one, or any key.
+Real-device delivery for both modes is checked by hand on a phone; the tests
+here do not cover Google's or a distributor's servers.
 
 ## Build
 
@@ -149,7 +173,8 @@ gradle wrapper --gradle-version 8.14.3 \
 # APK: app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Flags (`-P...` or `gradle.properties`): `orgChat.fcm=true` (above), and
+Flags (`-P...` or `gradle.properties`): `orgChat.fcm` (default `true`;
+`false` builds without Google code, leaving only Private delivery), and
 `orgChat.applicationId=<id>` to rebrand the package. The config path follows
 the id. The debug APK is signed with the host's debug key. Release signing is
 the operator's, and no keystore lives here.
@@ -161,7 +186,10 @@ the operator's, and no keystore lives here.
     invalid intents and labels;
   - start URLs and the `push-open` script escaping;
   - config parsing and same-origin checks;
-  - bridge messages and push payloads.
+  - bridge messages and push payloads;
+  - the notification delivery choice (`PushChoiceTest`): Standard by
+    default, the stored choice, switching, stale registrations, and no
+    silent fallback.
 - Shim against the real `web/public/js/core/push.js`, no SDK needed:
 
   ```bash
@@ -195,7 +223,8 @@ android/
     ChatConfig.kt       runtime config parsing (pure JVM)
     ConfigFiles.kt      where the config file lives, import
     DeepLink.kt         intent and URL handling (pure JVM)
-    PushBridge.kt       answers the shim: permission, subscribe, get, unsubscribe
+    PushBridge.kt       answers the shim: permission, subscribe, get, unsubscribe, delivery
+    PushChoice.kt       notification delivery choice: Standard or Private (pure JVM)
     BridgeMessage.kt    bridge message format (pure JVM)
     PushHub.kt          endpoint events between the service and the page
     PushStore.kt        endpoint and public keys

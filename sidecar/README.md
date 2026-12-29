@@ -39,10 +39,12 @@ lines and records with an unknown `v` are skipped.
 
 During ingest the sidecar also keeps read markers (a sender's own message
 marks the conversation read up to it), fills the activity feed (mentions,
-user-group mentions, `@channel` / `@everyone` broadcasts, `@here`, thread
-replies, reactions), keeps an FTS5 search index in step with
-edits and deletes, and (with `[push]`) queues Web Push notifications for new
-DMs, mentions, and broadcasts.
+user-group mentions, `@channel` / `@everyone` broadcasts, `@here`, keyword
+matches, replies in followed threads, reactions), keeps an FTS5 search index
+in step with edits and deletes, and (with `[push]`) queues Web Push
+notifications by one rule: mentions and keywords, then replies in followed
+threads, then DMs, then top-level messages in channels and group DMs whose
+notify level is `all` (see [docs/API.md](docs/API.md#web-push)).
 
 dsc-ircd still serves live channel scrollback (`CHATHISTORY`). The sidecar
 also serves pages of any conversation the caller can see, channel **tags**
@@ -149,8 +151,11 @@ GET    /v1/dms
 GET    /v1/dms/{peer}/messages?before=<msgid>&limit=N
 GET    /v1/channels/{channel}/tags?msgids=a,b,c
 GET    /v1/threads/{msgid}
-GET    /v1/threads?before=<root msgid>&limit=N      (threads you wrote or replied to)
+GET    /v1/threads?before=<root msgid>&limit=N      (threads you follow)
+GET    /v1/threads/following?limit=N    -> {"roots","unfollowed","has_more"}
 POST   /v1/threads/{msgid}/read
+PUT    /v1/threads/{msgid}/follow
+DELETE /v1/threads/{msgid}/follow
 GET    /v1/people
 GET    /v1/profiles                     -> {"profiles":[{account,display_name,title,bio,timezone,avatar_id,status_emoji,status_text,status_expires_at}]}
 PUT    /v1/profile                      {"display_name"?,"title"?,"bio"?,"timezone"?}  (own profile only)
@@ -206,7 +211,10 @@ GET    /v1/mutes
 PUT    /v1/mutes/{conv}                 {"mute_mentions"?}
 DELETE /v1/mutes/{conv}
 GET    /v1/preferences/notifications
-PUT    /v1/preferences/notifications    {"dnd_until"?,"quiet_start"?,"quiet_end"?,"quiet_tz"?,"desktop_mode"?}
+PUT    /v1/preferences/notifications    {"dnd_until"?,"quiet_start"?,"quiet_end"?,"quiet_tz"?,"desktop_mode"?,"notify_level"?,"notify_threads"?,"keywords"?}
+GET    /v1/notify-levels
+PUT    /v1/notify-levels/{channel}      {"level": "all" | "mentions"}
+DELETE /v1/notify-levels/{channel}
 GET    /v1/sidebar/sections
 PUT    /v1/sidebar/sections             {"sections":[{"id","name","collapsed","convs":[...]}]}  (whole list)
 ```

@@ -1,6 +1,6 @@
 // Service worker: caches the app shell (HTML, CSS, JS, icons) so the
 // installed app opens offline and shows its reconnect banner, and shows Web
-// Push notifications for DMs and mentions.
+// Push notifications (kinds `dm`, `mention`, `reply`, `message`).
 //
 // - Network first: a deploy shows up on the next load; the cache is only the
 //   offline fallback.
@@ -9,8 +9,10 @@
 // - push: the sidecar's payload (sidecar docs/API.md, "Web Push") becomes a
 //   notification; a click focuses an open window and opens the message
 //   there, or opens a new window at /?conv=<conversation> followed by the
-//   message permalink (#/c/<conv>/m/<msgid>, core/permalink.js). Permalinks
-//   live in the hash, so the cache needs nothing for them.
+//   message permalink (#/c/<conv>/m/<msgid>, core/permalink.js; with the
+//   payload's `root`, a thread reply's #/c/<conv>/t/<root>/m/<msgid>, so
+//   the thread opens). Permalinks live in the hash, so the cache needs
+//   nothing for them.
 // - Dead endpoints (404/410 from the push service) are dropped by the
 //   sidecar. When the browser replaces a subscription, open windows are told
 //   to register the new one (the bearer token lives only in the page).
@@ -72,6 +74,7 @@ const SHELL = [
   '/js/ui/icons.js',
   '/js/ui/messages-view.js',
   '/js/ui/mobile-shell.js',
+  '/js/ui/notify-settings.js',
   '/js/ui/panels.js',
   '/js/ui/profile-ui.js',
   '/js/ui/schedule-dialog.js',
@@ -129,6 +132,14 @@ self.addEventListener('fetch', (event) => {
 // ---------------------------------------------------------------- Web Push
 
 /** Title and showNotification() options for a push payload (may be null). */
+// Text when the payload has no preview, per push kind (sidecar docs/API.md).
+const KIND_TEXT = {
+  dm: 'Sent you a message',
+  mention: 'Mentioned you',
+  reply: 'Replied in a thread',
+  message: 'New message',
+};
+
 function notificationFor(payload) {
   const d = payload && typeof payload === 'object' ? payload : {};
   const conv = typeof d.conv === 'string' ? d.conv : '';
@@ -136,9 +147,12 @@ function notificationFor(payload) {
   const dm = d.kind === 'dm';
   // Group DMs (`#gdm-…`) are named by the app; the raw channel name never shows.
   const where = /^#gdm-/i.test(conv) ? 'a group message' : conv;
-  const title = dm || !conv ? from : `${from} in ${where}`;
+  // A 1:1 DM (`@peer`) is titled by the sender alone, whatever the kind.
+  const title = dm || !conv || conv.startsWith('@') ? from : `${from} in ${where}`;
   // Message text is only there when the operator turned previews on.
-  const body = typeof d.body === 'string' && d.body ? d.body : dm ? 'Sent you a message' : 'Mentioned you';
+  const fallback = KIND_TEXT[d.kind] || KIND_TEXT.mention;
+  const body = typeof d.body === 'string' && d.body ? d.body : fallback;
+  const root = typeof d.root === 'string' && MSGID_RE.test(d.root) ? d.root : '';
   return {
     title,
     options: {
@@ -147,7 +161,7 @@ function notificationFor(payload) {
       renotify: true,
       icon: '/icons/icon-192.png',
       badge: '/icons/icon-192.png',
-      data: { conv, msgid: typeof d.msgid === 'string' ? d.msgid : '' },
+      data: root ? { conv, msgid: typeof d.msgid === 'string' ? d.msgid : '', root } : { conv, msgid: typeof d.msgid === 'string' ? d.msgid : '' },
     },
   };
 }
@@ -159,9 +173,11 @@ const MSGID_RE = /^[A-Za-z0-9._~:+=@-]{1,128}$/;
  * Where a click lands when no window is open: the message's permalink, with
  * ?conv= naming the conversation to fall back to; else the app.
  */
-function openUrl(conv, msgid) {
+function openUrl(conv, msgid, root) {
   if (!conv) return '/';
   const c = encodeURIComponent(conv);
+  if (root && msgid && root !== msgid) return `/?conv=${c}#/c/${c}/t/${encodeURIComponent(root)}/m/${encodeURIComponent(msgid)}`;
+  if (root) return `/?conv=${c}#/c/${c}/t/${encodeURIComponent(root)}`;
   return msgid ? `/?conv=${c}#/c/${c}/m/${encodeURIComponent(msgid)}` : `/?conv=${c}`;
 }
 
@@ -179,11 +195,16 @@ async function windows() {
   return all.filter((c) => new URL(c.url).origin === self.location.origin);
 }
 
-async function focusOrOpen(conv, msgid) {
+async function focusOrOpen(conv, msgid, root) {
   const wins = await windows();
   const win = wins.find((c) => c.focused) || wins[0];
-  if (!win) return self.clients.openWindow(openUrl(conv, msgid));
-  if (conv) win.postMessage(msgid ? { type: 'push-open', conv, msgid } : { type: 'push-open', conv });
+  if (!win) return self.clients.openWindow(openUrl(conv, msgid, root));
+  if (conv) {
+    const msg = { type: 'push-open', conv };
+    if (msgid) msg.msgid = msgid;
+    if (root) msg.root = root;
+    win.postMessage(msg);
+  }
   return win.focus();
 }
 
@@ -196,7 +217,8 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const data = event.notification.data || {};
   const msgid = typeof data.msgid === 'string' && MSGID_RE.test(data.msgid) ? data.msgid : '';
-  event.waitUntil(focusOrOpen(data.conv || '', msgid));
+  const root = typeof data.root === 'string' && MSGID_RE.test(data.root) ? data.root : '';
+  event.waitUntil(focusOrOpen(data.conv || '', msgid, root));
 });
 
 self.addEventListener('pushsubscriptionchange', (event) => {

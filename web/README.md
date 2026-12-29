@@ -72,12 +72,36 @@ browser ──https/wss──▶ gateway (Python stdlib) ──wss──▶ dsc-
   `@channel` / `@here` never break through in the sidebar (they are not in
   the sidecar's mention count) but do push with "notify me on mentions". The
   user menu's **Pause notifications** offers 30 minutes, 1 hour, 2 hours,
-  until tomorrow (09:00), and nightly quiet hours (22:00–08:00 in your
-  current UTC offset); a crescent next to your name shows while paused. Both
+  until tomorrow (09:00), and quiet hours (opens Notification settings,
+  below); a crescent next to your name shows while paused. Both
   are stored on the sidecar (`/v1/mutes`, `/v1/preferences/notifications`),
   which holds back Web Push accordingly. `/mute` toggles mute for the open
   conversation; `/dnd [30m|1h|2h|tomorrow|quiet|off]` pauses (default 1h) or
   resumes notifications. Rules: `core/notify-prefs.js`.
+- **Notification settings** (user menu): the default level (**Direct
+  messages and mentions** or **Everything**), thread-reply notifications on
+  or off, keywords (up to 20, whole words, case-insensitive; they alert like
+  a mention in channels and group DMs and are highlighted in messages), and
+  quiet hours with your own start and end times (22:00–08:00 prefilled;
+  equal times are refused). It also lists per-conversation exceptions (levels
+  and mutes) with **Reset**. The header's **Notifications** menu sets one
+  conversation to **All new messages**, **Just mentions**, or **Default**,
+  next to the mute choices. Group DMs default to all new messages.
+  Notification wording: "Replied in a thread" for a followed thread,
+  "New message" for an all-messages conversation; a click on a reply opens
+  the thread.
+- **Following threads**: you follow a thread you started, replied to, or were
+  @mentioned in, and every thread in a 1:1 DM. **Follow thread** /
+  **Unfollow thread** is in the thread pane header, the message menu, and
+  the Threads view. Replies in followed threads notify you (unless thread
+  replies are turned off) and show in Activity.
+- **Others' paused state**: a crescent next to a person's name in the DM list
+  and member list, on their profile card, and a note above the composer in a
+  1:1 DM say they have paused notifications.
+- **Android app only: Notification delivery** in Notification settings:
+  **Standard (Google push)**, the default, or **Private (UnifiedPush)**
+  through a distributor app such as ntfy. Switching re-registers this device;
+  a failure is shown, never silently undone (`android/README.md`).
 - **Custom sidebar sections**: **Create section** under the sidebar lists
   adds a named section; its **⋯** menu renames or deletes it (deleting puts
   its conversations back under Channels and Direct messages), and its title

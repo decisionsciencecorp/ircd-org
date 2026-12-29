@@ -5,8 +5,10 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// -PorgChat.fcm=true: bundle the embedded FCM distributor (see README.md).
-val withFcm = providers.gradleProperty("orgChat.fcm").map { it == "true" }.getOrElse(false)
+// Standard notification delivery (Google push) bundles the embedded FCM
+// distributor; on by default. -PorgChat.fcm=false builds without it: only
+// Private (UnifiedPush) delivery then (see README.md).
+val withFcm = providers.gradleProperty("orgChat.fcm").map { it != "false" }.getOrElse(true)
 val appId = providers.gradleProperty("orgChat.applicationId").getOrElse("chat.ircd.android")
 
 android {

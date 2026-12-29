@@ -10,15 +10,19 @@
 //!   every current member of the channel.
 //! - `here`: `@here` in a channel PRIVMSG. Presence is not tracked yet, so it
 //!   also goes to every current member; only the kind differs.
-//! - `reply`: a thread reply notifies the root's author and earlier repliers
-//!   (unless the same message already mentions them).
+//! - `keyword`: a message in a channel or group DM contains one of the
+//!   account's `keywords` (`prefs`) as a whole word or phrase; for a thread
+//!   reply only when the account follows the thread. Not in 1:1 DMs.
+//! - `reply`: a thread reply notifies everyone who follows the thread
+//!   (`threads::followers`) and can see it.
 //! - `reaction`: notifies the author of the message.
 //!
 //! In a channel the broadcast words (`channel`, `everyone`, `here`) are
 //! never mentions of accounts with those names; in a DM they are ordinary
 //! `@account` mentions. Each account gets at most one item per message, the
 //! most specific one: a direct or group `mention`, then `broadcast`, then
-//! `here`, then `reply`.
+//! `here`, then `keyword`, then `reply`. Every kind but `reply` and
+//! `reaction` is mention-like ([`is_mention_like`]).
 //!
 //! The actor is never notified. Items of deleted messages are removed, and
 //! items in conversations the account can no longer see are hidden.
@@ -40,6 +44,16 @@ pub const REPLY: &str = "reply";
 pub const REACTION: &str = "reaction";
 pub const BROADCAST: &str = "broadcast";
 pub const HERE: &str = "here";
+pub const KEYWORD: &str = "keyword";
+
+/// Kinds that count as a mention: unread `mentions` badges (`mention`,
+/// `keyword`), Web Push, and `mute_mentions` (all four).
+pub const MENTION_LIKE: [&str; 4] = [MENTION, BROADCAST, HERE, KEYWORD];
+
+/// Whether an Activity `kind` is mention-like.
+pub fn is_mention_like(kind: &str) -> bool {
+    MENTION_LIKE.contains(&kind)
+}
 
 /// Words that are broadcasts, not account mentions, in a channel. User group
 /// handles may not use them.
@@ -93,7 +107,7 @@ fn backfill(conn: &Connection) -> Result<()> {
             read: true,
         };
         let broadcasts = m.command == "PRIVMSG";
-        on_message(conn, &event, m.seq, &m.text, m.reply_to.as_deref(), broadcasts)?;
+        on_message(conn, &event, &m.text, m.reply_to.as_deref(), broadcasts)?;
     }
     let mut stmt = conn.prepare(
         "SELECT r.msgid, r.account, r.reaction, m.conv, m.ts FROM reactions r
@@ -197,14 +211,14 @@ fn insert(
     Ok(())
 }
 
-/// Ingest: mention, broadcast, and reply items for a new message with `seq`.
+/// Ingest: mention, broadcast, keyword, and reply items for a new message.
 /// `root` is the thread root when the message is a reply. `broadcasts` is
 /// true for a PRIVMSG: in a channel, `@channel` / `@everyone` / `@here` then
-/// notify the members (a channel NOTICE ignores them).
+/// notify the members (a channel NOTICE ignores them). Keywords are not
+/// matched for backfilled (`e.read`) history.
 pub fn on_message(
     conn: &Connection,
     e: &Event<'_>,
-    seq: i64,
     text: &str,
     root: Option<&str>,
     broadcasts: bool,
@@ -252,19 +266,25 @@ pub fn on_message(
             notified.push(member);
         }
     }
-    let Some(root) = root else {
-        return Ok(());
+    let followers = match root {
+        Some(r) => crate::threads::followers(conn, r)?,
+        None => Vec::new(),
     };
-    let mut stmt = conn.prepare(
-        "SELECT lower(account) FROM messages WHERE msgid = ?1 AND account IS NOT NULL
-         UNION
-         SELECT lower(account) FROM messages
-          WHERE reply_to = ?1 AND seq < ?2 AND account IS NOT NULL",
-    )?;
-    let people = stmt
-        .query_map(params![root, seq], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for p in people {
+    if let (Some(channel), false) = (channel, e.read) {
+        // `keyword_watchers` joins current membership: channels and group
+        // DMs the account is in.
+        for (account, keywords) in crate::prefs::keyword_watchers(conn, channel)? {
+            if notified.contains(&account)
+                || (root.is_some() && !followers.contains(&account))
+                || !crate::prefs::matches_keywords(text, &keywords)
+            {
+                continue;
+            }
+            insert(conn, &account, KEYWORD, e, "")?;
+            notified.push(account);
+        }
+    }
+    for p in followers {
         if notified.contains(&p) || !e.conv.visible_to(conn, &p)? {
             continue;
         }
@@ -720,5 +740,52 @@ mod tests {
             fx.get("/v1/activity", None).await.0,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[test]
+    fn keywords_notify_members_and_thread_followers() {
+        let fx = Fx::new();
+        for (id, who) in [("j1", "alice"), ("j2", "bob"), ("j3", "carol")] {
+            fx.feed(rec(id, "JOIN", who, "#lab", "", json!({})));
+        }
+        {
+            let conn = fx.state.db.lock().unwrap();
+            let p = |k: &str| crate::prefs::Prefs {
+                keywords: vec![k.to_string()],
+                ..Default::default()
+            };
+            crate::prefs::put_prefs(&conn, "bob", &p("Deploy")).unwrap();
+            crate::prefs::put_prefs(&conn, "carol", &p("deploy")).unwrap();
+            // dave watches the word but is not in #lab.
+            crate::prefs::put_prefs(&conn, "dave", &p("deploy")).unwrap();
+        }
+        // A direct mention beats the keyword; the sender's own keyword never counts.
+        fx.feed(rec("k1", "PRIVMSG", "alice", "#lab", "DEPLOY now @bob", json!({})));
+        fx.feed(rec("k2", "PRIVMSG", "alice", "#lab", "redeploy", json!({})));
+        fx.feed(rec("k3", "PRIVMSG", "carol", "#lab", "deploy?", json!({})));
+        // A reply: carol does not follow k1, so her keyword is quiet there;
+        // bob follows (mentioned in the root) and gets `keyword`.
+        let reply = json!({"+draft/reply": "k1"});
+        fx.feed(rec("k4", "PRIVMSG", "alice", "#lab", "deploy done", reply));
+        // 1:1 DMs never match keywords.
+        fx.feed(rec("k5", "PRIVMSG", "alice", "carol", "deploy", json!({})));
+        // A group DM does.
+        fx.feed(rec("g1", "JOIN", "alice", "#gdm-x", "", json!({})));
+        fx.feed(rec("g2", "JOIN", "carol", "#gdm-x", "", json!({})));
+        fx.feed(rec("k6", "PRIVMSG", "alice", "#gdm-x", "deploy", json!({})));
+
+        let conn = fx.state.db.lock().unwrap();
+        let items = |who: &str| kinds(&feed(&conn, who, None, 50).unwrap());
+        assert_eq!(
+            items("bob"),
+            [t(KEYWORD, "alice", "k4"), t(KEYWORD, "carol", "k3"), t(MENTION, "alice", "k1")]
+        );
+        assert_eq!(items("carol"), [t(KEYWORD, "alice", "k6"), t(KEYWORD, "alice", "k1")]);
+        assert!(items("dave").is_empty());
+        assert!(is_mention_like(KEYWORD) && is_mention_like(HERE));
+        assert!(!is_mention_like(REPLY) && !is_mention_like(REACTION));
+        // Keyword items count in the conversation's `mentions` badge.
+        let u = crate::unread::summary(&conn, "bob", &Conv::channel("#lab")).unwrap();
+        assert_eq!(u.mentions, 3, "k1 mention, k3 and k4 keywords");
     }
 }

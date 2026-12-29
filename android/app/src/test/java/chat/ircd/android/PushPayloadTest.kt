@@ -61,4 +61,36 @@ class PushPayloadTest {
         assertNull(parse("[1]"))
         assertNull(PushPayload.parse(ByteArray(5000) { 'x'.code.toByte() }))
     }
+
+    @Test
+    fun followedThreadReply() {
+        val p = parse("""{"v":1,"kind":"reply","conv":"#general","from":"alice","msgid":"dsc-2","root":"dsc-1"}""")!!
+        assertEquals("alice in #general", p.title)
+        assertEquals("Replied in a thread", p.text)
+        assertEquals("dsc-1", p.root)
+        assertEquals("dsc-2", p.msgid)
+    }
+
+    @Test
+    fun replyInADmIsTitledByTheSender() {
+        val p = parse("""{"v":1,"kind":"reply","conv":"@bob","from":"bob","msgid":"m2","root":"m1"}""")!!
+        assertEquals("bob", p.title)
+        assertEquals("Replied in a thread", p.text)
+    }
+
+    @Test
+    fun everyMessageLevel() {
+        val p = parse("""{"v":1,"kind":"message","conv":"#gdm-ab12","from":"carol","msgid":"m3"}""")!!
+        assertEquals("carol in a group message", p.title)
+        assertEquals("New message", p.text)
+        assertEquals(null, p.root)
+    }
+
+    @Test
+    fun badRootIsDropped() {
+        val p = parse("""{"v":1,"kind":"reply","conv":"#general","from":"alice","msgid":"m2","root":"a/b"}""")!!
+        assertEquals(null, p.root)
+        // An unknown kind reads as a mention.
+        assertEquals("Mentioned you", parse("""{"kind":"zap","conv":"#x","from":"a"}""")!!.text)
+    }
 }

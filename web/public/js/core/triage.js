@@ -19,6 +19,9 @@
 //   thread. A reply to a thread the list does not have yet (or your own
 //   inline reply) refetches the first page after REFETCH_MS, since the
 //   sidecar ingests the event log with a small lag.
+// - Follow / Unfollow (features.setFollowing): an unfollowed thread stays in
+//   the list until the view reloads, marked `following: false`, so it can
+//   be followed again; following marks its replies read.
 //
 // Messages are kept as messages.js objects (fromApiMessage), so the views
 // render them with the same code as the timeline.
@@ -71,6 +74,8 @@ export function threadEntry(item) {
     participants: Array.isArray(item.participants) ? [...item.participants] : [],
     unreadCount: Number(item.unread_count) || 0,
     lastRead: item.last_read || null,
+    // Listed threads are followed; an older sidecar omits the field.
+    following: item.following !== false,
   };
 }
 
@@ -511,6 +516,16 @@ export function createTriage({
      * open. It stays after they are marked read, until the view reloads.
      */
     isUnread: (it) => Boolean(it && (it.unreadCount > 0 || store.threads.fresh.has(it.rootId))),
+    /** Follow state changed (features.setFollowing): update the listed entry. */
+    setFollowing(rootId, following) {
+      const it = store.threads.items.find((x) => x.rootId === rootId);
+      if (!it || it.following === Boolean(following)) return false;
+      it.following = Boolean(following);
+      // Following marks the replies so far read (the sidecar does the same).
+      if (it.following) it.unreadCount = 0;
+      changed();
+      return true;
+    },
     /** A thread pane was opened: it is read now (features.js posts the marker). */
     threadOpened(rootId) {
       const it = store.threads.items.find((x) => x.rootId === rootId);

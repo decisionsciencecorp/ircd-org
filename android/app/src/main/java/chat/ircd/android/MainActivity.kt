@@ -98,6 +98,7 @@ class MainActivity : ComponentActivity() {
         intent?.action,
         intent?.getStringExtra(DeepLink.EXTRA_CONV),
         intent?.getStringExtra(DeepLink.EXTRA_MSGID),
+        intent?.getStringExtra(DeepLink.EXTRA_ROOT),
     )
 
     override fun onNewIntent(intent: Intent) {
@@ -115,7 +116,7 @@ class MainActivity : ComponentActivity() {
             web.loadUrl(DeepLink.startUrl(cfg.origin, target))
             return
         }
-        web.evaluateJavascript(DeepLink.openScript(target.label, target.msgid)) { delivered ->
+        web.evaluateJavascript(DeepLink.openScript(target.label, target.msgid, target.root)) { delivered ->
             if (delivered != "true") web.loadUrl(DeepLink.startUrl(cfg.origin, target))
         }
     }

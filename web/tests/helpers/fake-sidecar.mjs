@@ -620,6 +620,9 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
     quiet_end: null,
     quiet_tz: null,
     desktop_mode: 'all',
+    notify_level: 'mentions',
+    notify_threads: true,
+    keywords: [],
     ...(sc.prefs.get(account) || {}),
   });
   const dndOf = (p) => Boolean(p.dnd_until && Date.parse(p.dnd_until) > sc.now());
@@ -628,7 +631,78 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
     return { ...p, dnd_active: dndOf(p), quiet_active: false };
   };
   const muteConv = (c) => typeof c === 'string' && /^[#@][^\s,]+$/.test(c) && c.length >= 2;
-  sc.on('GET', '/v1/people', (req) => ({ people: Object.keys(accounts), dnd_active: dndOf(prefsOf(req.account)) }));
+  sc.on('GET', '/v1/people', (req) => ({
+    people: Object.keys(accounts),
+    dnd_active: dndOf(prefsOf(req.account)),
+    paused: Object.keys(accounts).filter((a) => dndOf(prefsOf(a))),
+  }));
+  // Notify levels (sidecar docs/API.md "Notify levels"). `levelsOff` acts
+  // like an older sidecar (404).
+  sc.levelsOff = false;
+  /** Stored levels: {account, conv, level}. */
+  sc.levels = [];
+  const levelsOff = { status: 404, body: { error: 'not found' } };
+  sc.on('GET', '/v1/notify-levels', (req) => {
+    if (sc.levelsOff) return levelsOff;
+    return { levels: sc.levels.filter((l) => l.account === req.account).map(({ conv, level }) => ({ conv, level })) };
+  });
+  sc.on('PUT', '/v1/notify-levels/([^/]+)', (req) => {
+    if (sc.levelsOff) return levelsOff;
+    const conv = lc(req.params[0]);
+    if (!conv.startsWith('#') || !muteConv(conv)) return { status: 400, body: { error: 'levels are for channels and group DMs' } };
+    const level = req.body?.level;
+    if (level !== 'all' && level !== 'mentions') return { status: 400, body: { error: 'level must be "all" or "mentions"' } };
+    let l = sc.levels.find((x) => x.account === req.account && x.conv === conv);
+    if (!l) {
+      l = { account: req.account, conv, level };
+      sc.levels.push(l);
+    }
+    l.level = level;
+    return { conv, level };
+  });
+  sc.on('DELETE', '/v1/notify-levels/([^/]+)', (req) => {
+    if (sc.levelsOff) return levelsOff;
+    const conv = lc(req.params[0]);
+    sc.levels = sc.levels.filter((x) => !(x.account === req.account && x.conv === conv));
+    return { status: 204 };
+  });
+  // Following threads (sidecar docs/API.md "Following threads").
+  /** Explicit follow choices: {account, root, following}. `followOff`: an older sidecar. */
+  sc.follows = [];
+  sc.followOff = false;
+  /** Roots followed by default per account, for GET /v1/threads/following. */
+  sc.defaultFollows = new Map();
+  const followView = (account, root) => {
+    const t = sc.threadList.find((x) => x.root.msgid === root);
+    const f = sc.follows.find((x) => x.account === account && x.root === root);
+    const base = t ? JSON.parse(JSON.stringify(t)) : { conv: '#general', root: { msgid: root }, reply_count: 0, latest_replies: [], participants: [], unread_count: 0, last_read: null };
+    return { ...base, following: f ? f.following : true };
+  };
+  const setFollow = (req, following) => {
+    if (sc.followOff) return { status: 404, body: { error: 'not found' } };
+    const root = req.params[0];
+    let f = sc.follows.find((x) => x.account === req.account && x.root === root);
+    if (!f) {
+      f = { account: req.account, root, following };
+      sc.follows.push(f);
+    }
+    f.following = following;
+    const t = sc.threadList.find((x) => x.root.msgid === root);
+    if (t && following) t.unread_count = 0;
+    return followView(req.account, root);
+  };
+  sc.on('PUT', '/v1/threads/([^/]+)/follow', (req) => setFollow(req, true));
+  sc.on('DELETE', '/v1/threads/([^/]+)/follow', (req) => setFollow(req, false));
+  sc.on('GET', '/v1/threads/following', (req) => {
+    if (sc.followOff) return { status: 404, body: { error: 'not found' } };
+    const mine = sc.follows.filter((x) => x.account === req.account);
+    const roots = new Set(sc.defaultFollows.get(req.account) || []);
+    for (const f of mine) {
+      if (f.following) roots.add(f.root);
+      else roots.delete(f.root);
+    }
+    return { roots: [...roots], unfollowed: mine.filter((f) => !f.following).map((f) => f.root), has_more: false };
+  });
   sc.on('GET', '/v1/mutes', (req) => ({
     mutes: sc.mutes.filter((m) => m.account === req.account).map(({ account, ...m }) => ({ ...m })),
   }));
@@ -692,10 +766,16 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
   sc.on('PUT', '/v1/preferences/notifications', (req) => {
     const b = req.body;
     if (!b || typeof b !== 'object' || Array.isArray(b)) return { status: 400, body: { error: 'body must be a JSON object' } };
-    const known = ['dnd_until', 'quiet_start', 'quiet_end', 'quiet_tz', 'desktop_mode'];
+    const known = ['dnd_until', 'quiet_start', 'quiet_end', 'quiet_tz', 'desktop_mode', 'notify_level', 'notify_threads', 'keywords'];
     if (Object.keys(b).some((k) => !known.includes(k))) return { status: 400, body: { error: 'unknown preference' } };
     const next = { ...prefsOf(req.account) };
     for (const [k, v] of Object.entries(b)) next[k] = v === '' ? null : v;
+    if (next.notify_level == null) next.notify_level = 'mentions';
+    if (next.notify_level !== 'all' && next.notify_level !== 'mentions') return { status: 400, body: { error: 'bad notify_level' } };
+    if (next.notify_threads == null) next.notify_threads = true;
+    if (typeof next.notify_threads !== 'boolean') return { status: 400, body: { error: 'notify_threads must be true or false' } };
+    if (next.keywords == null) next.keywords = [];
+    if (!Array.isArray(next.keywords) || next.keywords.length > 20) return { status: 400, body: { error: 'at most 20 keywords' } };
     if (next.dnd_until) {
       const at = Date.parse(next.dnd_until);
       if (!Number.isFinite(at)) return { status: 400, body: { error: 'dnd_until must be an RFC 3339 time' } };

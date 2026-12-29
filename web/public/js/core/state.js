@@ -26,6 +26,7 @@ import {
   reconcileEcho,
 } from './messages.js';
 import { applyTyping, clearTyper, createTypers, pruneTypers } from './typing.js';
+import { emptyFollow, noteFollow } from './notify-prefs.js';
 
 export function createState() {
   return {
@@ -81,6 +82,17 @@ export function createSide() {
     mutes: new Map(),
     // GET /v1/preferences/notifications; `dndActive` is from GET /v1/people.
     notify: { prefs: null, dndActive: false, loaded: false },
+    // GET /v1/notify-levels: conversation key -> {conv, level} (`all` | `mentions`).
+    notifyLevels: new Map(),
+    notifyLevelsRev: 0,
+    // Thread follow state (GET /v1/threads/following, the thread route's
+    // `following`, and your own replies); see core/notify-prefs.js followsThread.
+    follow: emptyFollow(),
+    // GET /v1/people `paused`: casefolded names in do-not-disturb or quiet hours.
+    paused: new Set(),
+    // The Android app's notification delivery choice ({mode, standard,
+    // private, error}), or null outside the app (core/features.js).
+    pushDelivery: null,
     // A DM or mention arrived while the tab was hidden (and passed mute and
     // do-not-disturb): the tab title shows a dot until the tab is seen.
     tabAlert: false,
@@ -482,6 +494,8 @@ export function reduce(state, action) {
 
     case 'localEcho': {
       const conv = ensureConversation(state, a.target);
+      // Replying follows the thread (and undoes an unfollow), as the sidecar does.
+      if (a.replyTo && state.side?.follow) noteFollow(state.side.follow, a.replyTo, 'reply');
       a.result = addThreadAware(conv, {
         id: a.id,
         author: state.self.nick,
@@ -499,6 +513,8 @@ export function reduce(state, action) {
 
     case 'echo': {
       const conv = ensureConversation(state, a.target);
+      // Our reply from another session follows the thread here too.
+      if (a.replyTo && state.side?.follow) noteFollow(state.side.follow, a.replyTo, 'reply');
       const hit = reconcileEcho(conv.log, {
         text: a.text,
         msgid: a.msgid,

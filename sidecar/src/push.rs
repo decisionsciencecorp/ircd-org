@@ -1,23 +1,27 @@
-//! Web Push: browser subscriptions, and notifications for DMs and mentions.
+//! Web Push: browser subscriptions, and notifications for new messages.
 //!
 //! - Subscriptions (`POST /v1/push/subscribe`) hold a push service endpoint
 //!   and the browser's P-256 key and auth secret, per account, at most
 //!   [`MAX_SUBSCRIPTIONS`] each.
 //! - Ingest queues one outbox row per subscription of each recipient of a new
-//!   PRIVMSG, in the same transaction as the message: the other side of a DM,
-//!   and everyone the Activity feed notified with a mention-like kind (every
-//!   kind except `reply` and `reaction`, so broadcast mentions count once
-//!   ingest records them). Only fresh messages ([`FRESH_MS`]) are queued, so a
-//!   replay of the event log does not push old history.
+//!   PRIVMSG, in the same transaction as the message. [`alert_kind`] is the
+//!   one rule that picks the recipients and the push kind, in this order: a
+//!   mention-like Activity item (`mention`, `broadcast`, `here`, `keyword`),
+//!   a reply in a followed thread (with `notify_threads`), a 1:1 DM, a
+//!   top-level message in a channel whose effective level is `all`. Only
+//!   accounts with a subscription are considered, and only fresh messages
+//!   ([`FRESH_MS`]) are queued, so a replay of the event log does not push
+//!   old history.
 //! - A delivery task drains the outbox: payloads are encrypted with
 //!   `aes128gcm` (RFC 8291) and signed with VAPID (RFC 8292). A 404 or 410
 //!   from the push service deletes the subscription.
 //! - Message text goes in the payload only with `push_preview = true`.
-//! - [`suppressed`] holds a push back when the recipient muted the
-//!   conversation (unless the mute keeps mentions and this one is a
-//!   mention, broadcast, or `@here`), is in do-not-disturb or quiet hours,
-//!   or set `desktop_mode = "none"` (the `prefs` module).
+//! - [`crate::prefs::held_back`] then holds a push back when the recipient
+//!   muted the conversation (unless the mute keeps mentions and this one is
+//!   mention-like), is in do-not-disturb or quiet hours, or set
+//!   `desktop_mode = "none"`.
 
+use std::collections::HashMap;
 use std::fs::{OpenOptions, Permissions};
 use std::io::Write;
 use std::net::IpAddr;
@@ -79,8 +83,14 @@ pub const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Outbox kind: a direct message.
 pub const KIND_DM: &str = "dm";
-/// Outbox kind: a mention (direct or broadcast) in a channel or DM.
+/// Outbox kind: a mention (direct, group, broadcast, or keyword) in a
+/// channel or DM.
 pub const KIND_MENTION: &str = "mention";
+/// Outbox kind: a reply in a thread the recipient follows.
+pub const KIND_REPLY: &str = "reply";
+/// Outbox kind: a top-level message in a channel or group DM whose level
+/// is `all`.
+pub const KIND_MESSAGE: &str = "message";
 
 const MAX_BODY: usize = 8192;
 const TAG_LEN: usize = 16;
@@ -561,6 +571,8 @@ CREATE INDEX IF NOT EXISTS push_outbox_due ON push_outbox (next_ms);
 
 pub fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
+    // The thread root of a `reply` push.
+    crate::store::add_column(conn, "push_outbox", "root", "TEXT")?;
     Ok(())
 }
 
@@ -716,7 +728,9 @@ pub fn clear_outbox(conn: &Connection) -> Result<()> {
 
 /// Whether a push to `account` for a message in `conv` is held back, now.
 /// `mention` is true when the account has a mention-like Activity item
-/// (`mention`, `broadcast`, `here`) for the message.
+/// (`mention`, `broadcast`, `here`, `keyword`) for the message. Ingest
+/// applies the same rule ([`crate::prefs::held_back`]) to rows it already
+/// read in bulk.
 pub fn suppressed(conn: &Connection, account: &str, conv: &Conv, mention: bool) -> Result<bool> {
     suppressed_at(conn, account, conv, mention, now_ms())
 }
@@ -735,67 +749,161 @@ pub fn suppressed_at(
     now: i64,
 ) -> Result<bool> {
     let prefs = crate::prefs::get_prefs(conn, account)?;
-    if prefs.paused(now) || prefs.desktop_mode == "none" {
-        return Ok(true);
-    }
-    Ok(match crate::prefs::mute_state(conn, account, &conv.key())? {
-        None => false,
-        Some(mentions_pass) => !(mentions_pass && mention),
-    })
+    let mute = crate::prefs::mute_state(conn, account, &conv.key())?;
+    Ok(crate::prefs::held_back(&prefs, mute, mention, now))
 }
 
-/// Ingest: queue pushes for a new PRIVMSG `msgid` by `actor` in `conv`, after
-/// its Activity items were written.
-pub fn on_message(conn: &Connection, conv: &Conv, msgid: &str, actor: &str, ts: &str) -> Result<()> {
+/// What the push rule knows about one recipient of one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlertInput<'a> {
+    /// The recipient has a mention-like Activity item for the message
+    /// (`mention`, `broadcast`, `here`, `keyword`).
+    pub mention: bool,
+    /// The message is a thread reply.
+    pub reply: bool,
+    /// The recipient follows the thread (replies only).
+    pub follows: bool,
+    /// The recipient's `notify_threads` preference.
+    pub notify_threads: bool,
+    /// The message is in a 1:1 DM (the recipient is the other party).
+    pub dm: bool,
+    /// The effective level of the channel or group DM (`all` or
+    /// `mentions`); ignored for DMs.
+    pub level: &'a str,
+}
+
+/// The push rule, before mutes and do-not-disturb: which push kind (if
+/// any) a recipient gets. In order:
+///
+/// 1. mention-like Activity item: `mention`;
+/// 2. a reply in a followed thread, with `notify_threads`: `reply`;
+/// 3. a 1:1 DM, unless it is a reply in a thread the recipient does not
+///    follow: `dm`;
+/// 4. a top-level channel or group DM message at level `all`: `message`.
+///
+/// Anything else (in particular a reply in an unfollowed thread) is quiet.
+pub fn alert_kind(i: &AlertInput<'_>) -> Option<&'static str> {
+    if i.mention {
+        return Some(KIND_MENTION);
+    }
+    if i.reply && i.follows && i.notify_threads {
+        return Some(KIND_REPLY);
+    }
+    if i.dm {
+        return (!i.reply || i.follows).then_some(KIND_DM);
+    }
+    (!i.reply && i.level == crate::prefs::LEVEL_ALL).then_some(KIND_MESSAGE)
+}
+
+/// First column of every row, lowercased.
+fn names<P: rusqlite::Params>(conn: &Connection, sql: &str, p: P) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(p, |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows.into_iter().map(|n| n.to_ascii_lowercase()).collect())
+}
+
+/// Ingest: queue pushes for a new PRIVMSG `msgid` by `actor` in `conv`,
+/// after its Activity items were written. `root` is the thread root of a
+/// reply. A fixed set of indexed queries per message, whatever the size of
+/// the organization; recipients are subscribed accounts only.
+pub fn on_message(
+    conn: &Connection,
+    conv: &Conv,
+    msgid: &str,
+    actor: &str,
+    ts: &str,
+    root: Option<&str>,
+) -> Result<()> {
     let now = now_ms();
     match parse_ts(ts) {
         Some(at) if (now - at).abs() <= FRESH_MS => {}
         _ => return Ok(()),
     }
-    let any: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM push_subscriptions)",
-        [],
-        |r| r.get(0),
+    let subscribed = names(
+        conn,
+        "SELECT DISTINCT account FROM push_subscriptions ORDER BY account",
+        params![],
     )?;
-    if !any {
+    if subscribed.is_empty() {
         return Ok(());
     }
     let actor_key = actor.to_ascii_lowercase();
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT account FROM activity
-          WHERE msgid = ?1 AND is_read = 0 AND kind NOT IN ('reply', 'reaction')
-          ORDER BY id",
-    )?;
-    let mentioned: Vec<String> = stmt
-        .query_map(params![msgid], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .map(|n| n.to_ascii_lowercase())
-        .collect();
-    // (account, push kind, has a mention-like Activity item)
-    let mut targets: Vec<(String, &str, bool)> = Vec::new();
-    if let Conv::Dm(a, b) = conv {
-        let other = if *a == actor_key { b } else { a };
-        if *other != actor_key {
-            targets.push((other.clone(), KIND_DM, mentioned.contains(other)));
-        }
-    }
-    for name in mentioned {
-        if name != actor_key && !targets.iter().any(|(t, _, _)| *t == name) {
-            targets.push((name, KIND_MENTION, true));
-        }
-    }
     let conv_key = conv.key();
-    for (account, kind, mention) in targets {
-        if suppressed(conn, &account, conv, mention)? {
+    let mention_like = names(
+        conn,
+        "SELECT DISTINCT account FROM activity
+          WHERE msgid = ?1 AND is_read = 0
+            AND kind IN ('mention', 'broadcast', 'here', 'keyword')",
+        params![msgid],
+    )?;
+    let members = match conv {
+        Conv::Channel(c) => crate::store::members_of(conn, c)?,
+        Conv::Dm(..) => Vec::new(),
+    };
+    let followers = match root {
+        Some(r) => crate::threads::followers(conn, r)?,
+        None => Vec::new(),
+    };
+    let pairs = |sql: &str| -> Result<HashMap<String, String>> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt
+            .query_map(params![conv_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        Ok(rows)
+    };
+    let levels = pairs("SELECT account, level FROM notify_levels WHERE conv = ?1")?;
+    let mutes = pairs("SELECT account, CAST(mute_mentions AS TEXT) FROM mutes WHERE conv = ?1")?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {} FROM notification_prefs
+          WHERE account IN (SELECT account FROM push_subscriptions)",
+        crate::prefs::PREFS_COLS
+    ))?;
+    let prefs: HashMap<String, crate::prefs::Prefs> = stmt
+        .query_map([], crate::prefs::row_to_prefs)?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    let defaults = crate::prefs::Prefs::default();
+    for account in subscribed {
+        let visible = match conv {
+            Conv::Channel(_) => members.contains(&account),
+            Conv::Dm(a, b) => *a == account || *b == account,
+        };
+        if account == actor_key || !visible {
+            continue;
+        }
+        let p = prefs.get(&account).unwrap_or(&defaults);
+        let level = match conv {
+            Conv::Channel(c) => crate::prefs::effective_level(
+                levels.get(&account).map(String::as_str),
+                c,
+                &p.notify_level,
+            ),
+            Conv::Dm(..) => crate::prefs::LEVEL_MENTIONS,
+        };
+        let input = AlertInput {
+            mention: mention_like.contains(&account),
+            reply: root.is_some(),
+            follows: followers.contains(&account),
+            notify_threads: p.notify_threads,
+            dm: matches!(conv, Conv::Dm(..)),
+            level,
+        };
+        let Some(kind) = alert_kind(&input) else {
+            continue;
+        };
+        let mute = mutes.get(&account).map(|m| m != "0");
+        if crate::prefs::held_back(p, mute, input.mention, now) {
             continue;
         }
         conn.execute(
             "INSERT OR IGNORE INTO push_outbox
-                    (sub_id, kind, conv, actor, msgid, ts, queued_ms, next_ms)
-             SELECT id, ?2, ?3, ?4, ?5, ?6, ?7, ?7 FROM push_subscriptions
+                    (sub_id, kind, conv, actor, msgid, ts, queued_ms, next_ms, root)
+             SELECT id, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8 FROM push_subscriptions
               WHERE account = ?1 ORDER BY rowid",
-            params![account, kind, conv_key, actor, msgid, ts, now],
+            params![account, kind, conv_key, actor, msgid, ts, now, root],
         )?;
     }
     Ok(())
@@ -865,7 +973,7 @@ pub fn due_jobs(conn: &Connection, now: i64, limit: usize, preview: bool) -> Res
     )?;
     let mut stmt = conn.prepare(
         "SELECT o.id, o.sub_id, o.attempts, o.kind, o.conv, o.actor, o.msgid, o.ts,
-                s.account, s.endpoint, s.p256dh, s.auth, m.text, m.deleted
+                s.account, s.endpoint, s.p256dh, s.auth, m.text, m.deleted, o.root
            FROM push_outbox o
            JOIN push_subscriptions s ON s.id = o.sub_id
            LEFT JOIN messages m ON m.msgid = o.msgid
@@ -882,16 +990,24 @@ pub fn due_jobs(conn: &Connection, now: i64, limit: usize, preview: bool) -> Res
             let account: String = r.get(8)?;
             let text: Option<String> = r.get(12)?;
             let deleted: Option<bool> = r.get(13)?;
+            let root: Option<String> = r.get(14)?;
             let body = match (text, deleted) {
-                (Some(text), Some(false)) => Some(payload(
-                    &kind,
-                    &conv,
-                    &actor,
-                    &msgid,
-                    &ts,
-                    &account,
-                    preview.then_some(text.as_str()),
-                )),
+                (Some(text), Some(false)) => {
+                    let mut v = payload(
+                        &kind,
+                        &conv,
+                        &actor,
+                        &msgid,
+                        &ts,
+                        &account,
+                        preview.then_some(text.as_str()),
+                    );
+                    // The thread a reply belongs to, so a click opens it.
+                    if let Some(root) = root {
+                        v["root"] = Value::from(root);
+                    }
+                    Some(v)
+                }
                 _ => None,
             };
             Ok(Job {
@@ -1564,7 +1680,7 @@ mod tests {
         let a2 = sub(&fx, "Alice", 2);
         let b1 = sub(&fx, "bob", 1);
 
-        // A DM reaches every subscription of the other side, once even
+        // A DM reaches every subscription of the other side, once (as a mention)
         // when it also mentions them.
         let dm = fresh(rec("m1", "PRIVMSG", "bob", "alice", "hi @alice", json!({})));
         assert_eq!(fx.feed(dm.clone()), Applied::Message);
@@ -1585,18 +1701,174 @@ mod tests {
         fx.feed(fresh(rec("m7", "PRIVMSG", "bob", "#side", "@alice psst", json!({}))));
         // Alice writes to bob: bob's one subscription.
         fx.feed(fresh(rec("m8", "PRIVMSG", "alice", "bob", "hey", json!({}))));
-        // A thread reply notifies the root author in Activity, but replies do not push.
+        // A thread reply pushes to the root author, who follows the thread.
         fx.feed(fresh(rec("m9", "PRIVMSG", "alice", "#lab", "root", json!({}))));
         fx.feed(fresh(rec("m10", "PRIVMSG", "bob", "#lab", "reply", json!({"+draft/reply": "m9"}))));
 
         assert_eq!(
             queued(&fx),
             [
-                q(&a1, KIND_DM, "m1"),
-                q(&a2, KIND_DM, "m1"),
+                q(&a1, KIND_MENTION, "m1"),
+                q(&a2, KIND_MENTION, "m1"),
                 q(&a1, KIND_MENTION, "m2"),
                 q(&a2, KIND_MENTION, "m2"),
                 q(&b1, KIND_DM, "m8"),
+                q(&a1, KIND_REPLY, "m10"),
+                q(&a2, KIND_REPLY, "m10"),
+            ]
+        );
+        let conn = fx.state.db.lock().unwrap();
+        let root: Option<String> = conn
+            .query_row(
+                "SELECT root FROM push_outbox WHERE msgid = 'm10' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(root.as_deref(), Some("m9"));
+        let jobs = due_jobs(&conn, now_ms(), BATCH, false).unwrap();
+        let reply = jobs.iter().filter_map(|j| j.payload.clone()).find(|p| p["kind"] == "reply");
+        let reply = reply.expect("a reply job");
+        assert_eq!((reply["msgid"].as_str(), reply["root"].as_str()), (Some("m10"), Some("m9")));
+        let dm = jobs[0].payload.clone().unwrap();
+        assert!(dm.get("root").is_none(), "only replies carry a root");
+    }
+
+    #[test]
+    fn alert_rule_order() {
+        let base = AlertInput {
+            mention: false,
+            reply: false,
+            follows: false,
+            notify_threads: true,
+            dm: false,
+            level: "mentions",
+        };
+        let k = |i: AlertInput<'_>| alert_kind(&i);
+        assert_eq!(k(base), None, "top-level at level mentions");
+        assert_eq!(k(AlertInput { level: "all", ..base }), Some(KIND_MESSAGE));
+        assert_eq!(k(AlertInput { mention: true, ..base }), Some(KIND_MENTION));
+        assert_eq!(
+            k(AlertInput { mention: true, reply: true, follows: true, ..base }),
+            Some(KIND_MENTION),
+            "mentions beat replies"
+        );
+        let reply = AlertInput { reply: true, ..base };
+        assert_eq!(k(AlertInput { follows: true, ..reply }), Some(KIND_REPLY));
+        assert_eq!(k(AlertInput { level: "all", ..reply }), None, "unfollowed replies never alert via all");
+        assert_eq!(
+            k(AlertInput { follows: true, notify_threads: false, level: "all", ..reply }),
+            None,
+            "notify_threads off silences followed replies"
+        );
+        let dm = AlertInput { dm: true, ..base };
+        assert_eq!(k(dm), Some(KIND_DM));
+        assert_eq!(k(AlertInput { reply: true, follows: true, ..dm }), Some(KIND_REPLY));
+        assert_eq!(
+            k(AlertInput { reply: true, follows: true, notify_threads: false, ..dm }),
+            Some(KIND_DM),
+            "a followed 1:1 DM thread still alerts as a DM"
+        );
+        assert_eq!(k(AlertInput { reply: true, ..dm }), None, "an unfollowed DM thread is quiet");
+        assert_eq!(k(AlertInput { reply: true, mention: true, ..dm }), Some(KIND_MENTION));
+    }
+
+    #[test]
+    fn levels_threads_and_keywords_queue() {
+        use crate::prefs::{put_prefs, set_level, Prefs};
+        let fx = Fx::new();
+        for (i, who) in ["alice", "bob", "carol", "dave"].iter().enumerate() {
+            fx.feed(rec(&format!("j{i}"), "JOIN", who, "#lab", "", json!({})));
+        }
+        // A group DM is a `#gdm-` channel.
+        for (i, who) in ["alice", "bob", "carol"].iter().enumerate() {
+            fx.feed(rec(&format!("g{i}"), "JOIN", who, "#gdm-trio", "", json!({})));
+        }
+        let a1 = sub(&fx, "alice", 1);
+        let b1 = sub(&fx, "bob", 1);
+        let c1 = sub(&fx, "carol", 1);
+        {
+            let conn = fx.state.db.lock().unwrap();
+            // alice: everything in #lab by override; carol: keywords, no
+            // thread alerts; bob: all channels by default.
+            set_level(&conn, "alice", &Conv::channel("#lab"), "all").unwrap();
+            put_prefs(
+                &conn,
+                "carol",
+                &Prefs {
+                    keywords: vec!["release train".into()],
+                    notify_threads: false,
+                    ..Prefs::default()
+                },
+            )
+            .unwrap();
+            put_prefs(&conn, "bob", &Prefs { notify_level: "all".into(), ..Prefs::default() })
+                .unwrap();
+            // bob turns the group DM down to mentions.
+            set_level(&conn, "bob", &Conv::channel("#gdm-trio"), "mentions").unwrap();
+        }
+        // dave (no subscription) posts in #lab: alice (override) and bob
+        // (notify_level all) get `message`; carol's keyword matches.
+        fx.feed(fresh(rec("m1", "PRIVMSG", "dave", "#lab", "The Release Train leaves", json!({}))));
+        // A reply in m1's thread: dave follows (author, no subscription);
+        // nobody else does, so level `all` does not reach them and carol's
+        // keyword needs a followed thread.
+        fx.feed(fresh(rec("m2", "PRIVMSG", "bob", "#lab", "release train?", json!({"+draft/reply": "m1"}))));
+        // carol follows m1 explicitly, but has notify_threads off: her
+        // keyword still counts as a mention in a followed thread.
+        {
+            let conn = fx.state.db.lock().unwrap();
+            crate::threads::set_follow(&conn, "carol", "m1", true).unwrap().unwrap();
+        }
+        fx.feed(fresh(rec("m3", "PRIVMSG", "dave", "#lab", "release train now", json!({"+draft/reply": "m1"}))));
+        // bob replied (m2), so he follows and gets `reply`; alice does not.
+        // A group DM top-level message: carol (group DMs default to all),
+        // not bob (override mentions), never the sender.
+        fx.feed(fresh(rec("m5", "PRIVMSG", "alice", "#gdm-trio", "lunch?", json!({}))));
+        // A reply in the group DM thread from carol: alice follows (root
+        // author) and gets `reply`; bob does not follow and stays quiet.
+        fx.feed(fresh(rec("m6", "PRIVMSG", "carol", "#gdm-trio", "sure", json!({"+draft/reply": "m5"}))));
+        // A mention in the group DM reaches bob despite his override.
+        fx.feed(fresh(rec("m7", "PRIVMSG", "carol", "#gdm-trio", "@bob you too", json!({}))));
+        assert_eq!(
+            queued(&fx),
+            [
+                q(&a1, KIND_MESSAGE, "m1"),
+                q(&b1, KIND_MESSAGE, "m1"),
+                q(&c1, KIND_MENTION, "m1"),
+                q(&b1, KIND_REPLY, "m3"),
+                q(&c1, KIND_MENTION, "m3"),
+                q(&c1, KIND_MESSAGE, "m5"),
+                q(&a1, KIND_REPLY, "m6"),
+                q(&a1, KIND_MESSAGE, "m7"),
+                q(&b1, KIND_MENTION, "m7"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unfollowed_dm_threads_are_quiet() {
+        let fx = Fx::new();
+        let a1 = sub(&fx, "alice", 1);
+        fx.feed(fresh(rec("d1", "PRIVMSG", "alice", "bob", "plan", json!({}))));
+        fx.feed(fresh(rec("d2", "PRIVMSG", "bob", "alice", "re", json!({"+draft/reply": "d1"}))));
+        {
+            let conn = fx.state.db.lock().unwrap();
+            crate::threads::set_follow(&conn, "alice", "d1", false).unwrap().unwrap();
+        }
+        fx.feed(fresh(rec("d3", "PRIVMSG", "bob", "alice", "re 2", json!({"+draft/reply": "d1"}))));
+        fx.feed(fresh(rec("d4", "PRIVMSG", "bob", "alice", "@alice ping", json!({"+draft/reply": "d1"}))));
+        fx.feed(fresh(rec("d5", "PRIVMSG", "bob", "alice", "new topic", json!({}))));
+        // Replying again re-follows.
+        fx.feed(fresh(rec("d6", "PRIVMSG", "alice", "bob", "ok", json!({"+draft/reply": "d1"}))));
+        fx.feed(fresh(rec("d7", "PRIVMSG", "bob", "alice", "great", json!({"+draft/reply": "d1"}))));
+        assert_eq!(
+            queued(&fx),
+            [
+                q(&a1, KIND_REPLY, "d2"),
+                q(&a1, KIND_MENTION, "d4"),
+                q(&a1, KIND_DM, "d5"),
+                q(&a1, KIND_REPLY, "d7"),
             ]
         );
     }

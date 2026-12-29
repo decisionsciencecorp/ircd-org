@@ -2,7 +2,7 @@
 <resources>
     <string name="app_name">Chat</string>
     <string name="channel_messages">Messages and mentions</string>
-    <string name="channel_messages_description">Direct messages and mentions from the chat.</string>
+    <string name="channel_messages_description">Direct messages, mentions, followed threads, and conversations set to all new messages.</string>
 
     <string name="setup_title">Set up chat</string>
     <string name="setup_missing">No config file yet.\n\nYour operator writes it to\n%1$s\n\nor gives you a file to pick below. It names the chat address, for example:\n\norigin=https://chat.example.com</string>
@@ -16,6 +16,6 @@
     <string name="downloads_unsupported">Downloading files is not available in the app yet. Open the chat in a browser to download.</string>
 
     <string name="pick_distributor">Deliver notifications with</string>
-    <string name="no_distributor_title">Notifications need a push app</string>
-    <string name="no_distributor_message">This app gets notifications through UnifiedPush. Install a UnifiedPush distributor (for example ntfy), then turn notifications on again from the user menu.</string>
+    <string name="no_distributor_title">Private delivery needs a push app</string>
+    <string name="no_distributor_message">Private delivery gets notifications through UnifiedPush. Install a UnifiedPush distributor (for example ntfy), then turn notifications on again, or choose Standard in Notification settings.</string>
 </resources>
