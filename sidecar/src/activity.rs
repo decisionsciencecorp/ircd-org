@@ -3,10 +3,22 @@
 //!
 //! - `mention`: `@account` in a message, for accounts that can see the
 //!   conversation. `@` must start the text or follow a character that cannot
-//!   be part of a nick, so `bob@example.com` is not a mention.
+//!   be part of a nick, so `bob@example.com` is not a mention. `@handle` of a
+//!   user group (`groups` module) is a mention of each group member who can
+//!   see the conversation.
+//! - `broadcast`: `@channel` or `@everyone` in a channel PRIVMSG notifies
+//!   every current member of the channel.
+//! - `here`: `@here` in a channel PRIVMSG. Presence is not tracked yet, so it
+//!   also goes to every current member; only the kind differs.
 //! - `reply`: a thread reply notifies the root's author and earlier repliers
 //!   (unless the same message already mentions them).
 //! - `reaction`: notifies the author of the message.
+//!
+//! In a channel the broadcast words (`channel`, `everyone`, `here`) are
+//! never mentions of accounts with those names; in a DM they are ordinary
+//! `@account` mentions. Each account gets at most one item per message, the
+//! most specific one: a direct or group `mention`, then `broadcast`, then
+//! `here`, then `reply`.
 //!
 //! The actor is never notified. Items of deleted messages are removed, and
 //! items in conversations the account can no longer see are hidden.
@@ -26,6 +38,17 @@ use crate::store::{self, Conv};
 pub const MENTION: &str = "mention";
 pub const REPLY: &str = "reply";
 pub const REACTION: &str = "reaction";
+pub const BROADCAST: &str = "broadcast";
+pub const HERE: &str = "here";
+
+/// Words that are broadcasts, not account mentions, in a channel. User group
+/// handles may not use them.
+pub const BROADCAST_WORDS: [&str; 3] = ["channel", "everyone", "here"];
+
+/// Whether lowercased `name` is one of [`BROADCAST_WORDS`].
+pub fn is_broadcast_word(name: &str) -> bool {
+    BROADCAST_WORDS.contains(&name)
+}
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS activity (
@@ -69,7 +92,8 @@ fn backfill(conn: &Connection) -> Result<()> {
             ts: &m.ts,
             read: true,
         };
-        on_message(conn, &event, m.seq, &m.text, m.reply_to.as_deref())?;
+        let broadcasts = m.command == "PRIVMSG";
+        on_message(conn, &event, m.seq, &m.text, m.reply_to.as_deref(), broadcasts)?;
     }
     let mut stmt = conn.prepare(
         "SELECT r.msgid, r.account, r.reaction, m.conv, m.ts FROM reactions r
@@ -173,23 +197,60 @@ fn insert(
     Ok(())
 }
 
-/// Ingest: mention and reply items for a new message with `seq`. `root` is
-/// the thread root when the message is a reply.
+/// Ingest: mention, broadcast, and reply items for a new message with `seq`.
+/// `root` is the thread root when the message is a reply. `broadcasts` is
+/// true for a PRIVMSG: in a channel, `@channel` / `@everyone` / `@here` then
+/// notify the members (a channel NOTICE ignores them).
 pub fn on_message(
     conn: &Connection,
     e: &Event<'_>,
     seq: i64,
     text: &str,
     root: Option<&str>,
+    broadcasts: bool,
 ) -> Result<()> {
     let actor = e.actor.to_ascii_lowercase();
     let mut notified: Vec<String> = vec![actor];
+    let channel = match e.conv {
+        Conv::Channel(c) => Some(c.as_str()),
+        Conv::Dm(..) => None,
+    };
+    let mut broadcast: Option<&str> = None;
+    let mut names: Vec<String> = Vec::new();
     for name in mentions(text) {
+        if channel.is_some() && is_broadcast_word(&name) {
+            if broadcasts && broadcast != Some(BROADCAST) {
+                broadcast = Some(if name == "here" { HERE } else { BROADCAST });
+            }
+            continue;
+        }
+        names.push(name);
+    }
+    // Direct mentions first, then group members, so a person named directly
+    // and through a group gets one item.
+    let mut targets: Vec<String> = names.clone();
+    for name in &names {
+        for member in crate::groups::members_of(conn, name)?.unwrap_or_default() {
+            if !targets.contains(&member) {
+                targets.push(member);
+            }
+        }
+    }
+    for name in targets {
         if notified.contains(&name) || !e.conv.visible_to(conn, &name)? {
             continue;
         }
         insert(conn, &name, MENTION, e, "")?;
         notified.push(name);
+    }
+    if let (Some(kind), Some(channel)) = (broadcast, channel) {
+        for member in store::members_of(conn, channel)? {
+            if notified.contains(&member) {
+                continue;
+            }
+            insert(conn, &member, kind, e, "")?;
+            notified.push(member);
+        }
     }
     let Some(root) = root else {
         return Ok(());
@@ -378,9 +439,81 @@ mod tests {
             "@",
             "@ bob",
             "a @!",
+            "ping ops@channel.example",
         ] {
             assert!(mentions(none).is_empty(), "{none}");
         }
+        // Parsing is the same for broadcast words; on_message tells them apart.
+        assert_eq!(mentions("@Channel @here @everyone"), ["channel", "here", "everyone"]);
+        assert!(is_broadcast_word("everyone"));
+        assert!(!is_broadcast_word("channels"));
+    }
+
+    #[test]
+    fn broadcasts_notify_current_members_except_the_sender() {
+        let fx = Fx::new();
+        let joins = [("j1", "alice"), ("j2", "bob"), ("j3", "carol"), ("j4", "channel")];
+        for (id, who) in joins {
+            fx.feed(rec(id, "JOIN", who, "#lab", "", json!({})));
+        }
+        // erin left before the broadcasts; dave is only in another channel.
+        fx.feed(rec("j5", "JOIN", "erin", "#lab", "", json!({})));
+        fx.feed(rec("p5", "PART", "erin", "#lab", "", json!({})));
+        fx.feed(rec("j6", "JOIN", "dave", "#side", "", json!({})));
+
+        fx.feed(rec("c1", "PRIVMSG", "alice", "#lab", "@channel deploy at 5", json!({})));
+        fx.feed(rec("c2", "PRIVMSG", "bob", "#lab", "@everyone fyi", json!({})));
+        fx.feed(rec("c3", "PRIVMSG", "alice", "#lab", "@here standup", json!({})));
+        // Both words: the stronger kind wins, one item each.
+        fx.feed(rec("c4", "PRIVMSG", "alice", "#lab", "@here @channel", json!({})));
+        // A direct mention beats the broadcast.
+        fx.feed(rec("c5", "PRIVMSG", "alice", "#lab", "@channel esp. @bob", json!({})));
+        // A thread reply with @here: the root author gets `here`, not `reply`.
+        let reply = json!({"+draft/reply": "c2"});
+        fx.feed(rec("c6", "PRIVMSG", "carol", "#lab", "@here same", reply));
+        // A channel NOTICE never broadcasts.
+        fx.feed(rec("n1", "NOTICE", "alice", "#lab", "@channel", json!({})));
+        // DMs: no broadcast; the word is an ordinary account mention there.
+        fx.feed(rec("d1", "PRIVMSG", "alice", "bob", "@channel @everyone", json!({})));
+        fx.feed(rec("d2", "PRIVMSG", "alice", "channel", "hi @channel", json!({})));
+        // Someone joining later does not see earlier broadcasts.
+        fx.feed(rec("j7", "JOIN", "dave", "#lab", "", json!({})));
+
+        let conn = fx.state.db.lock().unwrap();
+        let items =
+            |who: &str| -> Vec<(String, String, String)> { kinds(&feed(&conn, who, None, 50).unwrap()) };
+        assert_eq!(
+            items("bob"),
+            [
+                t(HERE, "carol", "c6"),
+                t(MENTION, "alice", "c5"),
+                t(BROADCAST, "alice", "c4"),
+                t(HERE, "alice", "c3"),
+                t(BROADCAST, "alice", "c1"),
+            ]
+        );
+        assert_eq!(
+            items("carol"),
+            [
+                t(BROADCAST, "alice", "c5"),
+                t(BROADCAST, "alice", "c4"),
+                t(HERE, "alice", "c3"),
+                t(BROADCAST, "bob", "c2"),
+                t(BROADCAST, "alice", "c1"),
+            ]
+        );
+        assert_eq!(
+            items("alice"),
+            [t(HERE, "carol", "c6"), t(BROADCAST, "bob", "c2")]
+        );
+        // An account named `channel`: broadcast items in #lab, never a
+        // mention there; in a DM `@channel` is a mention of it.
+        let ch = items("channel");
+        assert_eq!(ch[0], t(MENTION, "alice", "d2"));
+        assert!(ch[1..].iter().all(|(k, _, _)| k == BROADCAST || k == HERE));
+        assert_eq!(ch.len(), 7);
+        assert!(items("erin").is_empty(), "left before");
+        assert!(items("dave").is_empty(), "joined after");
     }
 
     fn kinds(f: &Feed) -> Vec<(String, String, String)> {

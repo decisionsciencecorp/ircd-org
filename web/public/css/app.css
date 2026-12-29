@@ -151,6 +151,9 @@ input, textarea { font: inherit; color: inherit; }
   background: rgba(255, 255, 255, 0.2); flex: 0 0 auto;
 }
 .side-item.unread { color: #fff; font-weight: 700; }
+.side-item.is-muted { opacity: 0.5; }
+.side-item.is-muted.unread { opacity: 0.8; }
+.side-item .muted-glyph { display: inline-flex; flex: 0 0 auto; opacity: 0.85; }
 .count-badge {
   flex: 0 0 auto; min-width: 20px; height: 18px; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 700;
   line-height: 18px; text-align: center; background: rgba(255, 255, 255, 0.25); color: #fff;
@@ -176,6 +179,14 @@ input, textarea { font: inherit; color: inherit; }
   border-radius: 8px; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3); padding: 12px; display: flex;
   flex-direction: column; gap: 8px; z-index: 30;
 }
+.self-dnd { display: inline-flex; flex: 0 0 auto; color: #f2c744; }
+.self-dnd[hidden] { display: none; }
+.dnd-section { display: flex; flex-direction: column; gap: 4px; border-top: 1px solid var(--border); padding-top: 8px; }
+.dnd-section[hidden] { display: none; }
+.dnd-title { margin: 0; font-size: 13px; font-weight: 600; }
+.dnd-status { margin: 0; font-size: 12px; color: var(--muted); }
+.dnd-presets { display: flex; flex-direction: column; align-items: stretch; }
+.dnd-preset { text-align: left; }
 .away-form { display: flex; flex-direction: column; gap: 6px; }
 .away-form label { font-weight: 600; font-size: 13px; }
 .away-form input { border: 1px solid #bbb; border-radius: 6px; padding: 6px 8px; }
@@ -265,6 +276,9 @@ input, textarea { font: inherit; color: inherit; }
 .msg.mentions-self { background: #fff9e6; box-shadow: inset 3px 0 0 #e8a723; }
 .mention { background: var(--mention-bg); color: var(--mention-text); border-radius: 3px; padding: 0 2px; font-weight: 600; }
 .mention.mention-self { background: var(--mention-self-bg); color: #6b4a00; }
+.mention.mention-broadcast { font-style: italic; }
+.mention.mention-group { text-decoration: underline dotted; text-underline-offset: 2px; }
+.activity-tag { margin-left: 6px; font-size: 11px; font-weight: 600; padding: 0 5px; border-radius: 8px; background: var(--mention-bg); color: var(--mention-text); }
 .msg.highlight { background: #fff8d0; box-shadow: inset 3px 0 0 #e8a723; animation: msg-flash 1.6s ease-out 1; }
 @keyframes msg-flash { from { background: #ffe58a; } to { background: #fff8d0; } }
 .msg.pinned { background: #fdf6e3; }
@@ -437,6 +451,8 @@ input, textarea { font: inherit; color: inherit; }
 }
 .mention-option { padding: 6px 10px; border-radius: 6px; display: flex; gap: 8px; align-items: center; cursor: pointer; }
 .mention-option.selected, .mention-option:hover { background: var(--accent); color: #fff; }
+.mention-option-hint { font-size: 12px; opacity: 0.75; margin-left: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 22em; }
+.mention-option-broadcast .mention-option-name, .mention-option-group .mention-option-name { font-weight: 600; }
 /* Slash command palette (same list as mentions). */
 .mention-suggestions:has(.slash-option) { min-width: 320px; max-height: 320px; overflow-y: auto; }
 .slash-name { font-weight: 700; font-family: var(--mono, ui-monospace, monospace); }

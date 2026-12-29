@@ -111,6 +111,10 @@ pub struct ConvUnread {
     pub mentions: i64,
     /// Newest message at or before the marker, or `null`.
     pub last_read: Option<String>,
+    /// The account muted this conversation (`PUT /v1/mutes/{conv}`).
+    pub muted: bool,
+    /// With `muted`: mentions still notify (see `prefs`). `false` when not muted.
+    pub mute_mentions: bool,
 }
 
 /// Unread counts of `conv` for `me`. Does not check visibility.
@@ -140,11 +144,14 @@ pub fn summary(conn: &Connection, me: &str, conv: &Conv) -> Result<ConvUnread> {
             |r| r.get(0),
         )
         .optional()?;
+    let mute = crate::prefs::mute_state(conn, &me_key, &key)?;
     Ok(ConvUnread {
         conv: conv.label(&me_key),
         unread,
         mentions,
         last_read,
+        muted: mute.is_some(),
+        mute_mentions: mute.unwrap_or(false),
     })
 }
 
@@ -391,7 +398,8 @@ mod tests {
         assert_eq!(b["conversations"].as_array().unwrap().len(), 2);
         assert_eq!(
             find(&b, "#lab"),
-            &json!({"conv": "#lab", "unread": 2, "mentions": 1, "last_read": null})
+            &json!({"conv": "#lab", "unread": 2, "mentions": 1, "last_read": null,
+                    "muted": false, "mute_mentions": false})
         );
         assert_eq!(find(&b, "@bob")["unread"], 1);
 
@@ -480,5 +488,27 @@ mod tests {
         let (_, b) = fx.get("/v1/unread", Some(&alice)).await;
         assert_eq!(find(&b, "#lab")["unread"], 0);
         assert_eq!(find(&b, "#lab")["last_read"], "c3");
+    }
+
+    #[test]
+    fn unread_rows_carry_mute_flags() {
+        let fx = Fx::new();
+        fx.feed(rec("j1", "JOIN", "alice", "#lab", "", json!({})));
+        fx.feed(rec("j2", "JOIN", "bob", "#lab", "", json!({})));
+        fx.feed(rec("c1", "PRIVMSG", "bob", "#lab", "hi @alice", json!({})));
+        let conn = fx.state.db.lock().unwrap();
+        let lab = Conv::channel("#lab");
+        let s = summary(&conn, "alice", &lab).unwrap();
+        assert!(!s.muted && !s.mute_mentions);
+        crate::prefs::set_mute(&conn, "alice", &lab, false).unwrap();
+        let s = summary(&conn, "alice", &lab).unwrap();
+        assert!(s.muted && !s.mute_mentions);
+        assert_eq!((s.unread, s.mentions), (1, 1), "counts are unchanged by a mute");
+        crate::prefs::set_mute(&conn, "alice", &lab, true).unwrap();
+        let s = list(&conn, "alice").unwrap();
+        assert!(s[0].muted && s[0].mute_mentions);
+        assert!(!summary(&conn, "bob", &lab).unwrap().muted, "bob is unaffected");
+        crate::prefs::unmute(&conn, "alice", &lab).unwrap();
+        assert!(!summary(&conn, "alice", &lab).unwrap().muted);
     }
 }

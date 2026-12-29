@@ -266,10 +266,14 @@ the response does not reveal whether a msgid exists.
 
 ### `GET /v1/people`
 
-Configured account names, sorted case-insensitively.
+Configured account names, sorted case-insensitively, and whether the
+**caller** is paused right now: `dnd_active` is `true` while the caller's
+`dnd_until` is in the future or the caller is inside their quiet hours (see
+[Mutes and do-not-disturb](#mutes-and-do-not-disturb)). It says nothing about
+other people.
 
 ```json
-{"people": ["alice", "bob", "carol"]}
+{"people": ["alice", "bob", "carol"], "dnd_active": false}
 ```
 
 ### `GET /v1/channels`
@@ -338,8 +342,10 @@ Every channel the caller belongs to (by name), then every DM conversation
 ```json
 {
   "conversations": [
-    {"conv": "#lab", "unread": 3, "mentions": 1, "last_read": "dsc4182"},
-    {"conv": "@bob", "unread": 0, "mentions": 0, "last_read": null}
+    {"conv": "#lab", "unread": 3, "mentions": 1, "last_read": "dsc4182",
+     "muted": true, "mute_mentions": false},
+    {"conv": "@bob", "unread": 0, "mentions": 0, "last_read": null,
+     "muted": false, "mute_mentions": false}
   ]
 }
 ```
@@ -350,6 +356,9 @@ Every channel the caller belongs to (by name), then every DM conversation
   mention the caller (see `mention` under Activity).
 - `last_read`: the newest message in the conversation at or before the
   marker, or `null`.
+- `muted`, `mute_mentions`: the caller's [mute](#mutes-and-do-not-disturb)
+  of this conversation (`mute_mentions` is `false` when not muted). A mute
+  does not change the counts; clients decide what to show.
 
 ### `POST /v1/read`
 
@@ -373,11 +382,30 @@ Items are written during ingest:
 
 | `kind` | Who gets it | `msgid` |
 |---|---|---|
-| `mention` | Each account named as `@account` that can see the conversation. The `@` must start the text or follow a character that cannot be part of a nick (anything but a letter, a digit, a backtick, or one of `_ - [ ] \ ^ { } \|`), and is followed by `[A-Za-z0-9_-]+`, compared case-insensitively. `bob@example.com` is not a mention. | the message |
-| `reply` | The thread root's author and everyone who replied earlier in that thread, if they can see it and are not already mentioned by the same message | the reply |
+| `mention` | Each account named as `@account` that can see the conversation. The `@` must start the text or follow a character that cannot be part of a nick (anything but a letter, a digit, a backtick, or one of `_ - [ ] \ ^ { } \|`), and is followed by `[A-Za-z0-9_-]+`, compared case-insensitively. `bob@example.com` is not a mention. `@handle` of a [user group](#user-groups) is a mention of every group member who can see the conversation. | the message |
+| `broadcast` | `@channel` or `@everyone` in a **channel PRIVMSG**: every current member of the channel. | the message |
+| `here` | `@here` in a **channel PRIVMSG**: every current member of the channel. Presence is not tracked yet, so this reaches the same people as `broadcast`; only the kind differs, so a client can label it. | the message |
+| `reply` | The thread root's author and everyone who replied earlier in that thread, if they can see it and are not already notified by the same message | the reply |
 | `reaction` | The author of the reacted message | the reacted message |
 
-The actor is never notified. Removing a reaction removes its item. Deleting
+The actor is never notified. Each account gets at most one item per message,
+the most specific one: `mention` (direct or through a group), then
+`broadcast`, then `here`, then `reply`. A message with both `@here` and
+`@channel` is a `broadcast`.
+
+Broadcast words (`channel`, `everyone`, `here`):
+
+- In a channel they are never mentions of accounts with those names.
+- In a channel NOTICE they do nothing.
+- In a DM they are not broadcasts; `@channel` there is an ordinary
+  `@account` mention (of an account named `channel`, if it is a party).
+- Only people who are members when the message is ingested are notified;
+  joining later does not add items for older broadcasts.
+
+Web Push (see below) queues every kind except `reply` and `reaction`, so
+`broadcast` and `here` items push like mentions.
+
+Removing a reaction removes its item. Deleting
 a message removes every item about it. Items in a conversation the account
 can no longer see (it left the channel) are hidden, not deleted. When the
 database is first upgraded, items are built from existing history and
@@ -407,6 +435,65 @@ page.
 ### `POST /v1/activity/read`
 
 Marks all of the caller's items read. `204`.
+
+## User groups
+
+A group is a handle that mentions a list of accounts: `@oncall` in a message
+is a `mention` Activity item for each member who can see the conversation
+(see [Activity](#activity)). A group grants no access to anything.
+
+- `handle`: `[A-Za-z0-9_-]{1,32}`, the mention charset, stored lowercased.
+  It may not be a broadcast word (`channel`, `everyone`, `here`) or a
+  configured login account name.
+- Groups come from the config file (`[[groups]]`, `source: "config"`,
+  synced at startup, read-only here) or from `PUT` below (`source: "api"`).
+- Only accounts listed in the config's `group_admins` may `PUT` or
+  `DELETE`. Channel operator status is not in the event log, so the sidecar
+  cannot use it. With no `group_admins`, groups come only from the config.
+- At most 200 groups, 500 members each, descriptions up to 200 characters.
+
+### Group object
+
+```json
+{"handle": "oncall", "description": "Pager rota", "members": ["alice", "bob"],
+ "source": "api", "updated_by": "alice", "updated_at": "2026-12-28T15:04:05.123Z"}
+```
+
+`members` are lowercased and sorted. `updated_by` is `null` for config
+groups.
+
+### `GET /v1/groups`
+
+Any signed-in account.
+
+```json
+{
+  "groups": [ ...group objects by handle... ],
+  "can_manage": false,
+  "broadcast_words": ["channel", "everyone", "here"],
+  "broadcast_confirm_threshold": 20
+}
+```
+
+`can_manage` is whether the caller is a group admin.
+`broadcast_confirm_threshold` (config `broadcast_confirm_threshold`,
+default 20, `0` = off) is the channel member count at which the web client
+asks before sending `@channel` or `@everyone`. The sidecar does not enforce
+it.
+
+### `PUT /v1/groups/{handle}`
+
+Body `{"members": ["bob", "carol"], "description": "..."}` (`description`
+optional). Creates (`201`) or replaces (`200`) the group and returns it.
+`403` for a caller not in `group_admins`; `400` for a bad or reserved handle,
+a missing `members`, a bad member name, an unknown field, or a bad
+description; `409` when the handle is a login account name, the group is a
+config group, or there are already 200 groups.
+
+### `DELETE /v1/groups/{handle}`
+
+`204`. `403` for a caller not in `group_admins`, `404` for no such group,
+`409` for a config group.
 
 ## Search
 
@@ -919,6 +1006,84 @@ trimmed; `""` or `null` clears it back to the participant-list default.
 that is not a string or `null`, or one over 80 characters; `404` as for
 `GET`.
 
+## Mutes and do-not-disturb
+
+Both are private to the caller: no route takes an account name, and nobody
+can read or change another account's mutes or preferences.
+
+### Mute object
+
+```json
+{"conv": "#lab", "mute_mentions": false, "created": "2026-12-29T10:00:00.000Z"}
+```
+
+A mute is keyed by `(account, conv)`. What it holds back:
+
+| | plain message | `mention` / `broadcast` / `here` for the caller |
+|---|---|---|
+| `mute_mentions: false` (default) | held back | held back |
+| `mute_mentions: true` | held back | **notifies** |
+
+So `mute_mentions: true` means "mute this conversation, but let mentions of
+me through". The web client applies the same rule to its sidebar: a muted
+conversation is dimmed and shows no unread dot or count; when the mute has
+`mute_mentions: true`, a conversation with unread direct or group mentions
+(the `mentions` count of `GET /v1/unread`) still shows its mention badge.
+`@channel` / `@here` are not in that count, so they break through a mute for
+push only.
+
+### `GET /v1/mutes`
+
+```json
+{"mutes": [ ...mute object... ]}
+```
+
+Oldest first.
+
+### `PUT /v1/mutes/{conv}`
+
+`{conv}` is a [conversation address](#conversation-addresses-conv),
+percent-encoded (`/v1/mutes/%23lab`, `/v1/mutes/@bob`). Optional body
+`{"mute_mentions": true}` (default `false`); a PUT on a muted conversation
+replaces `mute_mentions`. `200` with the mute object. `400` for a bad
+address or body, `404` for a channel the caller is not a member of, `409`
+past 1000 mutes.
+
+### `DELETE /v1/mutes/{conv}`
+
+Unmute. `204` whether or not it was muted; no membership check, so a channel
+you left can still be unmuted.
+
+### Notification preferences
+
+One row per account:
+
+| Field | Value | Default |
+|---|---|---|
+| `dnd_until` | RFC 3339 time; everything is paused until then. Stored normalized to UTC (`...Z`). A past time is kept but inactive. | `null` |
+| `quiet_start`, `quiet_end` | `HH:MM`, daily quiet hours: start inclusive, end exclusive; may wrap past midnight (`22:00`..`07:00`); equal values are an empty window. Set both or neither. | `null` |
+| `quiet_tz` | `UTC` or a fixed offset `+HH:MM` / `-HH:MM` (at most 14:00) that quiet hours are read in. The sidecar has no time zone database, so clients send the current offset (the web client re-sends it when it changes, e.g. at a DST switch). `null` means UTC. | `null` |
+| `desktop_mode` | `all`, `mentions`, or `none`: what the client should show as desktop notifications. `none` also holds back every Web Push. | `all` |
+
+### `GET /v1/preferences/notifications`
+
+```json
+{"dnd_until": "2026-12-29T13:00:00.000Z", "quiet_start": "22:00",
+ "quiet_end": "07:00", "quiet_tz": "+01:00", "desktop_mode": "all",
+ "dnd_active": true, "quiet_active": false}
+```
+
+`dnd_active` (the same value as on `GET /v1/people`) is `true` while
+`dnd_until` is in the future **or** quiet hours are on; `quiet_active` is
+quiet hours alone.
+
+### `PUT /v1/preferences/notifications`
+
+A partial update: fields that are absent keep their value, `null` (or `""`)
+clears one (`desktop_mode` back to `all`). Values are strings or `null`.
+`200` with the full object as above. `400` for an unknown field, a bad
+value, or only one of `quiet_start` / `quiet_end`.
+
 ## Web Push
 
 Optional: only with a `[push]` section in the config. Without it every
@@ -930,13 +1095,20 @@ sees a new `PRIVMSG` that is
 
 - a DM to them (from someone else), or
 - a mention of them in the Activity feed: every Activity kind except `reply`
-  and `reaction`, so broadcast mentions push as soon as ingest records them.
+  and `reaction`, so group mentions and `broadcast` / `here` items push as
+  soon as ingest records them (payload `kind` is `mention` for all of them).
 
 A DM that also mentions the recipient pushes once. Messages whose `ts` is
 more than 10 minutes from the sidecar's clock are not pushed, so a replay
 of the event log (a fresh database, a log rotation) does not push old
-history. Mute and do-not-disturb are not in this build; nothing is
-suppressed yet.
+history.
+
+Nothing is queued for a recipient who is in do-not-disturb or quiet hours,
+whose `desktop_mode` is `none`, or who [muted](#mutes-and-do-not-disturb)
+the conversation (a mute with `mute_mentions: true` still lets a mention,
+`broadcast`, or `here` through; a DM is a mention only when it also
+`@`-mentions the recipient). The check happens when the message is
+ingested: a push held back is not sent later when DND ends.
 
 Delivery runs in the background, oldest first: payloads are encrypted with
 `aes128gcm` (RFC 8291) and the request is signed with VAPID (RFC 8292,
@@ -1016,14 +1188,14 @@ The caller's subscriptions, oldest first. Keys are never returned.
 | Code | When |
 |---|---|
 | 200 | OK (also: an existing unnamed group DM reused) |
-| 201 | File or custom emoji uploaded, push subscription saved, group DM created, message scheduled |
-| 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete, custom emoji delete, push unsubscribe, finished scheduled message removed |
-| 400 | Bad body, bad `limit`/`offset`/`before`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name, bad emoji form or name |
+| 201 | File or custom emoji uploaded, push subscription saved, group DM created, message scheduled, user group created |
+| 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete, custom emoji delete, push unsubscribe, finished scheduled message removed, user group deleted |
+| 400 | Bad body, bad `limit`/`offset`/`before`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name, bad emoji form or name, bad or reserved user group handle, bad group members |
 | 401 | Missing or invalid token, wrong login |
-| 403 | Channel tags for a non-member; deleting someone else's file or custom emoji |
-| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message |
+| 403 | Channel tags for a non-member; deleting someone else's file or custom emoji; changing user groups without `group_admins` |
+| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message; unknown user group |
 | 405 | Known route, wrong method |
-| 409 | Too many push subscriptions; custom emoji name taken; account name cannot carry an IRC ticket; 50 pending scheduled messages; scheduled message already sent, canceled, or being sent |
+| 409 | Too many push subscriptions; custom emoji name taken; account name cannot carry an IRC ticket; 50 pending scheduled messages; scheduled message already sent, canceled, or being sent; user group handle is an account name, a config group, or over 200 groups |
 | 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB; scheduled text over 8 KiB or 20 lines |
 | 415 | Custom emoji upload not multipart, or the image is not PNG/JPEG/GIF/WebP |
 | 429 | Login rate limit |

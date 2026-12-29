@@ -4,8 +4,19 @@ import { byteLength } from '../public/js/core/irc.js';
 import {
   activeMentionQuery,
   applyMention,
+  BROADCAST_WORDS,
+  broadcastConfirmText,
+  broadcastKind,
+  broadcastWordKind,
   composerLines,
+  DEFAULT_BROADCAST_CONFIRM,
   filterMentionCandidates,
+  filterMentionOptions,
+  groupIndex,
+  isGroupHandle,
+  mentionOptions,
+  mentionsViewer,
+  needsBroadcastConfirm,
   findLinks,
   findMentions,
   isCtcp,
@@ -194,4 +205,118 @@ test('applyMention inserts "@nick " and moves the caret', () => {
   assert.deepEqual(applyMention('hi @al', 6, 3, 'alice'), { text: 'hi @alice ', caret: 10 });
   assert.deepEqual(applyMention('hi @al there', 6, 3, 'alice'), { text: 'hi @alice there', caret: 10 });
   assert.deepEqual(applyMention('@alxyz rest', 3, 0, 'alice'), { text: '@alice rest', caret: 7 });
+});
+
+// ---------------------------------------------------------------- broadcasts and groups
+
+test('broadcast words: @channel / @everyone are broadcasts, @here is here', () => {
+  assert.deepEqual([...BROADCAST_WORDS], ['channel', 'everyone', 'here']);
+  assert.equal(broadcastWordKind('Channel'), 'broadcast');
+  assert.equal(broadcastWordKind('everyone'), 'broadcast');
+  assert.equal(broadcastWordKind('HERE'), 'here');
+  assert.equal(broadcastWordKind('channels'), null);
+  assert.equal(broadcastKind('@here standup'), 'here');
+  assert.equal(broadcastKind('@here and @channel'), 'broadcast', 'the stronger kind wins');
+  assert.equal(broadcastKind('@Everyone!'), 'broadcast');
+  assert.equal(broadcastKind('mail ops@channel.example or x@here'), null, 'email-like is not a mention');
+  assert.equal(broadcastKind('@channelx'), null);
+});
+
+test('tokenize marks broadcasts and highlights them for recipients', () => {
+  const segs = tokenize('@channel deploy, @here too, cc @bob', 'alice');
+  const mentions = segs.filter((x) => x.type === 'mention');
+  assert.deepEqual(
+    mentions.map((m) => [m.nick, m.broadcast || null, m.self]),
+    [['channel', 'broadcast', true], ['here', 'here', true], ['bob', null, false]],
+  );
+  // The sender is not a recipient of their own broadcast.
+  const own = tokenize('@everyone hi', 'alice', { fromSelf: true })[0];
+  assert.equal(own.broadcast, 'broadcast');
+  assert.equal(own.self, false);
+  // In a DM the word is an ordinary nick mention (of an account named `channel`).
+  const dm = tokenize('@channel hi', 'alice', { channel: false })[0];
+  assert.deepEqual(dm, { type: 'mention', text: '@channel', nick: 'channel', self: false });
+  assert.equal(tokenize('@channel hi', 'channel', { channel: false })[0].self, true);
+  // In a channel @channel never counts as a mention of an account named `channel`
+  // just by name: it is a broadcast (and highlights for every member).
+  const ch = tokenize('@channel', 'channel')[0];
+  assert.equal(ch.broadcast, 'broadcast');
+  // Email-like stays text.
+  assert.deepEqual(tokenize('ops@channel.example'), [{ type: 'text', text: 'ops@channel.example' }]);
+});
+
+test('groups: handles, index, group mentions highlight members only', () => {
+  assert.equal(isGroupHandle('on-call_1'), true);
+  for (const bad of ['', 'channel', 'Here', 'a.b', 'x'.repeat(33), null]) assert.equal(isGroupHandle(bad), false, String(bad));
+  const groups = groupIndex([
+    { handle: 'Design', description: 'UI folks', members: ['Alice', 'bob'] },
+    { handle: 'here', members: ['alice'] }, // reserved: ignored
+    null,
+  ]);
+  assert.deepEqual([...groups.keys()], ['design']);
+  assert.ok(groups.get('design').members.has('alice'));
+  const seg = tokenize('ping @design', 'al_ice', { groups, selfAccount: 'alice' })[1];
+  assert.equal(seg.group, 'Design');
+  assert.equal(seg.self, true, 'member by account');
+  assert.equal(tokenize('ping @design', 'carol', { groups })[1].self, false);
+  assert.equal(tokenize('ping @design', 'bob', { groups, fromSelf: true })[1].self, false);
+  assert.equal(tokenize('ping @unknown', 'bob', { groups })[1].group, undefined);
+});
+
+test('mentionsViewer: nick, account, channel broadcasts, and groups', () => {
+  const groups = groupIndex([{ handle: 'ops', members: ['carol'] }]);
+  const me = { nick: 'carol_', account: 'carol', groups };
+  assert.equal(mentionsViewer('hi @carol_', me), true);
+  assert.equal(mentionsViewer('hi @carol', me), true, 'account');
+  assert.equal(mentionsViewer('@ops look', me), true, 'group');
+  assert.equal(mentionsViewer('@channel look', { ...me, channel: true }), true);
+  assert.equal(mentionsViewer('@here look', { ...me, channel: true }), true);
+  assert.equal(mentionsViewer('@channel look', me), false, 'not in a DM');
+  assert.equal(mentionsViewer('mail ops@channel.example', { ...me, channel: true }), false);
+  assert.equal(mentionsViewer('@bob', { ...me, channel: true }), false);
+});
+
+test('autocomplete offers @channel, @here, @everyone, and group handles', () => {
+  const opts = mentionOptions({
+    nicks: ['bob', 'chen'],
+    groups: [{ handle: 'design', description: 'UI folks', members: ['bob', 'carol'] }, { handle: 'ops', members: ['x'] }],
+    channel: true,
+  });
+  assert.deepEqual(
+    opts.map((o) => [o.value, o.type]),
+    [['bob', 'nick'], ['chen', 'nick'], ['design', 'group'], ['ops', 'group'], ['channel', 'broadcast'], ['everyone', 'broadcast'], ['here', 'broadcast']],
+  );
+  assert.equal(opts[2].hint, 'UI folks (2)');
+  assert.equal(opts[3].hint, 'Group, 1 person');
+  assert.match(opts.find((o) => o.value === 'here').hint, /here/);
+  // No broadcasts in a DM.
+  assert.deepEqual(mentionOptions({ nicks: ['bob'], channel: false }).map((o) => o.value), ['bob']);
+  // Filtering: exact, then prefix, then substring; people before groups before broadcasts.
+  assert.deepEqual(filterMentionOptions(opts, 'ch').map((o) => o.value), ['chen', 'channel']);
+  assert.deepEqual(filterMentionOptions(opts, 'here').map((o) => o.value), ['here']);
+  // 'e': prefix `everyone` first, then substring matches by type, then name.
+  assert.deepEqual(filterMentionOptions(opts, 'e').map((o) => o.value), ['everyone', 'chen', 'design', 'channel', 'here']);
+  const empty = filterMentionOptions(opts, '', 20).map((o) => o.value);
+  assert.deepEqual(empty, ['bob', 'chen', 'design', 'ops', 'channel', 'everyone', 'here']);
+  assert.equal(filterMentionOptions(opts, '', 3).length, 3);
+  // Duplicates (a nick equal to a group handle) keep the first.
+  assert.deepEqual(
+    filterMentionOptions(mentionOptions({ nicks: ['ops'], groups: [{ handle: 'ops', members: [] }] }), 'ops').map((o) => o.type),
+    ['nick'],
+  );
+});
+
+test('confirm threshold: @channel / @everyone at or above the member count asks first', () => {
+  assert.equal(DEFAULT_BROADCAST_CONFIRM, 20);
+  const big = { channel: true, memberCount: 20 };
+  assert.equal(needsBroadcastConfirm('@channel deploy', big), true);
+  assert.equal(needsBroadcastConfirm('@everyone deploy', big), true);
+  assert.equal(needsBroadcastConfirm('@channel deploy', { channel: true, memberCount: 19 }), false);
+  assert.equal(needsBroadcastConfirm('@here standup', big), false, '@here does not ask');
+  assert.equal(needsBroadcastConfirm('hi @bob', big), false);
+  assert.equal(needsBroadcastConfirm('@channel deploy', { ...big, channel: false }), false, 'not in a DM');
+  assert.equal(needsBroadcastConfirm('@channel deploy', { channel: true, memberCount: 3, threshold: 3 }), true);
+  assert.equal(needsBroadcastConfirm('@channel deploy', { channel: true, memberCount: 500, threshold: 0 }), false, '0 turns it off');
+  assert.equal(needsBroadcastConfirm('ops@channel.example', big), false);
+  assert.equal(broadcastConfirmText('@Everyone ship', 42, '#lab'), '@everyone will notify 42 people in #lab. Send anyway?');
 });

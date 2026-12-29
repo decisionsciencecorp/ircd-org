@@ -40,9 +40,12 @@ const ICONS = {
   lock: [['rect', { x: 5, y: 11, width: 14, height: 9, rx: 2 }], ['path', { d: 'M8 11V8a4 4 0 0 1 8 0v3' }]],
   file: [['path', { d: 'M6 3h8l5 5v13H6z' }], ['path', { d: 'M14 3v5h5' }]],
   at: [['circle', { cx: 12, cy: 12, r: 4 }], ['path', { d: 'M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1' }]],
+  megaphone: [['path', { d: 'M3 10v4h4l8 5V5L7 10z' }], ['path', { d: 'M18 9a4 4 0 0 1 0 6' }]],
   down: [['path', { d: 'M12 5v14' }], ['path', { d: 'm6 13 6 6 6-6' }]],
   check: [['path', { d: 'm5 12 5 5 9-10' }]],
   back: [['path', { d: 'M15 5 8 12l7 7' }]],
+  bellOff: [['path', { d: 'M6 16v-5a6 6 0 0 1 9.5-4.9M18 11v5l2 2H8' }], ['path', { d: 'M10 21h4' }], ['path', { d: 'M3 3l18 18' }]],
+  moon: [['path', { d: 'M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z' }]],
 };
 
 /** An <svg> icon. `size` in px; decorative (aria-hidden) unless `label` is given. */

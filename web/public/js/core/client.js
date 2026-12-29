@@ -41,7 +41,7 @@ import {
   isCtcp,
   isValidNick,
   maxMessageBytes,
-  mentionsNick,
+  mentionsViewer,
   normalizeChannelName,
   outgoingMessages,
   parseAction,
@@ -568,7 +568,16 @@ export function createClient({
     }
     const action = { type: 'message', target: convName, convType: channel ? 'channel' : 'dm', ...m };
     dispatch(action);
-    const mention = m.kind !== 'notice' && mentionsNick(m.text, selfNick());
+    // A mention of us: our nick, or (channel PRIVMSG) @channel / @everyone /
+    // @here, or a user group we are in (sidecar docs/API.md, "Activity").
+    const mention =
+      m.kind !== 'notice' &&
+      mentionsViewer(m.text, {
+        nick: selfNick(),
+        account: state.self.account,
+        channel,
+        groups: state.side?.groups?.index || null,
+      });
     if (m.kind !== 'notice' && (!channel || mention)) {
       emit({ type: 'mention', target: convName, message: m, direct: !channel });
     }

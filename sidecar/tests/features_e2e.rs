@@ -1,7 +1,9 @@
 //! End to end for slices 5-9 over real TCP HTTP: unread markers, activity,
 //! search, files, edits and deletes, pins, saves, and persistence across a
 //! restart. Plus group-DM metadata, Web Push against a fake push service
-//! on loopback, and scheduled send against a fake IRC server on loopback.
+//! on loopback, scheduled send against a fake IRC server on loopback, and
+//! broadcast mentions (`@channel`, `@here`) with user groups, and mutes and
+//! do-not-disturb preferences.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -357,7 +359,7 @@ async fn org_chat_features_survive_restart() {
 
     // ---- Directory.
     let (_, people) = get(addr, "/v1/people", &carol).await;
-    assert_eq!(people, json!({"people": ["alice", "bob", "carol"]}));
+    assert_eq!(people, json!({"people": ["alice", "bob", "carol"], "dnd_active": false}));
     let (_, chans) = get(addr, "/v1/channels", &bob).await;
     assert_eq!(chans, json!({"channels": ["#lab"]}));
 
@@ -595,7 +597,7 @@ async fn org_chat_features_survive_restart() {
     // alice's own f1 moved her marker past c2 and c3.
     assert_eq!(
         conv(&unread, "#lab"),
-        &json!({"conv": "#lab", "unread": 1, "mentions": 1, "last_read": "f1"})
+        &json!({"conv": "#lab", "unread": 1, "mentions": 1, "last_read": "f1", "muted": false, "mute_mentions": false})
     );
     let at_c4 = json!({"conv": "#lab", "msgid": "c4"});
     let (s, r) = send(addr, "POST", "/v1/read", &alice, Some(at_c4.clone())).await;
@@ -1627,5 +1629,207 @@ async fn scheduled_send_over_http_and_irc() {
     let alice = login(addr, "alice").await;
     assert_eq!(scheduled_row(addr, &alice, id).await["status"], "sent");
     assert_eq!(scheduled_row(addr, &alice, cancel_id).await["status"], "canceled");
+    running.stop().await.unwrap();
+}
+
+fn activity_items(feed: &Value) -> Vec<(String, String, String)> {
+    feed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["kind"].as_str().unwrap().to_string(),
+                i["actor"].as_str().unwrap().to_string(),
+                i["msgid"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn broadcast_mentions_and_user_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let accounts = dir.path().join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\ngroup_admins = [\"alice\"]\nbroadcast_confirm_threshold = 3\n\n\
+         [[groups]]\nhandle = \"oncall\"\nmembers = [\"bob\"]\ndescription = \"Pager\"\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+    ))
+    .unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    let carol = login(addr, "carol").await;
+
+    // Groups: everyone may list; only group_admins may change; config
+    // groups are read-only over the API.
+    let (s, b) = get(addr, "/v1/groups", &bob).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["can_manage"], false);
+    assert_eq!(b["broadcast_confirm_threshold"], 3);
+    assert_eq!(b["groups"][0]["handle"], "oncall");
+    assert_eq!(b["groups"][0]["source"], "config");
+    let body = json!({"members": ["bob", "carol"]});
+    let (s, _) = send(addr, "PUT", "/v1/groups/reviewers", &bob, Some(body.clone())).await;
+    assert_eq!(s, 403);
+    let (s, g) = send(addr, "PUT", "/v1/groups/reviewers", &alice, Some(body.clone())).await;
+    assert_eq!(s, 201, "{g}");
+    let (s, _) = send(addr, "PUT", "/v1/groups/channel", &alice, Some(body.clone())).await;
+    assert_eq!(s, 400, "reserved broadcast word");
+    let (s, _) = send(addr, "DELETE", "/v1/groups/oncall", &alice, None).await;
+    assert_eq!(s, 409, "config group");
+    let (s, _) = send(addr, "DELETE", "/v1/groups/reviewers", &bob, None).await;
+    assert_eq!(s, 403);
+
+    // alice and bob are in #lab; carol is not.
+    append(
+        &log,
+        &[
+            record("j1", "JOIN", "alice", "#lab", "", json!({})),
+            record("j2", "JOIN", "bob", "#lab", "", json!({})),
+            record("j3", "JOIN", "carol", "#side", "", json!({})),
+            record("b1", "PRIVMSG", "alice", "#lab", "@channel build is red", json!({})),
+            record("b2", "PRIVMSG", "alice", "#lab", "@here standup", json!({})),
+            record("b3", "PRIVMSG", "alice", "#lab", "@reviewers please look", json!({})),
+            record("b4", "PRIVMSG", "alice", "#lab", "mail ops@channel.example", json!({})),
+            record("b5", "NOTICE", "alice", "#lab", "@everyone notice", json!({})),
+            // Last line: once bob sees it, everything above was ingested.
+            record("b6", "PRIVMSG", "alice", "#lab", "thanks @bob", json!({})),
+        ],
+    );
+    let feed = eventually(addr, "/v1/activity", &bob, |b| {
+        b["items"][0]["msgid"] == "b6"
+    })
+    .await;
+    let k = |kind: &str, msgid: &str| (kind.to_string(), "alice".to_string(), msgid.to_string());
+    assert_eq!(
+        activity_items(&feed),
+        [
+            k("mention", "b6"),
+            k("mention", "b3"),
+            k("here", "b2"),
+            k("broadcast", "b1"),
+        ]
+    );
+    assert_eq!(feed["items"][3]["conv"], "#lab");
+    assert_eq!(feed["items"][3]["text"], "@channel build is red");
+    assert_eq!(feed["unread"], 4);
+    // carol is not in #lab: no broadcast, no group mention. The sender gets nothing.
+    let (_, c) = get(addr, "/v1/activity", &carol).await;
+    assert!(activity_items(&c).is_empty(), "{c}");
+    let (_, a) = get(addr, "/v1/activity", &alice).await;
+    assert!(activity_items(&a).is_empty(), "{a}");
+
+    let (s, _) = send(addr, "DELETE", "/v1/groups/reviewers", &alice, None).await;
+    assert_eq!(s, 204);
+    running.stop().await.unwrap();
+}
+
+// ---------------------------------------------------------------- Mute and do-not-disturb
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mutes_and_dnd_over_http_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let accounts = dir.path().join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+    ))
+    .unwrap();
+    append(
+        &log,
+        &[
+            record("j1", "JOIN", "alice", "#lab", "", json!({})),
+            record("j2", "JOIN", "bob", "#lab", "", json!({})),
+            record("m2", "PRIVMSG", "bob", "#lab", "hello @alice", json!({})),
+        ],
+    );
+
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    eventually(addr, "/v1/unread", &alice, |b| {
+        b["conversations"].as_array().is_some_and(|c| c.iter().any(|r| r["conv"] == "#lab" && r["unread"] == 1))
+    })
+    .await;
+
+    // alice mutes #lab; her unread row says so, bob's does not.
+    let (s, m) = send(addr, "PUT", "/v1/mutes/%23lab", &alice, None).await;
+    assert_eq!(s, 200, "{m}");
+    assert_eq!(m["conv"], "#lab");
+    assert_eq!(m["mute_mentions"], false);
+    let (_, u) = get(addr, "/v1/unread", &alice).await;
+    assert_eq!(conv(&u, "#lab")["muted"], true);
+    assert_eq!(conv(&u, "#lab")["mute_mentions"], false);
+    assert_eq!(conv(&u, "#lab")["mentions"], 1, "counts are still reported");
+    let (_, u) = get(addr, "/v1/unread", &bob).await;
+    assert_eq!(conv(&u, "#lab")["muted"], false);
+    let (_, mutes) = get(addr, "/v1/mutes", &bob).await;
+    assert_eq!(mutes, json!({"mutes": []}));
+    // bob cannot unmute alice's channel.
+    assert_eq!(send(addr, "DELETE", "/v1/mutes/%23lab", &bob, None).await.0, 204);
+    let (_, mutes) = get(addr, "/v1/mutes", &alice).await;
+    assert_eq!(mutes["mutes"].as_array().unwrap().len(), 1);
+
+    // Do-not-disturb for half an hour.
+    let until = clock::format_ts(now_ms() + 30 * 60_000);
+    let (s, p) = send(
+        addr,
+        "PUT",
+        "/v1/preferences/notifications",
+        &alice,
+        Some(json!({"dnd_until": until, "quiet_start": "22:00", "quiet_end": "07:00", "quiet_tz": "+01:00"})),
+    )
+    .await;
+    assert_eq!(s, 200, "{p}");
+    assert_eq!(p["dnd_active"], true);
+    let (_, people) = get(addr, "/v1/people", &alice).await;
+    assert_eq!(people["dnd_active"], true);
+    let (_, people) = get(addr, "/v1/people", &bob).await;
+    assert_eq!(people["dnd_active"], false);
+
+    running.stop().await.unwrap();
+
+    // Both survive a restart.
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let (_, u) = get(addr, "/v1/unread", &alice).await;
+    assert_eq!(conv(&u, "#lab")["muted"], true);
+    let (_, p) = get(addr, "/v1/preferences/notifications", &alice).await;
+    assert_eq!(p["dnd_until"], until.as_str());
+    assert_eq!(p["quiet_tz"], "+01:00");
+    assert_eq!(p["dnd_active"], true);
+
+    // Unmute and resume.
+    assert_eq!(send(addr, "DELETE", "/v1/mutes/%23lab", &alice, None).await.0, 204);
+    let (_, u) = get(addr, "/v1/unread", &alice).await;
+    assert_eq!(conv(&u, "#lab")["muted"], false);
+    let (_, p) = send(
+        addr,
+        "PUT",
+        "/v1/preferences/notifications",
+        &alice,
+        Some(json!({"dnd_until": null, "quiet_start": null, "quiet_end": null})),
+    )
+    .await;
+    assert_eq!(p["dnd_active"], false);
     running.stop().await.unwrap();
 }

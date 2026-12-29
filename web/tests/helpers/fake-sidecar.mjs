@@ -105,7 +105,6 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
     tokens.delete(req.headers.authorization.replace(/^Bearer /, ''));
     return { status: 204 };
   });
-  sc.on('GET', '/v1/people', () => ({ people: Object.keys(accounts) }));
   sc.on('GET', '/v1/dms', () => ({ conversations: [] }));
   sc.on('GET', '/v1/channels', () => ({ channels: [...sc.channels] }));
   sc.on('GET', '/v1/unread', () => ({ conversations: [] }));
@@ -413,6 +412,102 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
     if (!('display_name' in b) || badName(b.display_name)) return { status: 400, body: { error: 'bad display_name' } };
     g.display_name = typeof b.display_name === 'string' && b.display_name.trim() ? b.display_name.trim() : null;
     return gdmView(g);
+  });
+
+  // User groups (sidecar docs/API.md "User groups"). `groupAdmins` may PUT/DELETE.
+  /** Stored groups: {handle, description, members, source}. */
+  sc.groups = [];
+  sc.groupAdmins = [];
+  sc.broadcastConfirmThreshold = 20;
+  const reserved = ['channel', 'everyone', 'here'];
+  sc.on('GET', '/v1/groups', (req) => ({
+    groups: [...sc.groups].sort((a, b) => a.handle.localeCompare(b.handle)),
+    can_manage: sc.groupAdmins.includes(req.account),
+    broadcast_words: reserved,
+    broadcast_confirm_threshold: sc.broadcastConfirmThreshold,
+  }));
+  sc.on('PUT', '/v1/groups/([^/]+)', (req) => {
+    if (!sc.groupAdmins.includes(req.account)) return { status: 403, body: { error: 'only group admins can change groups' } };
+    const handle = lc(req.params[0]);
+    if (!/^[a-z0-9_-]{1,32}$/.test(handle) || reserved.includes(handle)) return { status: 400, body: { error: 'bad group handle' } };
+    const b = req.body || {};
+    if (!Array.isArray(b.members)) return { status: 400, body: { error: 'bad JSON body' } };
+    const g = { handle, description: b.description || '', members: [...new Set(b.members.map(lc))].sort(), source: 'api' };
+    const at = sc.groups.findIndex((x) => x.handle === handle);
+    if (at >= 0) sc.groups[at] = g;
+    else sc.groups.push(g);
+    return { status: at >= 0 ? 200 : 201, body: g };
+  });
+  sc.on('DELETE', '/v1/groups/([^/]+)', (req) => {
+    if (!sc.groupAdmins.includes(req.account)) return { status: 403, body: { error: 'only group admins can change groups' } };
+    const at = sc.groups.findIndex((x) => x.handle === lc(req.params[0]));
+    if (at < 0) return { status: 404, body: { error: 'not found' } };
+    sc.groups.splice(at, 1);
+    return { status: 204 };
+  });
+
+  // Mutes and do-not-disturb (sidecar docs/API.md "Mutes and do-not-disturb").
+  // Keyed by the bearer's account: nobody reads or changes another's rows.
+  /** Stored mutes: {account, conv, mute_mentions, created}. */
+  sc.mutes = [];
+  /** Notification preferences by account. */
+  sc.prefs = new Map();
+  /** "Now" for dnd_active (tests pin it); defaults to the real clock. */
+  sc.now = () => Date.now();
+  const prefsOf = (account) => ({
+    dnd_until: null,
+    quiet_start: null,
+    quiet_end: null,
+    quiet_tz: null,
+    desktop_mode: 'all',
+    ...(sc.prefs.get(account) || {}),
+  });
+  const dndOf = (p) => Boolean(p.dnd_until && Date.parse(p.dnd_until) > sc.now());
+  const prefsView = (account) => {
+    const p = prefsOf(account);
+    return { ...p, dnd_active: dndOf(p), quiet_active: false };
+  };
+  const muteConv = (c) => typeof c === 'string' && /^[#@][^\s,]+$/.test(c) && c.length >= 2;
+  sc.on('GET', '/v1/people', (req) => ({ people: Object.keys(accounts), dnd_active: dndOf(prefsOf(req.account)) }));
+  sc.on('GET', '/v1/mutes', (req) => ({
+    mutes: sc.mutes.filter((m) => m.account === req.account).map(({ account, ...m }) => ({ ...m })),
+  }));
+  sc.on('PUT', '/v1/mutes/([^/]+)', (req) => {
+    const conv = lc(req.params[0]);
+    if (!muteConv(conv)) return { status: 400, body: { error: 'bad conv (use #channel or @peer)' } };
+    const b = req.body || {};
+    if ('mute_mentions' in b && typeof b.mute_mentions !== 'boolean') return { status: 400, body: { error: 'bad JSON body' } };
+    let m = sc.mutes.find((x) => x.account === req.account && x.conv === conv);
+    if (!m) {
+      m = { account: req.account, conv, mute_mentions: false, created: '2026-12-29T10:00:00.000Z' };
+      sc.mutes.push(m);
+    }
+    m.mute_mentions = Boolean(b.mute_mentions);
+    const { account, ...view } = m;
+    return view;
+  });
+  sc.on('DELETE', '/v1/mutes/([^/]+)', (req) => {
+    const conv = lc(req.params[0]);
+    sc.mutes = sc.mutes.filter((x) => !(x.account === req.account && x.conv === conv));
+    return { status: 204 };
+  });
+  sc.on('GET', '/v1/preferences/notifications', (req) => prefsView(req.account));
+  sc.on('PUT', '/v1/preferences/notifications', (req) => {
+    const b = req.body;
+    if (!b || typeof b !== 'object' || Array.isArray(b)) return { status: 400, body: { error: 'body must be a JSON object' } };
+    const known = ['dnd_until', 'quiet_start', 'quiet_end', 'quiet_tz', 'desktop_mode'];
+    if (Object.keys(b).some((k) => !known.includes(k))) return { status: 400, body: { error: 'unknown preference' } };
+    const next = { ...prefsOf(req.account) };
+    for (const [k, v] of Object.entries(b)) next[k] = v === '' ? null : v;
+    if (next.dnd_until) {
+      const at = Date.parse(next.dnd_until);
+      if (!Number.isFinite(at)) return { status: 400, body: { error: 'dnd_until must be an RFC 3339 time' } };
+      next.dnd_until = new Date(at).toISOString();
+    }
+    if (!next.desktop_mode) next.desktop_mode = 'all';
+    if (Boolean(next.quiet_start) !== Boolean(next.quiet_end)) return { status: 400, body: { error: 'set both quiet_start and quiet_end, or neither' } };
+    sc.prefs.set(req.account, next);
+    return prefsView(req.account);
   });
   return sc;
 }

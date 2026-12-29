@@ -50,12 +50,45 @@ browser ──https/wss──▶ gateway (Python stdlib) ──wss──▶ dsc-
   opening `/?conv=<conversation>`). Notifications name the sender and
   conversation; message text is included only if the operator turns on
   `push_preview`. Sign-out removes this browser's subscription.
+- **Desktop notifications (in-page)**: without Web Push (no `[push]`, no
+  service worker, or push failed), the same **Enable notifications** button
+  asks for browser permission — the only place it is asked, never on load.
+  Once allowed, a DM or a mention of you (@nick, `@channel` / `@everyone` /
+  `@here`, or a group you are in) that arrives while the tab is hidden shows
+  a notification with the sender, conversation, and a one-line preview.
+  Muted conversations stay quiet unless muted with "notify me on mentions"
+  and this is a mention; do-not-disturb, quiet hours, and `desktop_mode =
+  "none"` hold back everything. With Web Push on, the service worker shows
+  it instead (never two). A click focuses the tab and opens the conversation
+  (and the thread, for a reply). The tab-title dot (`● Workspace`) follows
+  the same mute and do-not-disturb rules. Rules: `alertFor` in
+  `core/notify-prefs.js`.
+- **Mute and do-not-disturb**: the conversation menu (**Mute** in the header,
+  or the **⋯** menu on a phone) mutes a conversation, or mutes it but keeps
+  @mentions. A muted conversation is dimmed in the sidebar with a bell-off
+  glyph and shows no unread dot or count; with "notify me on mentions", an
+  unread @mention of you (direct or user group) still shows its badge.
+  `@channel` / `@here` never break through in the sidebar (they are not in
+  the sidecar's mention count) but do push with "notify me on mentions". The
+  user menu's **Pause notifications** offers 30 minutes, 1 hour, 2 hours,
+  until tomorrow (09:00), and nightly quiet hours (22:00–08:00 in your
+  current UTC offset); a crescent next to your name shows while paused. Both
+  are stored on the sidecar (`/v1/mutes`, `/v1/preferences/notifications`),
+  which holds back Web Push accordingly. `/mute` toggles mute for the open
+  conversation; `/dnd [30m|1h|2h|tomorrow|quiet|off]` pauses (default 1h) or
+  resumes notifications. Rules: `core/notify-prefs.js`.
 - **Messages**: Enter sends and Shift+Enter adds a newline. Each line is sent as
   its own PRIVMSG with control characters stripped, and long lines are split by
   bytes. URLs are linkified safely. Consecutive messages are grouped, with
   timestamps and day separators. Rendering uses `textContent` only.
 - **@mentions**: typing `@` opens a member picker (arrows, Enter/Tab, Escape).
   Mentions are highlighted, more strongly when they mention you.
+- **Broadcasts and groups**: in a channel the picker also offers `@channel`,
+  `@everyone`, `@here`, and user groups from the sidecar (`GET /v1/groups`).
+  They are highlighted as notifying you when you are a recipient, count as
+  mentions, and show in Activity (`@channel` / `@here` items jump to the
+  message). Sending `@channel` or `@everyone` to a channel with at least the
+  sidecar's `broadcast_confirm_threshold` members (default 20) asks first.
 - **Echo, history, DMs, away**: local echo is reconciled with `echo-message`
   when the server offers it. History comes from `CHATHISTORY LATEST`, and
   scrolling up runs `BEFORE`. Requests are serialized and batched, deduped by

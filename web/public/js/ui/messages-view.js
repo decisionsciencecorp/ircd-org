@@ -36,23 +36,28 @@ function appendPlain(parent, text, state) {
 }
 
 function appendTokenized(parent, text, selfNick, state) {
-  for (const seg of tokenize(text, selfNick)) {
+  for (const seg of tokenize(text, selfNick, state.mentionCtx)) {
     if (seg.type === 'link') {
       parent.appendChild(
         h('a', { href: seg.href, target: '_blank', rel: 'noopener noreferrer', dataset: { testid: 'message-link' } }, seg.text),
       );
     } else if (seg.type === 'mention') {
       if (seg.self) state.mentionsSelf = true;
-      parent.appendChild(
-        h(
-          'span',
-          {
-            class: seg.self ? 'mention mention-self' : 'mention',
-            dataset: { testid: seg.self ? 'mention-self' : 'mention', nick: seg.nick },
-          },
-          seg.text,
-        ),
-      );
+      const classes = ['mention'];
+      if (seg.self) classes.push('mention-self');
+      if (seg.broadcast) classes.push('mention-broadcast');
+      if (seg.group) classes.push('mention-group');
+      const dataset = { testid: seg.self ? 'mention-self' : 'mention', nick: seg.nick };
+      if (seg.broadcast) dataset.broadcast = seg.broadcast;
+      if (seg.group) dataset.group = seg.group;
+      const title = seg.broadcast === 'here'
+        ? 'Notifies everyone here'
+        : seg.broadcast
+          ? 'Notifies everyone in the channel'
+          : seg.group
+            ? `Group @${seg.group}`
+            : null;
+      parent.appendChild(h('span', title ? { class: classes.join(' '), dataset, title } : { class: classes.join(' '), dataset }, seg.text));
     } else {
       appendPlain(parent, seg.text, state);
     }
@@ -84,11 +89,12 @@ function appendInlines(parent, nodes, selfNick, state) {
 /**
  * Render formatted message text with DOM nodes only. Links, mentions, and
  * custom emoji (`customEmoji`: {has(name), url(name), failed(name)}) stay in
- * non-code text.
+ * non-code text. `mentionCtx` (optional) is passed to tokenize(): {channel,
+ * groups, selfAccount, fromSelf} for broadcast and group mentions.
  */
-export function renderText(text, selfNick, customEmoji = null) {
+export function renderText(text, selfNick, customEmoji = null, mentionCtx = null) {
   const frag = document.createDocumentFragment();
-  const state = { mentionsSelf: false, customEmoji };
+  const state = { mentionsSelf: false, customEmoji, mentionCtx };
   const blocks = parseFormatted(text);
   if (!blocks.length) return { frag, mentionsSelf: false };
   for (const block of blocks) {
@@ -248,7 +254,15 @@ export function messageNode(msg, header, opts) {
   } else if (editing) {
     textNode = opts.editor;
   } else if (!(textIsFileUrl(msg) && (msg.file || msg.pending))) {
-    const r = renderText(kind === 'action' ? `${msg.author} ${msg.text}` : msg.text, selfNick, opts.customEmoji || null);
+    const fromSelf = Boolean(selfNick && msg.author && casefold(msg.author) === casefold(selfNick));
+    const mentionCtx = {
+      // Broadcasts count in channel PRIVMSGs only (not NOTICEs, not DMs).
+      channel: opts.isChannel !== false && kind !== 'notice',
+      groups: opts.groups || null,
+      selfAccount: opts.selfAccount || null,
+      fromSelf,
+    };
+    const r = renderText(kind === 'action' ? `${msg.author} ${msg.text}` : msg.text, selfNick, opts.customEmoji || null, mentionCtx);
     mentionsSelf = r.mentionsSelf && msg.author !== selfNick;
     textNode = h(
       'div',

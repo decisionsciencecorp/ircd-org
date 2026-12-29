@@ -413,6 +413,18 @@ export function createApi({
     activity: ({ before, limit } = {}) => get('/v1/activity', { before, limit }),
     activityRead: () => request('POST', '/v1/activity/read'),
 
+    // ---------------------------------------------------------------- mute and do-not-disturb
+    /** {mutes: [{conv, mute_mentions, created}]}: the caller's own mutes. */
+    mutes: () => get('/v1/mutes'),
+    /** Mute `conv`; `muteMentions` lets mentions still notify. Returns the mute. */
+    mute: (conv, muteMentions = false) =>
+      request('PUT', `/v1/mutes/${seg(conv)}`, { json: { mute_mentions: Boolean(muteMentions) } }),
+    unmute: (conv) => request('DELETE', `/v1/mutes/${seg(conv)}`),
+    /** {dnd_until, quiet_start, quiet_end, quiet_tz, desktop_mode, dnd_active, quiet_active} */
+    notificationPrefs: () => get('/v1/preferences/notifications'),
+    /** Partial update: absent fields keep, null clears. Returns the full object. */
+    putNotificationPrefs: (fields) => request('PUT', '/v1/preferences/notifications', { json: { ...(fields || {}) } }),
+
     // ---------------------------------------------------------------- search
     search: (q, { limit, offset } = {}) => get('/v1/search', { q, limit, offset }),
 
@@ -510,6 +522,14 @@ export function createApi({
       request('PATCH', `/v1/group-dms/${seg(conv)}`, {
         json: { display_name: displayName === null || displayName === undefined ? null : String(displayName).trim() },
       }),
+
+    // ---------------------------------------------------------------- user groups
+    /** {groups: [{handle, description, members, source, ...}], can_manage, broadcast_words, broadcast_confirm_threshold} */
+    groups: () => get('/v1/groups'),
+    /** Create (201) or replace (200) a group; group admins only. */
+    putGroup: (handle, members, description = '') =>
+      request('PUT', `/v1/groups/${seg(handle)}`, { json: { members: [...(members || [])].map(String), description: String(description ?? '') } }),
+    deleteGroup: (handle) => request('DELETE', `/v1/groups/${seg(handle)}`),
 
     // ---------------------------------------------------------------- Web Push
     /** {public_key}; 404 when the sidecar has no [push]. */

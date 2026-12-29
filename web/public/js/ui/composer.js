@@ -1,5 +1,8 @@
 // Composer: Enter sends, Shift+Enter inserts a newline, '@' opens member
-// suggestions (arrow keys move, Enter/Tab pick, Escape closes).
+// suggestions (arrow keys move, Enter/Tab pick, Escape closes). Besides
+// nicks, getCandidates() may return {value, type: 'group'|'broadcast', hint}
+// (see core/text.js mentionOptions) for user groups and @channel / @here /
+// @everyone.
 // onInput(text) sees every edit (and '' after a send) so the caller can
 // drive typing notifications.
 // Formatting: toolbar buttons and Ctrl/Cmd shortcuts wrap the selection.
@@ -14,7 +17,7 @@
 
 import { activeShortcodeQuery, applyShortcode, insertAt, itemValue } from '../core/emoji.js';
 import { activeSlashQuery, completeCommand, filterCommands, parseSlash } from '../core/slash.js';
-import { activeMentionQuery, applyMention, filterMentionCandidates } from '../core/text.js';
+import { activeMentionQuery, applyMention, filterMentionOptions } from '../core/text.js';
 import { clear, h } from './dom.js';
 
 const FORMAT = {
@@ -49,7 +52,7 @@ export function createComposer({
   onSchedule = null,
 }) {
   let open = false;
-  let options = []; // {kind: 'mention', nick} | {kind: 'emoji', item} | {kind: 'command', cmd}
+  let options = []; // {kind: 'mention', nick, type, hint} | {kind: 'emoji', item} | {kind: 'command', cmd}
   let selected = 0;
   let query = null; // {kind, start, query}
 
@@ -121,6 +124,26 @@ export function createComposer({
     );
   }
 
+  function mentionOption(opt, i) {
+    const type = opt.type || 'nick';
+    return h(
+      'li',
+      {
+        id: `mention-opt-${i}`,
+        class: [
+          'mention-option',
+          type !== 'nick' ? `mention-option-${type}` : '',
+          i === selected ? 'selected' : '',
+        ].filter(Boolean).join(' '),
+        role: 'option',
+        'aria-selected': String(i === selected),
+        dataset: { testid: 'mention-option', nick: opt.nick, type },
+      },
+      h('span', { class: 'mention-option-name' }, `@${opt.nick}`),
+      opt.hint ? h('span', { class: 'mention-option-hint' }, opt.hint) : null,
+    );
+  }
+
   function renderOptions() {
     clear(list);
     options.forEach((opt, i) => {
@@ -129,17 +152,7 @@ export function createComposer({
           ? commandOption(opt.cmd, i)
           : opt.kind === 'emoji'
           ? emojiOption(opt.item, i)
-          : h(
-              'li',
-              {
-                id: `mention-opt-${i}`,
-                class: i === selected ? 'mention-option selected' : 'mention-option',
-                role: 'option',
-                'aria-selected': String(i === selected),
-                dataset: { testid: 'mention-option', nick: opt.nick },
-              },
-              `@${opt.nick}`,
-            );
+          : mentionOption(opt, i);
       // mousedown keeps focus in the textarea.
       li.addEventListener('mousedown', (e) => {
         e.preventDefault();
@@ -165,7 +178,15 @@ export function createComposer({
       next = filterCommands(sq.query).map((cmd) => ({ kind: 'command', cmd }));
     } else if (mq) {
       query = { kind: 'mention', ...mq };
-      next = filterMentionCandidates(getCandidates(), mq.query).map((nick) => ({ kind: 'mention', nick }));
+      const candidates = (getCandidates() || []).map((c) =>
+        typeof c === 'string' ? { value: c, type: 'nick', hint: '' } : c,
+      );
+      next = filterMentionOptions(candidates, mq.query).map((o) => ({
+        kind: 'mention',
+        nick: o.value,
+        type: o.type || 'nick',
+        hint: o.hint || '',
+      }));
     } else {
       const eq = emoji ? activeShortcodeQuery(input.value, caret) : null;
       if (!eq) {

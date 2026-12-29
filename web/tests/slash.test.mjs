@@ -385,10 +385,42 @@ test('/bogus is an inline error and never a PRIVMSG', () => {
   assert.equal(t.general().log.items.some((m) => /bogus/.test(m.text)), false);
 });
 
-test('/mute, /dnd and /status error inline and never post', () => {
+test('/mute toggles mute and /dnd pauses or resumes, never posting', () => {
   const t = connected();
   const n = t.mark();
-  for (const name of ['mute', 'dnd', 'status']) {
+  const calls = [];
+  let muted = false;
+  const notify = {
+    isOk: () => true,
+    muteOf: () => ({ muted }),
+    mute: (c) => calls.push(['mute', c.name]),
+    unmute: (c) => calls.push(['unmute', c.name]),
+    pauseNotifications: (id) => calls.push(['pause', id]),
+    resumeNotifications: () => calls.push(['resume']),
+  };
+  const run = (text, ctx = {}) => runSlash(parseSlash(text), { client: t.client, conversation: t.general(), notify, ...ctx });
+  assert.equal(run('/mute').ok, true);
+  muted = true;
+  assert.equal(run('/mute').ok, true);
+  assert.equal(run('/dnd').ok, true);
+  assert.equal(run('/dnd 30M').ok, true);
+  assert.equal(run('/dnd off').ok, true);
+  assert.deepEqual(calls, [['mute', '#general'], ['unmute', '#general'], ['pause', '1h'], ['pause', '30m'], ['resume']]);
+  assert.equal(run('/mute', { conversation: null }).error, SLASH_ERRORS.noConversation);
+  assert.equal(run('/mute now').error, SLASH_ERRORS.usage(findCommand('mute')));
+  assert.equal(run('/dnd forever').error, SLASH_ERRORS.usage(findCommand('dnd')));
+  for (const name of ['mute', 'dnd']) {
+    assert.equal(run(`/${name}`, { notify: null }).error, SLASH_ERRORS.noSidecar(name));
+    assert.equal(run(`/${name}`, { notify: { isOk: () => false } }).error, SLASH_ERRORS.noSidecar(name));
+  }
+  assert.equal(calls.length, 5);
+  assert.deepEqual(t.since(n), []);
+});
+
+test('/status errors inline and never posts', () => {
+  const t = connected();
+  const n = t.mark();
+  for (const name of ['status']) {
     const r = t.run(`/${name} please`);
     assert.equal(r.ok, false);
     assert.equal(r.error, `/${name} is not available yet.`);

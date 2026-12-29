@@ -166,6 +166,103 @@ export function mentionsNick(text, nick) {
   return findMentions(text).some((m) => casefold(m.nick) === key);
 }
 
+// ---------------------------------------------------------------- broadcasts and groups
+
+/**
+ * Broadcast words (sidecar docs/API.md, "Activity"). In a channel PRIVMSG,
+ * `@channel` / `@everyone` notify every member (Activity kind `broadcast`)
+ * and `@here` does too (kind `here`; presence is not tracked yet). They are
+ * never account mentions in a channel; in a DM they are ordinary mentions.
+ */
+export const BROADCAST_WORDS = Object.freeze(['channel', 'everyone', 'here']);
+
+/** Default member count at which `@channel` / `@everyone` asks first. */
+export const DEFAULT_BROADCAST_CONFIRM = 20;
+
+/** 'broadcast' for @channel / @everyone, 'here' for @here, else null. */
+export function broadcastWordKind(nick) {
+  const k = casefold(nick || '');
+  if (k === 'channel' || k === 'everyone') return 'broadcast';
+  if (k === 'here') return 'here';
+  return null;
+}
+
+/**
+ * The broadcast a channel message makes, as the sidecar records it:
+ * 'broadcast' (wins over @here), 'here', or null.
+ */
+export function broadcastKind(text) {
+  let kind = null;
+  for (const m of findMentions(text)) {
+    const k = broadcastWordKind(m.nick);
+    if (k === 'broadcast') return k;
+    if (k) kind = k;
+  }
+  return kind;
+}
+
+const GROUP_HANDLE_RE = /^[A-Za-z0-9_-]{1,32}$/;
+
+/** A group handle the sidecar accepts: mention charset, not a broadcast word. */
+export function isGroupHandle(handle) {
+  return typeof handle === 'string' && GROUP_HANDLE_RE.test(handle) && !broadcastWordKind(handle);
+}
+
+/**
+ * Index GET /v1/groups `groups` for lookups: Map(casefolded handle ->
+ * {handle, description, members: Set of casefolded accounts}).
+ */
+export function groupIndex(list) {
+  const out = new Map();
+  for (const g of list || []) {
+    if (!g || !isGroupHandle(g.handle)) continue;
+    out.set(casefold(g.handle), {
+      handle: g.handle,
+      description: typeof g.description === 'string' ? g.description : '',
+      members: new Set((g.members || []).map((m) => casefold(String(m)))),
+    });
+  }
+  return out;
+}
+
+function inGroup(group, { nick = null, account = null } = {}) {
+  if (!group) return false;
+  return Boolean((account && group.members.has(casefold(account))) || (nick && group.members.has(casefold(nick))));
+}
+
+/**
+ * Whether a message notifies the viewer: an @nick of theirs, a broadcast in
+ * a channel, or a group they are in. `groups` is a groupIndex() map.
+ */
+export function mentionsViewer(text, { nick = null, account = null, channel = false, groups = null } = {}) {
+  const nickKey = nick ? casefold(nick) : null;
+  const accountKey = account ? casefold(account) : null;
+  for (const m of findMentions(text)) {
+    const k = casefold(m.nick);
+    if (channel && broadcastWordKind(k)) return true;
+    if (k === nickKey || k === accountKey) return true;
+    if (groups && inGroup(groups.get(k), { nick, account })) return true;
+  }
+  return false;
+}
+
+/**
+ * Ask before sending? True for @channel / @everyone (not @here) in a
+ * channel with at least `threshold` members. A threshold of 0 (or less)
+ * turns the prompt off.
+ */
+export function needsBroadcastConfirm(text, { channel = false, memberCount = 0, threshold = DEFAULT_BROADCAST_CONFIRM } = {}) {
+  if (!channel || !(threshold > 0) || !(memberCount >= threshold)) return false;
+  return findMentions(text).some((m) => broadcastWordKind(m.nick) === 'broadcast');
+}
+
+/** The confirm prompt text for a broadcast to `memberCount` members. */
+export function broadcastConfirmText(text, memberCount, channelName = 'this channel') {
+  const word = findMentions(text).find((m) => broadcastWordKind(m.nick) === 'broadcast');
+  const label = word ? `@${casefold(word.nick)}` : '@channel';
+  return `${label} will notify ${memberCount} people in ${channelName}. Send anyway?`;
+}
+
 const URL_RE = /\bhttps?:\/\/[^\s<>"'\u0000-\u001f]+/gi;
 
 function trimUrl(raw) {
@@ -220,9 +317,21 @@ export function findLinks(text) {
 /**
  * Tokenize message text for rendering.
  * Returns [{type:'text', text} | {type:'link', text, href} |
- *          {type:'mention', text, nick, self}].
+ *          {type:'mention', text, nick, self, broadcast?, group?}].
+ *
+ * `opts` (all optional):
+ * - `channel` (default true): broadcast words are broadcasts. In a DM pass
+ *   false; they are then ordinary nick mentions.
+ * - `groups`: a groupIndex() map; `@handle` gets `group` set.
+ * - `selfAccount`: the viewer's account, for group membership.
+ * - `fromSelf`: the viewer wrote the message, so broadcasts and groups do
+ *   not highlight it for them (they are not a recipient).
+ *
+ * `broadcast` ('broadcast' | 'here') and `group` (the handle) are present
+ * only when they apply. `self` is true when the viewer is a recipient.
  */
-export function tokenize(text, selfNick = null) {
+export function tokenize(text, selfNick = null, opts = {}) {
+  const { channel = true, groups = null, selfAccount = null, fromSelf = false } = opts || {};
   const s = stripFormatting(text);
   const selfKey = selfNick ? casefold(selfNick) : null;
   const links = findLinks(s);
@@ -232,12 +341,18 @@ export function tokenize(text, selfNick = null) {
     let pos = 0;
     for (const m of findMentions(chunk)) {
       if (m.start > pos) out.push({ type: 'text', text: chunk.slice(pos, m.start) });
-      out.push({
-        type: 'mention',
-        text: chunk.slice(m.start, m.end),
-        nick: m.nick,
-        self: selfKey !== null && casefold(m.nick) === selfKey,
-      });
+      const key = casefold(m.nick);
+      const broadcast = channel ? broadcastWordKind(key) : null;
+      const g = !broadcast && groups ? groups.get(key) : null;
+      let self = !broadcast && selfKey !== null && key === selfKey;
+      if (!self && !fromSelf) {
+        if (broadcast) self = true;
+        else if (g) self = inGroup(g, { nick: selfNick, account: selfAccount });
+      }
+      const seg = { type: 'mention', text: chunk.slice(m.start, m.end), nick: m.nick, self };
+      if (broadcast) seg.broadcast = broadcast;
+      if (g) seg.group = g.handle;
+      out.push(seg);
       pos = m.end;
     }
     if (pos < chunk.length) out.push({ type: 'text', text: chunk.slice(pos) });
@@ -284,6 +399,53 @@ export function filterMentionCandidates(nicks, query, limit = 8) {
   }
   const byName = (a, b) => casefold(a).localeCompare(casefold(b));
   return [...prefix.sort(byName), ...contains.sort(byName)].slice(0, limit);
+}
+
+const BROADCAST_HINTS = {
+  channel: 'Notify everyone in this channel',
+  everyone: 'Notify everyone in this channel',
+  here: 'Notify everyone here (all members for now)',
+};
+
+/**
+ * Autocomplete candidates for '@': members (strings), then group handles
+ * (GET /v1/groups objects), then broadcast words (channels only).
+ * Returns [{value, type: 'nick'|'group'|'broadcast', hint}].
+ */
+export function mentionOptions({ nicks = [], groups = [], channel = false } = {}) {
+  const out = [];
+  for (const n of nicks) if (n) out.push({ value: String(n), type: 'nick', hint: '' });
+  for (const g of groups || []) {
+    if (!g || !isGroupHandle(g.handle)) continue;
+    const size = Array.isArray(g.members) ? g.members.length : 0;
+    const hint = g.description ? `${g.description} (${size})` : `Group, ${size} ${size === 1 ? 'person' : 'people'}`;
+    out.push({ value: g.handle, type: 'group', hint });
+  }
+  if (channel) for (const w of BROADCAST_WORDS) out.push({ value: w, type: 'broadcast', hint: BROADCAST_HINTS[w] });
+  return out;
+}
+
+const TYPE_RANK = { nick: 0, group: 1, broadcast: 2 };
+
+/**
+ * Filter mentionOptions() by a query: exact, then prefix, then substring
+ * matches; within each, people before groups before broadcasts, then
+ * alphabetical. Case-insensitive; the first of equal values wins.
+ */
+export function filterMentionOptions(options, query, limit = 8) {
+  const q = casefold(query || '');
+  const seen = new Set();
+  const scored = [];
+  for (const o of options || []) {
+    const k = casefold(o.value);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    const match = k === q && q ? 0 : k.startsWith(q) ? 1 : q && k.includes(q) ? 2 : -1;
+    if (match < 0) continue;
+    scored.push({ o, k, match, rank: TYPE_RANK[o.type] ?? 0 });
+  }
+  scored.sort((a, b) => a.match - b.match || a.rank - b.rank || a.k.localeCompare(b.k));
+  return scored.slice(0, limit).map((x) => x.o);
 }
 
 /** Replace the "@partial" token [start, caret) with "@nick ". */

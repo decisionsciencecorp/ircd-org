@@ -26,9 +26,15 @@ pub fn routes() -> Router<Shared> {
         .route("/v1/messages/{msgid}/context", get(context))
 }
 
+/// Account names, plus `dnd_active` for the caller (do-not-disturb or
+/// quiet hours right now; see `prefs`).
 async fn people(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<Json<Value>> {
-    caller(&st, &headers)?;
-    Ok(Json(json!({ "people": st.accounts.names() })))
+    let me = caller(&st, &headers)?;
+    let dnd = with_db(&st, move |c| {
+        crate::prefs::dnd_active(c, &me, crate::push::now_ms())
+    })
+    .await?;
+    Ok(Json(json!({ "people": st.accounts.names(), "dnd_active": dnd })))
 }
 
 /// The caller's channels as a plain string list. Group-DM channels
@@ -181,7 +187,7 @@ mod tests {
         let carol = fx.login("carol").await;
         let (s, b) = fx.get("/v1/people", Some(&bob)).await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(b, json!({"people": ["alice", "bob", "carol"]}));
+        assert_eq!(b, json!({"people": ["alice", "bob", "carol"], "dnd_active": false}));
         let (_, b) = fx.get("/v1/channels", Some(&bob)).await;
         assert_eq!(b, json!({"channels": ["#lab", "#ops"]}));
         let (_, b) = fx.get("/v1/channels", Some(&carol)).await;

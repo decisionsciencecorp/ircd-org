@@ -5,9 +5,12 @@
 //! membership in its own SQLite database, and serves them over a small
 //! authenticated JSON API. On top of that it keeps read markers, an
 //! activity feed, a full-text index, uploaded files, edits and deletes,
-//! pins, saved messages, per-conversation drafts, group-DM metadata, custom emoji, and Web Push notifications for
-//! DMs and mentions. With the daemon's session secret it also mints IRC
-//! session tickets, so a reloaded browser signs back in without a password,
+//! pins, saved messages, per-conversation drafts, group-DM metadata, custom
+//! emoji, user groups for `@handle` mentions, per-conversation mutes and
+//! do-not-disturb preferences, and Web Push notifications for DMs, mentions,
+//! and `@channel` / `@here` broadcasts (held back by mutes and DND). With the daemon's
+//! session secret it also mints IRC session tickets, so a reloaded browser
+//! signs back in without a password,
 //! and (with `irc_upstream`) posts scheduled messages as an ordinary IRC
 //! client signed in with such a ticket.
 //! It never writes to the event log and never reads dsc-ircd's own history
@@ -23,9 +26,11 @@ pub mod edits;
 pub mod emoji;
 pub mod files;
 pub mod group_dms;
+pub mod groups;
 pub mod ingest;
 pub mod messages;
 pub mod pins;
+pub mod prefs;
 pub mod push;
 pub mod saves;
 pub mod scheduled;
@@ -91,6 +96,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         tracing::warn!("no accounts configured; nobody can log in");
     }
     let api_conn = store::open(&cfg.db)?;
+    groups::sync_config(&api_conn, &cfg.groups)?;
     let ingest_conn = store::open(&cfg.db)?;
     let files_dir = cfg.files_dir();
     files::prepare_dir(&files_dir)?;
@@ -176,6 +182,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         tickets,
         irc_ticket_ttl_secs: cfg.irc_ticket_ttl_secs,
         scheduled: scheduler,
+        groups: groups::Settings::from_config(cfg),
     });
     let state_tickets = state.tickets.is_some();
     let app = api::router(state);

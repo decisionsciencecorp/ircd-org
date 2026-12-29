@@ -77,6 +77,32 @@ pub struct Config {
     /// Optional Web Push (`[push]`). Unset means push is off and its routes 404.
     #[serde(default)]
     pub push: Option<PushConfig>,
+    /// Accounts that may create, change, and delete user groups over the API
+    /// (`PUT` / `DELETE /v1/groups/{handle}`). Empty: groups come only from
+    /// `[[groups]]`.
+    #[serde(default)]
+    pub group_admins: Vec<String>,
+    /// The web client asks before sending `@channel` / `@everyone` to a
+    /// channel with at least this many members. 0 turns the prompt off.
+    #[serde(default = "default_broadcast_confirm_threshold")]
+    pub broadcast_confirm_threshold: u32,
+    /// User groups defined in the config file (`[[groups]]`). Read-only over
+    /// the API; synced into the database at startup.
+    #[serde(default)]
+    pub groups: Vec<GroupConfig>,
+}
+
+/// `[[groups]]`: a user group mentioned as `@handle`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupConfig {
+    /// `[A-Za-z0-9_-]{1,32}`, not `channel`, `everyone`, or `here`.
+    pub handle: String,
+    /// Member account names.
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub description: String,
 }
 
 /// `[push]`: Web Push with VAPID. See `config.example.toml`.
@@ -102,6 +128,10 @@ pub const DEFAULT_MAX_UPLOAD: u64 = 20 * 1024 * 1024;
 
 fn default_max_upload() -> u64 {
     DEFAULT_MAX_UPLOAD
+}
+
+fn default_broadcast_confirm_threshold() -> u32 {
+    crate::groups::DEFAULT_CONFIRM_THRESHOLD
 }
 
 fn default_bind() -> String {
@@ -208,6 +238,18 @@ impl Config {
                 );
             }
             crate::scheduled::check_upstream(raw, self.irc_upstream_insecure)?;
+        }
+        if self.group_admins.iter().any(|a| a.trim().is_empty()) {
+            bail!("group_admins entries must not be empty");
+        }
+        let mut handles: Vec<String> = Vec::with_capacity(self.groups.len());
+        for g in &self.groups {
+            let (handle, _) = crate::groups::check_config(g)
+                .map_err(|e| anyhow::anyhow!("[[groups]] {:?}: {e}", g.handle))?;
+            if handles.contains(&handle) {
+                bail!("[[groups]] handle {handle:?} is defined twice");
+            }
+            handles.push(handle);
         }
         if self.irc_ca_file.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
             bail!("irc_ca_file must not be empty");
@@ -387,6 +429,38 @@ mod tests {
         let cfg =
             Config::from_toml(&format!("{MIN}cors_origin = \"https://chat.example\"\n")).unwrap();
         assert_eq!(cfg.cors_origin.as_deref(), Some("https://chat.example"));
+    }
+
+    #[test]
+    fn group_settings() {
+        let cfg = Config::from_toml(MIN).unwrap();
+        assert!(cfg.group_admins.is_empty());
+        assert!(cfg.groups.is_empty());
+        assert_eq!(
+            cfg.broadcast_confirm_threshold,
+            crate::groups::DEFAULT_CONFIRM_THRESHOLD
+        );
+        let cfg = Config::from_toml(&format!(
+            "{MIN}group_admins = [\"alice\"]\nbroadcast_confirm_threshold = 0\n\
+             [[groups]]\nhandle = \"oncall\"\nmembers = [\"bob\", \"carol\"]\n\
+             description = \"Pager rota\"\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.group_admins, ["alice"]);
+        assert_eq!(cfg.broadcast_confirm_threshold, 0);
+        assert_eq!(cfg.groups[0].handle, "oncall");
+        assert_eq!(cfg.groups[0].members, ["bob", "carol"]);
+        for bad in [
+            "group_admins = [\"\"]\n",
+            "[[groups]]\nhandle = \"channel\"\n",
+            "[[groups]]\nhandle = \"Here\"\n",
+            "[[groups]]\nhandle = \"a.b\"\n",
+            "[[groups]]\nhandle = \"x\"\nmembers = [\"a b\"]\n",
+            "[[groups]]\nhandle = \"x\"\n[[groups]]\nhandle = \"X\"\n",
+            "[[groups]]\nhandle = \"x\"\nadmins = []\n",
+        ] {
+            assert!(Config::from_toml(&format!("{MIN}{bad}")).is_err(), "{bad}");
+        }
     }
 
     #[test]

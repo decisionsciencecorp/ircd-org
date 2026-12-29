@@ -48,8 +48,14 @@ const ACTIVITY_TEXT = {
   mention: (it, title) => [`${it.actor} mentioned you in `, h('strong', {}, title(it.conv))],
   reply: (it, title) => [`${it.actor} replied in a thread in `, h('strong', {}, title(it.conv))],
   reaction: (it, title) => [`${it.actor} reacted `, h('span', { class: 'activity-emoji' }, it.reaction || ''), ' to your message in ', h('strong', {}, title(it.conv))],
+  // @channel / @everyone: every member of the channel.
+  broadcast: (it, title) => [`${it.actor} notified everyone in `, h('strong', {}, title(it.conv))],
+  // @here: every member for now (presence is not tracked yet).
+  here: (it, title) => [`${it.actor} notified everyone here in `, h('strong', {}, title(it.conv))],
 };
-const ACTIVITY_ICON = { mention: 'at', reply: 'thread', reaction: 'smile' };
+const ACTIVITY_ICON = { mention: 'at', reply: 'thread', reaction: 'smile', broadcast: 'megaphone', here: 'megaphone' };
+/** Short tag shown on broadcast items, so they stand apart from direct mentions. */
+const ACTIVITY_TAG = { broadcast: '@channel', here: '@here' };
 
 // `title(label)` names a conversation (group DMs by their label, never `#gdm-…`).
 export function renderActivity(container, list, { now, onJump, onMore, title = convDisplay }) {
@@ -72,7 +78,14 @@ export function renderActivity(container, list, { now, onJump, onMore, title = c
           h(
             'span',
             { class: 'view-item-main' },
-            h('span', { class: 'view-item-title' }, text),
+            h(
+              'span',
+              { class: 'view-item-title' },
+              text,
+              ACTIVITY_TAG[it.kind]
+                ? h('span', { class: 'activity-tag', dataset: { testid: 'activity-tag' } }, ACTIVITY_TAG[it.kind])
+                : null,
+            ),
             h('span', { class: 'view-item-text', dataset: { testid: 'activity-text' } }, it.text || ''),
           ),
           when(it.ts, now),
@@ -81,7 +94,7 @@ export function renderActivity(container, list, { now, onJump, onMore, title = c
     );
   }
   container.replaceChildren(
-    status(list, { empty: 'Nothing new. Mentions, thread replies, and reactions show up here.', testid: 'activity' }) || '',
+    status(list, { empty: 'Nothing new. Mentions, @channel and @here, thread replies, and reactions show up here.', testid: 'activity' }) || '',
     ul,
     moreButton(list, 'activity-more', onMore) || '',
   );
@@ -141,6 +154,27 @@ export const DRAFTS_TABS = Object.freeze([
 const DRAFT_PREVIEW = 200;
 
 /** The sidebar's "has a draft" pencil, or null. */
+/**
+ * The sidebar unread badge for `c` ({unread, mentions}) given its
+ * core/notify-prefs.js sidebarFlags(): the mention count, the unread count,
+ * or nothing (read, or muted with nothing breaking through).
+ */
+export function unreadBadge(c, flags) {
+  if (flags.badge === 'mention') {
+    return h('span', { class: 'count-badge mention', dataset: { testid: 'unread-mentions' }, title: `${c.mentions} mention${c.mentions === 1 ? '' : 's'}` }, String(c.mentions));
+  }
+  if (flags.badge === 'count') {
+    return h('span', { class: 'count-badge', dataset: { testid: 'unread-count' }, title: `${c.unread} unread` }, String(c.unread));
+  }
+  return null;
+}
+
+/** The bell-off glyph of a muted sidebar item, or null. */
+export function mutedGlyph(flags) {
+  if (!flags?.dim) return null;
+  return h('span', { class: 'muted-glyph', title: 'Muted', 'aria-label': 'Muted', role: 'img', dataset: { testid: 'muted-glyph' } }, icon('bellOff', { size: 12 }));
+}
+
 export function draftPencil(on) {
   if (!on) return null;
   return h('span', { class: 'draft-pencil', title: 'Draft', 'aria-label': 'Draft', role: 'img', dataset: { testid: 'draft-pencil' } }, icon('edit', { size: 14 }));

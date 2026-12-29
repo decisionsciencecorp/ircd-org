@@ -8,6 +8,7 @@
 
 import { isChannelName } from './irc.js';
 import { isGroupDmName } from './meta.js';
+import { DND_PRESETS } from './notify-prefs.js';
 import { isValidNick } from './text.js';
 
 /**
@@ -24,8 +25,8 @@ export const COMMANDS = Object.freeze([
   { name: 'invite', args: '<nick>', description: 'Invite someone to this channel' },
   { name: 'kick', args: '<nick> [reason]', description: 'Remove someone from this channel' },
   { name: 'leave', args: '', description: 'Leave this conversation' },
-  { name: 'mute', args: '', description: 'Mute this conversation (coming soon)', pending: true },
-  { name: 'dnd', args: '', description: 'Do not disturb (coming soon)', pending: true },
+  { name: 'mute', args: '', description: 'Mute or unmute this conversation' },
+  { name: 'dnd', args: '[30m|1h|2h|tomorrow|quiet|off]', description: 'Pause notifications (default 1h)' },
   { name: 'status', args: '<text>', description: 'Set a status (coming soon)', pending: true },
 ].map((c) => Object.freeze(c)));
 
@@ -41,6 +42,7 @@ export const SLASH_ERRORS = Object.freeze({
   badNick: (nick) => `"${nick}" is not a valid nickname.`,
   usage: (c) => `Usage: /${c.name} ${c.args}`.trim(),
   failed: (name) => `/${name} could not be sent.`,
+  noSidecar: (name) => `/${name} needs the history service, which is not available right now.`,
 });
 
 /** Look up a command by name (case-insensitive). */
@@ -107,11 +109,13 @@ const done = { ok: true };
 /**
  * Run a parsed command.
  * ctx: {client, conversation: {name, type, joined}|null, replyTo: msgid|null,
- *       leave(conv)?: the app's own leave flow (confirmations, navigation)}
+ *       leave(conv)?: the app's own leave flow (confirmations, navigation),
+ *       notify?: the features object (isOk, muteOf, mute, unmute,
+ *       pauseNotifications, resumeNotifications); its calls report their own errors}
  * -> {ok: true} | {ok: false, error}
  * Never sends a chat message for an unknown or pending command.
  */
-export function runSlash(parsed, { client, conversation = null, replyTo = null, leave = null } = {}) {
+export function runSlash(parsed, { client, conversation = null, replyTo = null, leave = null, notify = null } = {}) {
   if (!parsed || parsed.escaped !== undefined) return fail(SLASH_ERRORS.empty);
   const { name, args } = parsed;
   if (!name) return fail(SLASH_ERRORS.empty);
@@ -195,6 +199,23 @@ export function runSlash(parsed, { client, conversation = null, replyTo = null, 
       if (leave) leave(conv);
       else client.leave(conv.name);
       return done;
+
+    case 'mute':
+      if (!conv) return fail(SLASH_ERRORS.noConversation);
+      if (args) return fail(SLASH_ERRORS.usage(cmd));
+      if (!notify || !notify.isOk()) return fail(SLASH_ERRORS.noSidecar(cmd.name));
+      if (notify.muteOf(conv).muted) notify.unmute(conv);
+      else notify.mute(conv);
+      return done;
+
+    case 'dnd': {
+      const choice = args.toLowerCase() || '1h';
+      if (choice !== 'off' && !DND_PRESETS.some((p) => p.id === choice)) return fail(SLASH_ERRORS.usage(cmd));
+      if (!notify || !notify.isOk()) return fail(SLASH_ERRORS.noSidecar(cmd.name));
+      if (choice === 'off') notify.resumeNotifications();
+      else notify.pauseNotifications(choice);
+      return done;
+    }
 
     /* c8 ignore next 2 -- every listed command has a case */
     default:

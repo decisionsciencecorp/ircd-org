@@ -54,6 +54,8 @@ pub struct AppState {
     /// Scheduled send (`irc_upstream`); `None` means `/v1/scheduled`
     /// answers 404. Wakes the delivery worker.
     pub scheduled: Option<Arc<crate::scheduled::Scheduler>>,
+    /// User group admins and the broadcast confirm threshold.
+    pub groups: crate::groups::Settings,
 }
 
 /// A JSON error response: `{"error": "..."}`.
@@ -129,6 +131,8 @@ pub fn router(state: Shared) -> Router {
         .merge(crate::emoji::routes())
         .merge(crate::drafts::routes())
         .merge(crate::scheduled::routes())
+        .merge(crate::groups::routes())
+        .merge(crate::prefs::routes())
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(Arc::clone(&state), cors))
         .with_state(state)
@@ -604,6 +608,7 @@ mod tests {
             tickets,
             irc_ticket_ttl_secs: 300,
             scheduled: None,
+            groups: Default::default(),
         });
         Fx {
             _dir: dir,
@@ -838,6 +843,7 @@ mod tests {
             tickets: Some(TicketKey::new(TEST_SECRET, None).unwrap()),
             irc_ticket_ttl_secs: 300,
             scheduled: None,
+            groups: Default::default(),
         });
         let app = router(state);
         let (s, _, b) = call(

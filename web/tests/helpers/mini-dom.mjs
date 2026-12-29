@@ -26,7 +26,8 @@ export class FakeNode {
   replaceChildren(...nodes) {
     for (const c of this.childNodes) c.parentNode = null;
     this.childNodes = [];
-    for (const n of nodes) this.appendChild(n);
+    // Like the real DOM, strings become text nodes.
+    for (const n of nodes) this.appendChild(typeof n === 'string' ? new FakeText(n) : n);
   }
   get firstChild() {
     return this.childNodes[0] || null;

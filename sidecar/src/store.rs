@@ -324,6 +324,8 @@ fn migrate(conn: &Connection) -> Result<()> {
     crate::pins::migrate(conn)?;
     crate::saves::migrate(conn)?;
     crate::unread::migrate(conn)?;
+    // Before activity: its one-time backfill expands group mentions.
+    crate::groups::migrate(conn)?;
     crate::activity::migrate(conn)?;
     crate::search::migrate(conn)?;
     crate::push::migrate(conn)?;
@@ -331,6 +333,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     crate::emoji::migrate(conn)?;
     crate::drafts::migrate(conn)?;
     crate::scheduled::migrate(conn)?;
+    crate::prefs::migrate(conn)?;
     sessions_migrate(conn)?;
     Ok(())
 }
@@ -668,6 +671,16 @@ pub fn is_member(conn: &Connection, channel: &str, account: &str) -> Result<bool
         )
         .optional()?;
     Ok(hit.is_some())
+}
+
+/// Current members (lowercased accounts) of `channel`, sorted.
+pub fn members_of(conn: &Connection, channel: &str) -> Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare("SELECT account FROM members WHERE channel = ?1 ORDER BY account")?;
+    let rows = stmt
+        .query_map(params![channel.to_ascii_lowercase()], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(rows)
 }
 
 /// Channels `account` is currently a member of, sorted.

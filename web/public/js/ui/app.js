@@ -7,6 +7,7 @@ import { createClient } from '../core/client.js';
 import { normalizeConfig } from '../core/config.js';
 import { createCustomEmoji, createRecents, searchEmoji } from '../core/emoji.js';
 import { createFeatures, NOTICES } from '../core/features.js';
+import { formatTime } from '../core/format.js';
 import { casefold } from '../core/irc.js';
 import { COMMON_REACTIONS, convLabel, dividerBefore, GROUP_DM_MAX_OTHERS, isGroupDmName, threadItems } from '../core/meta.js';
 import {
@@ -19,11 +20,12 @@ import {
   runMessageAction as runAction,
   sheetStack,
 } from '../core/mobile.js';
+import { DND_PRESETS, dndStatusText, sidebarFlags, sideItemClass } from '../core/notify-prefs.js';
 import { createPush } from '../core/push.js';
 import { createScheduled, describeSendAt } from '../core/scheduled.js';
 import { highlightTerms, SEARCH_HINTS } from '../core/search.js';
 import { runSlash } from '../core/slash.js';
-import { isValidNick } from '../core/text.js';
+import { broadcastConfirmText, isValidNick, mentionOptions, needsBroadcastConfirm } from '../core/text.js';
 import { createTypingNotifier, typersFor, typingText } from '../core/typing.js';
 import {
   activeConversation,
@@ -48,7 +50,7 @@ import {
   trackViewport,
   wireActionSheet,
 } from './mobile-shell.js';
-import { draftPencil, renderActivity, renderDraftsSent, renderFiles, renderPins, renderSaves, renderSearch } from './panels.js';
+import { draftPencil, mutedGlyph, renderActivity, renderDraftsSent, renderFiles, renderPins, renderSaves, renderSearch, unreadBadge } from './panels.js';
 
 const NARROW = window.matchMedia('(max-width: 768px)');
 // Touch screens without hover get the action sheet instead of the toolbar.
@@ -112,6 +114,18 @@ async function main() {
     isVisible: () => !document.hidden, // the conversation view is the first view
     // Composer drafts (text only, per account; never credentials).
     storage: safeStorage(),
+    // Desktop notifications: permission is only asked from "Enable notifications".
+    Notification: typeof window.Notification === 'function' ? window.Notification : null,
+    isHidden: () => document.hidden,
+    focusWindow: () => window.focus(),
+    onNotificationOpen: (target, opened) => {
+      if (opened) {
+        ui.tab = 'messages';
+        showConversation('list');
+      } else {
+        pendingOpen = target.conv; // not joined yet: open it once it is
+      }
+    },
   });
   const { state } = client;
   const side = () => state.side;
@@ -172,7 +186,6 @@ async function main() {
     scrolledHighlight: 0,
     scrolledThreadHighlight: 0,
     toastTimers: new Map(),
-    unseenMention: false,
     editing: null, // {key, id, where}
     editor: null,
     editorInput: null,
@@ -361,7 +374,8 @@ async function main() {
       }
     });
   }
-  // "Enable notifications" in the user menu: the only place permission is asked.
+  // "Enable notifications" in the user menu: the only place permission is
+  // asked (Web Push when the sidecar has it, else in-page notifications).
   const pushButton = h(
     'button',
     {
@@ -371,7 +385,7 @@ async function main() {
       dataset: { testid: 'push-enable' },
       onclick: () => {
         $('user-menu').hidden = true;
-        features.enablePush().then((status) => {
+        features.enableNotifications().then((status) => {
           if (status === 'denied') client.toast('Notifications are blocked for this site in your browser settings.');
           else if (status === 'full') client.toast('Too many devices get notifications. Sign out on one you no longer use.');
           else if (status === 'error') client.toast('Notifications could not be turned on. Try again later.');
@@ -383,7 +397,48 @@ async function main() {
   $('sign-out').before(pushButton);
   function renderPushControl() {
     const status = features.pushStatus();
-    pushButton.hidden = !(status === 'prompt' || status === 'error');
+    pushButton.hidden = !(status === 'prompt' || status === 'error' || features.notifyPermission() === 'prompt');
+  }
+
+  // Do-not-disturb presets in the user menu (core/notify-prefs.js).
+  const dndPresets = $('dnd-presets');
+  for (const p of DND_PRESETS) {
+    dndPresets.appendChild(
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-quiet dnd-preset',
+          dataset: { testid: `dnd-preset-${p.id}` },
+          onclick: () => {
+            $('user-menu').hidden = true;
+            features.pauseNotifications(p.id);
+          },
+        },
+        p.label,
+      ),
+    );
+  }
+  $('dnd-resume').addEventListener('click', () => {
+    $('user-menu').hidden = true;
+    features.resumeNotifications();
+  });
+  $('quiet-off').addEventListener('click', () => {
+    $('user-menu').hidden = true;
+    features.clearQuietHours();
+  });
+  function renderDnd() {
+    const on = features.enabled && features.isOk();
+    const prefs = features.notificationPrefs();
+    const active = on && features.dndActive();
+    $('dnd-section').hidden = !on;
+    $('self-dnd').hidden = !active;
+    $('user-menu-button').dataset.dnd = String(active);
+    const t = on ? dndStatusText(prefs, Date.now(), (ms) => formatTime(ms)) : '';
+    setText($('dnd-status'), t || (active ? 'Notifications paused' : ''));
+    $('dnd-status').hidden = !active;
+    $('dnd-resume').hidden = !(on && prefs?.dnd_until && Date.parse(prefs.dnd_until) > Date.now());
+    $('quiet-off').hidden = !(on && prefs?.quiet_start);
   }
 
   // User menu / away
@@ -814,6 +869,28 @@ async function main() {
   }
   $('leave-channel').addEventListener('click', leaveActive);
 
+  // ---------------------------------------------------------------- mute
+  /** Mute / Unmute items for the conversation menus. */
+  function muteItems(conv) {
+    if (!conv || !features.enabled) return [];
+    if (features.muteOf(conv).muted) {
+      return [menuItem('conv-menu-unmute', 'bell', 'Unmute', () => features.unmute(conv))];
+    }
+    return [
+      menuItem('conv-menu-mute', 'bellOff', 'Mute', () => features.mute(conv)),
+      menuItem('conv-menu-mute-mentions', 'at', 'Mute, but notify me on mentions', () => features.mute(conv, { muteMentions: true })),
+    ];
+  }
+  $('mute-button').addEventListener('click', (e) => {
+    const conv = activeConversation(state);
+    if (!conv) return;
+    if (features.muteOf(conv).muted) {
+      features.unmute(conv);
+      return;
+    }
+    openPopover(e.currentTarget, h('div', { class: 'menu-list', role: 'menu', dataset: { testid: 'mute-menu' } }, muteItems(conv)));
+  });
+
   const browseDialog = $('browse-dialog');
   $('browse-channels').addEventListener('click', () => {
     $('browse-filter').value = '';
@@ -1000,6 +1077,7 @@ async function main() {
     const group = isGroup(conv);
     if (isChan && conv.joined) items.push(menuItem('header-menu-invite', 'plus', group ? 'Add people' : 'Invite people', inviteDialog));
     if (group && conv.joined && features.enabled) items.push(menuItem('header-menu-rename', 'edit', 'Rename', renameDialog));
+    items.push(...muteItems(conv));
     items.push(menuItem('header-menu-leave', 'close', group ? 'Leave conversation' : isChan ? 'Leave channel' : 'Close conversation', leaveActive, isChan));
     openPopover(e.currentTarget, h('div', { class: 'menu-list', role: 'menu', dataset: { testid: 'header-menu' } }, items));
   });
@@ -1239,13 +1317,32 @@ async function main() {
     });
   }
 
+  /** '@' autocomplete: members, user groups, and (channels) @channel / @here / @everyone. */
   function candidates() {
     const conv = activeConversation(state);
     const self = state.self.nick ? casefold(state.self.nick) : null;
-    return memberList(state, conv)
+    const nicks = memberList(state, conv)
       .map((m) => m.nick)
       .filter((n) => casefold(n) !== self);
+    return mentionOptions({ nicks, groups: features.groups(), channel: conv?.type === 'channel' });
   }
+
+  /**
+   * @channel / @everyone in a channel of at least the sidecar's
+   * broadcast_confirm_threshold members (default 20): ask first. False
+   * keeps the text in the composer.
+   */
+  function confirmBroadcast(conv, text) {
+    if (!conv || conv.type !== 'channel') return true;
+    const memberCount = memberList(state, conv).length;
+    const threshold = features.broadcastConfirmThreshold();
+    if (!needsBroadcastConfirm(text, { channel: true, memberCount, threshold })) return true;
+    const ask = typeof globalThis.confirm === 'function' ? globalThis.confirm : () => true;
+    return Boolean(ask(broadcastConfirmText(text, memberCount, features.title(conv))));
+  }
+
+  /** Signature of the user groups, for render caches (group highlights). */
+  const groupsSig = () => side().groups.list.map((g) => `${g.handle}:${(g.members || []).join(',')}`).join(';');
 
   // Outbound `+typing`: one notifier per composer, best effort (no toasts).
   const typingTimers = {
@@ -1265,10 +1362,14 @@ async function main() {
     onSend: (text) => {
       const conv = activeConversation(state);
       if (!conv) return false;
+      if (!confirmBroadcast(conv, text)) return false;
       return client.sendMessage(conv.name, text) > 0;
     },
     scheduleButton: $('composer-schedule'),
-    onSchedule: (text) => scheduleFrom(activeConversation(state), text),
+    onSchedule: (text) => {
+      const conv = activeConversation(state);
+      return confirmBroadcast(conv, text) ? scheduleFrom(conv, text) : false;
+    },
     onInput: (text) => {
       const conv = activeConversation(state);
       mainTyping.update(conv?.name || null, null, text);
@@ -1282,6 +1383,7 @@ async function main() {
         client,
         conversation: activeConversation(state),
         leave: () => leaveActive(),
+        notify: features,
       }),
     errorEl: $('composer-error'),
   });
@@ -1291,11 +1393,17 @@ async function main() {
     input: $('thread-input'),
     list: $('thread-mentions'),
     getCandidates: candidates,
-    onSend: (text) => features.replyInThread(text) > 0,
+    onSend: (text) => {
+      const t = side().thread;
+      const conv = t ? state.conversations.get(t.key) || null : null;
+      if (!confirmBroadcast(conv, text)) return false;
+      return features.replyInThread(text) > 0;
+    },
     scheduleButton: $('thread-schedule'),
     onSchedule: (text) => {
       const t = side().thread;
       const conv = t ? state.conversations.get(t.key) || null : null;
+      if (!confirmBroadcast(conv, text)) return false;
       return scheduleFrom(conv, text, t ? t.root : null);
     },
     onInput: (text) => {
@@ -1314,6 +1422,7 @@ async function main() {
         conversation: conv,
         replyTo: t ? t.root : null,
         leave: (c) => (c === activeConversation(state) ? leaveActive() : client.leave(c.name)),
+        notify: features,
       });
     },
     errorEl: $('thread-composer-error'),
@@ -1321,22 +1430,19 @@ async function main() {
   composerEmojiButton($('composer-emoji'), () => composer);
   composerEmojiButton($('thread-emoji'), () => threadComposer);
 
-  // Mentions: flag the tab title when hidden.
+  // DMs and mentions while hidden flag the tab title, by the same mute and
+  // do-not-disturb rule as desktop notifications (features side.tabAlert).
   client.subscribe((_s, ev) => {
-    if (ev.type === 'mention' && document.hidden) {
-      ui.unseenMention = true;
-      document.title = `● ${config.workspace}`;
-    }
+    if (ev.type !== 'change') return;
+    const title = features.tabAlert() ? `● ${config.workspace}` : config.workspace;
+    if (document.title !== title) document.title = title;
   });
   function conversationSeen() {
     return conversationOnScreen({ hidden: document.hidden, view: ui.view, narrow: NARROW.matches, convOpen: ui.convOpen });
   }
   document.addEventListener('visibilitychange', () => {
     features.setVisible(conversationSeen());
-    if (!document.hidden && ui.unseenMention) {
-      ui.unseenMention = false;
-      document.title = config.workspace;
-    }
+    if (!document.hidden) features.clearTabAlert();
   });
 
   // ---------------------------------------------------------------- rendering
@@ -1390,14 +1496,9 @@ async function main() {
     $('login-submit').disabled = busy;
   }
 
-  function unreadBadge(c) {
-    if (c.mentions > 0) {
-      return h('span', { class: 'count-badge mention', dataset: { testid: 'unread-mentions' }, title: `${c.mentions} mention${c.mentions === 1 ? '' : 's'}` }, String(c.mentions));
-    }
-    if (c.unread > 0) {
-      return h('span', { class: 'count-badge', dataset: { testid: 'unread-count' }, title: `${c.unread} unread` }, String(c.unread));
-    }
-    return null;
+  /** Sidebar flags for `c`, honoring its mute (core/notify-prefs.js). */
+  function sideFlags(c) {
+    return sidebarFlags(c, features.muteOf(c));
   }
 
   function renderSidebar() {
@@ -1408,7 +1509,8 @@ async function main() {
     clear(chanList);
     for (const c of chans) {
       const isPrivate = c.modes.has('i');
-      const unread = c.unread > 0 || c.mentions > 0;
+      const flags = sideFlags(c);
+      const unread = flags.unread;
       chanList.appendChild(
         h(
           'li',
@@ -1416,8 +1518,8 @@ async function main() {
           h(
             'button',
             {
-              class: `side-item${c.key === active ? ' active' : ''}${c.joined ? '' : ' dim'}${unread ? ' unread' : ''}`,
-              dataset: { testid: 'channel-item', channel: c.name, private: String(isPrivate), unread: String(unread) },
+              class: sideItemClass({ active: c.key === active, joined: c.joined, flags }),
+              dataset: { testid: 'channel-item', channel: c.name, private: String(isPrivate), unread: String(unread), muted: String(flags.dim) },
               'aria-current': c.key === active ? 'page' : null,
               onclick: () => selectConversation(c.name),
             },
@@ -1425,7 +1527,8 @@ async function main() {
             h('span', { class: 'name' }, c.name.replace(/^#/, '')),
             isPrivate ? h('span', { class: 'lock', dataset: { testid: 'channel-lock' }, title: 'Private' }, icon('lock', { size: 12 })) : null,
             draftPencil(c.key !== active && features.hasDraft(c)),
-            unreadBadge(c),
+            mutedGlyph(flags),
+            unreadBadge(c, flags),
           ),
         ),
       );
@@ -1440,7 +1543,8 @@ async function main() {
       }),
     ].sort((a, b) => a.sort.localeCompare(b.sort));
     for (const { conv: d, info } of rows) {
-      const unread = d.unread > 0 || d.mentions > 0;
+      const flags = sideFlags(d);
+      const unread = flags.unread;
       if (info) {
         dms.appendChild(
           h(
@@ -1449,8 +1553,8 @@ async function main() {
             h(
               'button',
               {
-                class: `side-item group-dm${d.key === active ? ' active' : ''}${d.joined ? '' : ' dim'}${unread ? ' unread' : ''}`,
-                dataset: { testid: 'group-dm-item', conv: d.key, unread: String(unread) },
+                class: sideItemClass({ base: 'side-item group-dm', active: d.key === active, joined: d.joined, flags }),
+                dataset: { testid: 'group-dm-item', conv: d.key, unread: String(unread), muted: String(flags.dim) },
                 'aria-current': d.key === active ? 'page' : null,
                 title: info.named ? `${info.label}: ${info.people.join(', ')}` : info.label,
                 onclick: () => selectConversation(d.name),
@@ -1458,7 +1562,8 @@ async function main() {
               h('span', { class: 'group-count', dataset: { testid: 'group-dm-count' }, 'aria-label': `${info.count} people` }, String(info.count)),
               h('span', { class: 'name', dataset: { testid: 'group-dm-label' } }, info.label),
               draftPencil(d.key !== active && features.hasDraft(d)),
-              unreadBadge(d),
+              mutedGlyph(flags),
+              unreadBadge(d, flags),
             ),
           ),
         );
@@ -1472,15 +1577,16 @@ async function main() {
           h(
             'button',
             {
-              class: `side-item${d.key === active ? ' active' : ''}${unread ? ' unread' : ''}`,
-              dataset: { testid: 'dm-item', nick: d.name, away: String(away), unread: String(unread) },
+              class: sideItemClass({ active: d.key === active, flags }),
+              dataset: { testid: 'dm-item', nick: d.name, away: String(away), unread: String(unread), muted: String(flags.dim) },
               'aria-current': d.key === active ? 'page' : null,
               onclick: () => selectConversation(d.name),
             },
             h('span', { class: presenceClass(d.name), dataset: { testid: 'dm-presence' }, 'aria-label': userOffline(state, d.name) ? 'offline' : away ? 'away' : 'active' }),
             h('span', { class: 'name' }, d.name),
             draftPencil(d.key !== active && features.hasDraft(d)),
-            unreadBadge(d),
+            mutedGlyph(flags),
+            unreadBadge(d, flags),
           ),
         ),
       );
@@ -1548,6 +1654,10 @@ async function main() {
     setText($('invite-button'), group ? 'Add people' : 'Invite');
     $('rename-button').hidden = !(group && conv.joined && features.enabled);
     $('leave-channel').hidden = !conv;
+    const mute = conv ? features.muteOf(conv) : null;
+    $('mute-button').hidden = !(conv && features.enabled);
+    setText($('mute-button'), mute?.muted ? 'Unmute' : 'Mute');
+    $('mute-button').setAttribute('aria-pressed', String(Boolean(mute?.muted)));
     setText($('leave-channel'), isChan ? 'Leave' : 'Close');
     $('member-count').hidden = !conv;
     $('header-more').hidden = !conv;
@@ -1716,7 +1826,7 @@ async function main() {
     const sig = [
       conv.key, conv.log.rev, state.self.nick, conv.log.loadingOlder, canOlder, hl?.seq, editingId,
       JSON.stringify(conv.divider), side().blobRev, features.threadsOn(), ctx?.anchor, ui.toolsFor, side().status,
-      client.isReady(), features.title(conv), customEmoji?.rev,
+      client.isReady(), features.title(conv), customEmoji?.rev, groupsSig(), state.self.account,
     ].join('|');
     if (sig === ui.renderedSig) return;
     const same = ui.renderedKey === conv.key;
@@ -1733,6 +1843,8 @@ async function main() {
     renderMessages(list, items, {
       selfNick: state.self.nick,
       selfAccount: state.self.account,
+      isChannel: conv.type === 'channel',
+      groups: features.groupIndex(),
       now: Date.now(),
       top: historyTop(conv),
       dividerId,
@@ -1804,7 +1916,7 @@ async function main() {
     const editingId = editorFor(conv, 'thread');
     const sig = [
       t.root, conv.log.rev, t.loading, t.error, hl?.seq, editingId, side().blobRev, ui.toolsFor, state.self.nick,
-      client.isReady(), side().status, customEmoji?.rev,
+      client.isReady(), side().status, customEmoji?.rev, groupsSig(), state.self.account,
     ].join('|');
     threadComposer.setEnabled(client.isReady() && Boolean(root) && !root.deleted);
     threadComposer.setScheduleAvailable(Boolean(root) && !root.deleted && scheduleOn());
@@ -1821,6 +1933,8 @@ async function main() {
     renderMessages(tlist, items, {
       selfNick: state.self.nick,
       selfAccount: state.self.account,
+      isChannel: conv.type === 'channel',
+      groups: features.groupIndex(),
       now: Date.now(),
       top,
       highlightMsgid: hl?.msgid || null,
@@ -2146,6 +2260,7 @@ async function main() {
     renderRail();
     renderSidebar();
     renderPushControl();
+    renderDnd();
     renderView();
     renderHeader(conv);
     const threadShown = renderThread(conv);

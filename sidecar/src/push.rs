@@ -13,9 +13,10 @@
 //!   `aes128gcm` (RFC 8291) and signed with VAPID (RFC 8292). A 404 or 410
 //!   from the push service deletes the subscription.
 //! - Message text goes in the payload only with `push_preview = true`.
-//!
-//! Mute and do-not-disturb are not in this tree yet; [`suppressed`] is the
-//! seam where they plug in.
+//! - [`suppressed`] holds a push back when the recipient muted the
+//!   conversation (unless the mute keeps mentions and this one is a
+//!   mention, broadcast, or `@here`), is in do-not-disturb or quiet hours,
+//!   or set `desktop_mode = "none"` (the `prefs` module).
 
 use std::fs::{OpenOptions, Permissions};
 use std::io::Write;
@@ -713,11 +714,34 @@ pub fn clear_outbox(conn: &Connection) -> Result<()> {
 
 // ---------------------------------------------------------------- ingest
 
-/// Whether `account` muted `conv` or is in do-not-disturb. Mute and DND
-/// (#9042) are not in this tree yet, so nothing is suppressed; when they
-/// land, their check goes here and every push honors it.
-fn suppressed(_conn: &Connection, _account: &str, _conv: &Conv) -> Result<bool> {
-    Ok(false)
+/// Whether a push to `account` for a message in `conv` is held back, now.
+/// `mention` is true when the account has a mention-like Activity item
+/// (`mention`, `broadcast`, `here`) for the message.
+pub fn suppressed(conn: &Connection, account: &str, conv: &Conv, mention: bool) -> Result<bool> {
+    suppressed_at(conn, account, conv, mention, now_ms())
+}
+
+/// [`suppressed`] at `now` (milliseconds since the epoch).
+///
+/// - Do-not-disturb (`dnd_until` in the future), quiet hours, and
+///   `desktop_mode = "none"` hold back everything, mentions included.
+/// - A mute holds back everything in that conversation, unless it was set
+///   with `mute_mentions = true` and this is a mention.
+pub fn suppressed_at(
+    conn: &Connection,
+    account: &str,
+    conv: &Conv,
+    mention: bool,
+    now: i64,
+) -> Result<bool> {
+    let prefs = crate::prefs::get_prefs(conn, account)?;
+    if prefs.paused(now) || prefs.desktop_mode == "none" {
+        return Ok(true);
+    }
+    Ok(match crate::prefs::mute_state(conn, account, &conv.key())? {
+        None => false,
+        Some(mentions_pass) => !(mentions_pass && mention),
+    })
 }
 
 /// Ingest: queue pushes for a new PRIVMSG `msgid` by `actor` in `conv`, after
@@ -737,30 +761,33 @@ pub fn on_message(conn: &Connection, conv: &Conv, msgid: &str, actor: &str, ts: 
         return Ok(());
     }
     let actor_key = actor.to_ascii_lowercase();
-    let mut targets: Vec<(String, &str)> = Vec::new();
-    if let Conv::Dm(a, b) = conv {
-        let other = if *a == actor_key { b } else { a };
-        if *other != actor_key {
-            targets.push((other.clone(), KIND_DM));
-        }
-    }
     let mut stmt = conn.prepare(
         "SELECT DISTINCT account FROM activity
           WHERE msgid = ?1 AND is_read = 0 AND kind NOT IN ('reply', 'reaction')
           ORDER BY id",
     )?;
-    let mentioned = stmt
+    let mentioned: Vec<String> = stmt
         .query_map(params![msgid], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
+    // (account, push kind, has a mention-like Activity item)
+    let mut targets: Vec<(String, &str, bool)> = Vec::new();
+    if let Conv::Dm(a, b) = conv {
+        let other = if *a == actor_key { b } else { a };
+        if *other != actor_key {
+            targets.push((other.clone(), KIND_DM, mentioned.contains(other)));
+        }
+    }
     for name in mentioned {
-        let name = name.to_ascii_lowercase();
-        if name != actor_key && !targets.iter().any(|(t, _)| *t == name) {
-            targets.push((name, KIND_MENTION));
+        if name != actor_key && !targets.iter().any(|(t, _, _)| *t == name) {
+            targets.push((name, KIND_MENTION, true));
         }
     }
     let conv_key = conv.key();
-    for (account, kind) in targets {
-        if suppressed(conn, &account, conv)? {
+    for (account, kind, mention) in targets {
+        if suppressed(conn, &account, conv, mention)? {
             continue;
         }
         conn.execute(
@@ -1570,6 +1597,133 @@ mod tests {
                 q(&a1, KIND_MENTION, "m2"),
                 q(&a2, KIND_MENTION, "m2"),
                 q(&b1, KIND_DM, "m8"),
+            ]
+        );
+    }
+
+    #[test]
+    fn broadcasts_and_here_queue_like_mentions() {
+        let fx = Fx::new();
+        for (i, who) in ["alice", "bob", "carol"].iter().enumerate() {
+            fx.feed(rec(&format!("j{i}"), "JOIN", who, "#lab", "", json!({})));
+        }
+        let a1 = sub(&fx, "alice", 1);
+        let b1 = sub(&fx, "bob", 1);
+        // carol is subscribed but not in #side.
+        let c1 = sub(&fx, "carol", 1);
+        fx.feed(rec("j9", "JOIN", "bob", "#side", "", json!({})));
+        fx.feed(fresh(rec("m1", "PRIVMSG", "bob", "#lab", "@channel deploy", json!({}))));
+        fx.feed(fresh(rec("m2", "PRIVMSG", "alice", "#lab", "@here standup", json!({}))));
+        fx.feed(fresh(rec("m3", "PRIVMSG", "bob", "#side", "@everyone hi", json!({}))));
+        // A NOTICE never broadcasts.
+        fx.feed(fresh(rec("m4", "NOTICE", "bob", "#lab", "@channel", json!({}))));
+        assert_eq!(
+            queued(&fx),
+            [
+                q(&a1, KIND_MENTION, "m1"),
+                q(&c1, KIND_MENTION, "m1"),
+                q(&b1, KIND_MENTION, "m2"),
+                q(&c1, KIND_MENTION, "m2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn suppressed_honors_mutes_and_dnd() {
+        use crate::prefs::{put_prefs, set_mute, Prefs};
+        let fx = Fx::new();
+        let conn = fx.state.db.lock().unwrap();
+        let now = parse_ts("2026-12-29T12:00:00Z").unwrap();
+        let lab = Conv::channel("#lab");
+        let dm = Conv::dm("alice", "bob");
+        let s = |who: &str, conv: &Conv, mention: bool, at: i64| {
+            suppressed_at(&conn, who, conv, mention, at).unwrap()
+        };
+        assert!(!s("alice", &lab, false, now));
+        assert!(!s("alice", &lab, true, now));
+
+        // A plain mute holds back everything in that conversation only.
+        set_mute(&conn, "alice", &lab, false).unwrap();
+        assert!(s("alice", &lab, false, now));
+        assert!(s("alice", &lab, true, now), "mentions too by default");
+        assert!(!s("alice", &dm, false, now));
+        assert!(!s("bob", &lab, true, now), "bob is unaffected");
+        // mute_mentions lets mention-like kinds through.
+        set_mute(&conn, "alice", &lab, true).unwrap();
+        assert!(s("alice", &lab, false, now));
+        assert!(!s("alice", &lab, true, now));
+
+        // Do-not-disturb holds back everything while it lasts, mentions included.
+        let mut p = Prefs {
+            dnd_until: Some(clock::format_ts(now + 60_000)),
+            ..Prefs::default()
+        };
+        put_prefs(&conn, "Alice", &p).unwrap();
+        assert!(s("alice", &dm, true, now));
+        assert!(s("alice", &dm, false, now));
+        assert!(!s("alice", &dm, true, now + 60_000), "over at dnd_until");
+        assert!(!s("bob", &dm, true, now));
+        // Quiet hours 11:00..13:00 UTC.
+        p.dnd_until = None;
+        p.quiet_start = Some("11:00".into());
+        p.quiet_end = Some("13:00".into());
+        put_prefs(&conn, "alice", &p).unwrap();
+        assert!(s("alice", &dm, true, now));
+        assert!(!s("alice", &dm, true, now + 2 * 3_600_000));
+        // desktop_mode = none.
+        let p = Prefs {
+            desktop_mode: "none".into(),
+            ..Prefs::default()
+        };
+        put_prefs(&conn, "alice", &p).unwrap();
+        assert!(s("alice", &dm, true, now));
+    }
+
+    #[test]
+    fn mutes_and_dnd_hold_back_queued_pushes() {
+        let fx = Fx::new();
+        for (i, who) in ["alice", "bob", "carol"].iter().enumerate() {
+            fx.feed(rec(&format!("j{i}"), "JOIN", who, "#lab", "", json!({})));
+        }
+        let a1 = sub(&fx, "alice", 1);
+        let c1 = sub(&fx, "carol", 1);
+        {
+            let conn = fx.state.db.lock().unwrap();
+            crate::prefs::set_mute(&conn, "alice", &Conv::channel("#lab"), false).unwrap();
+        }
+        // Muted: neither a mention nor a broadcast reaches alice; carol still gets both.
+        fx.feed(fresh(rec("m1", "PRIVMSG", "bob", "#lab", "@alice @carol look", json!({}))));
+        fx.feed(fresh(rec("m2", "PRIVMSG", "bob", "#lab", "@here standup", json!({}))));
+        // A DM is another conversation: it still pushes.
+        fx.feed(fresh(rec("m3", "PRIVMSG", "bob", "alice", "psst", json!({}))));
+        {
+            let conn = fx.state.db.lock().unwrap();
+            crate::prefs::set_mute(&conn, "alice", &Conv::channel("#lab"), true).unwrap();
+        }
+        // mute_mentions: mentions and broadcasts get through.
+        fx.feed(fresh(rec("m4", "PRIVMSG", "bob", "#lab", "@alice again", json!({}))));
+        fx.feed(fresh(rec("m5", "PRIVMSG", "bob", "#lab", "@channel deploy", json!({}))));
+        {
+            let conn = fx.state.db.lock().unwrap();
+            let p = crate::prefs::Prefs {
+                dnd_until: Some(clock::format_ts(now_ms() + 3_600_000)),
+                ..Default::default()
+            };
+            crate::prefs::put_prefs(&conn, "alice", &p).unwrap();
+        }
+        // Do-not-disturb: nothing for alice, not even a DM.
+        fx.feed(fresh(rec("m6", "PRIVMSG", "bob", "alice", "urgent?", json!({}))));
+        fx.feed(fresh(rec("m7", "PRIVMSG", "bob", "#lab", "@alice @carol hello", json!({}))));
+        assert_eq!(
+            queued(&fx),
+            [
+                q(&c1, KIND_MENTION, "m1"),
+                q(&c1, KIND_MENTION, "m2"),
+                q(&a1, KIND_DM, "m3"),
+                q(&a1, KIND_MENTION, "m4"),
+                q(&a1, KIND_MENTION, "m5"),
+                q(&c1, KIND_MENTION, "m5"),
+                q(&c1, KIND_MENTION, "m7"),
             ]
         );
     }

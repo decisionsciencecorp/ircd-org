@@ -227,7 +227,17 @@ fn apply_message(
             ts: &rec.ts,
             read: false,
         };
-        activity::on_message(conn, &event, seq, &rec.text, reply_to.as_deref())?;
+        // Broadcast words (`@channel`, `@everyone`, `@here`) count in a
+        // channel PRIVMSG only; a NOTICE never pages a whole channel.
+        let broadcasts = command == "PRIVMSG";
+        activity::on_message(
+            conn,
+            &event,
+            seq,
+            &rec.text,
+            reply_to.as_deref(),
+            broadcasts,
+        )?;
         if command == "PRIVMSG" {
             push::on_message(conn, &conv, &rec.msgid, sender, &rec.ts)?;
         }

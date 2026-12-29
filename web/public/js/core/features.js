@@ -1,7 +1,8 @@
 // Sidecar-backed features layered on the IRC controller: DM history,
 // threads, reactions, unread state, Activity, search, files, edits and
 // deletes, pins, saves, Web Push, group DMs, and composer drafts with the
-// Drafts & sent view.
+// Drafts & sent view, and per-conversation mute and do-not-disturb
+// (core/notify-prefs.js; GET /v1/mutes and /v1/preferences/notifications).
 //
 // Drafts (core/drafts.js) are written to Web Storage at once, per account,
 // and sent to the sidecar (PUT/DELETE /v1/drafts) after DRAFT_SYNC_MS of
@@ -17,9 +18,19 @@
 // client.apply(action). With no API configured (config.apiEnabled false) or
 // with the sidecar down, every feature degrades to the plain shell.
 //
+// Desktop notifications (opt-in): a DM or mention that arrives while the tab
+// is hidden, passes mute and do-not-disturb (notify-prefs.js alertFor), and
+// finds notification permission granted shows a browser Notification, unless
+// Web Push is on (the service worker shows that one). Permission is only
+// asked by enableNotifications(), from the user's click; never on load.
+// The same rule sets side.tabAlert (the tab-title dot).
+//
 // Injected: client, api, timers {setTimeout, clearTimeout}, now(), location,
 // isVisible(), createObjectURL/revokeObjectURL, push (core/push.js, or
-// null for no Web Push), and storage (Web Storage for drafts, or null). No DOM.
+// null for no Web Push), storage (Web Storage for drafts, or null),
+// Notification (the browser constructor, or null), isHidden() (the tab is
+// hidden), focusWindow(), and onNotificationOpen(target, opened) (after a
+// notification click opened its conversation). No DOM.
 
 import { errorText, INGEST_RETRY_MS } from './api.js';
 import { casefold, isChannelName } from './irc.js';
@@ -39,6 +50,8 @@ import { activeConversation, getConversation } from './state.js';
 import { byteLength, createDraftStore, DRAFT_SYNC_MS, draftKey, MAX_DRAFT_BYTES } from './drafts.js';
 import { createBlobCache, fileMessageUrl, uploadName } from './files.js';
 import { isSearchable } from './search.js';
+import { DEFAULT_BROADCAST_CONFIRM, groupIndex, isGroupHandle } from './text.js';
+import { alertFor, alertPreview, dndActive as prefsDndActive, dndPresetBody, muteOf, quietTzStale, tzOffset } from './notify-prefs.js';
 
 export const UNREAD_POLL_MS = 30_000;
 export const RECONCILE_MS = 15_000;
@@ -70,6 +83,10 @@ export function createFeatures({
   logger = null,
   push = null,
   storage = null,
+  Notification: Notif = globalThis.Notification || null,
+  isHidden = () => false,
+  focusWindow = () => {},
+  onNotificationOpen = null,
 }) {
   const state = client.state;
   const config = client.config;
@@ -244,6 +261,7 @@ export function createFeatures({
     publishDrafts();
     mutate((s) => {
       s.side.people = (people?.people || []).slice();
+      s.side.notify.dndActive = Boolean(people?.dnd_active);
       s.side.members = new Set((channels?.channels || []).map(casefold));
     });
     storeGroupDms(gdms);
@@ -261,6 +279,110 @@ export function createFeatures({
     client.refreshPresence();
     await refreshUnread(gen);
     await refreshActivityCount(gen);
+    await refreshGroups(gen);
+    await refreshNotify(gen);
+  }
+
+  // ---------------------------------------------------------------- mute and do-not-disturb
+
+  /**
+   * GET /v1/mutes and /v1/preferences/notifications. Best effort: an older
+   * sidecar without them (404) or a failure keeps what we have. Quiet hours
+   * saved in another UTC offset (a DST switch) are re-sent in the current one.
+   */
+  async function refreshNotify(gen = session) {
+    let mutes = null;
+    let prefs = null;
+    try {
+      [mutes, prefs] = await Promise.all([api.mutes(), api.notificationPrefs()]);
+    } catch (e) {
+      if (!(e && e.status === 404)) log('api notify prefs failed', e && e.status);
+      return;
+    }
+    if (gen !== session) return;
+    mutate((s) => {
+      s.side.mutes = new Map();
+      for (const m of mutes?.mutes || []) {
+        const p = parseConvLabel(m?.conv);
+        if (p) s.side.mutes.set(p.key, { muteMentions: Boolean(m.mute_mentions) });
+      }
+      storePrefs(s, prefs);
+    });
+    if (prefs && quietTzStale(prefs, now())) {
+      try {
+        const fresh = await api.putNotificationPrefs({ quiet_tz: tzOffset(now()) });
+        if (gen === session) mutate((s) => storePrefs(s, fresh));
+      } catch (e) {
+        log('api quiet_tz update failed', e && e.status);
+      }
+    }
+  }
+
+  function storePrefs(s, prefs) {
+    if (!prefs) return;
+    s.side.notify = { prefs, dndActive: Boolean(prefs.dnd_active), loaded: true };
+  }
+
+  async function setMuteState(conv, next) {
+    if (!conv || !needApi()) return false;
+    const key = conv.key;
+    const before = state.side.mutes.get(key) || null;
+    const apply = (v) => mutate((s) => {
+      if (v) s.side.mutes.set(key, v);
+      else s.side.mutes.delete(key);
+    });
+    apply(next);
+    try {
+      if (next) await api.mute(convLabel(conv), next.muteMentions);
+      else await api.unmute(convLabel(conv));
+      return true;
+    } catch (e) {
+      apply(before);
+      client.toast(errorText(e));
+      handleError(e, next ? 'mute' : 'unmute');
+      return false;
+    }
+  }
+
+  async function putPrefs(fields) {
+    if (!needApi()) return false;
+    const gen = session;
+    try {
+      const prefs = await api.putNotificationPrefs(fields);
+      if (gen === session) mutate((s) => storePrefs(s, prefs));
+      return true;
+    } catch (e) {
+      client.toast(errorText(e));
+      handleError(e, 'notification prefs');
+      return false;
+    }
+  }
+
+  // ---------------------------------------------------------------- user groups
+
+  /**
+   * GET /v1/groups into state.side.groups. Best effort: a sidecar without
+   * groups (404) or a failure keeps the defaults (no groups, threshold 20).
+   */
+  async function refreshGroups(gen = session) {
+    let data = null;
+    try {
+      data = await api.groups();
+    } catch (e) {
+      if (!(e && e.status === 404)) log('api groups failed', e && e.status);
+    }
+    if (gen !== session) return;
+    const list = (data?.groups || []).filter((g) => g && isGroupHandle(g.handle));
+    const threshold = Number(data?.broadcast_confirm_threshold);
+    mutate((s) => {
+      s.side.groups = {
+        list,
+        index: groupIndex(list),
+        canManage: Boolean(data?.can_manage),
+        confirmThreshold: Number.isFinite(threshold) && threshold >= 0 ? threshold : DEFAULT_BROADCAST_CONFIRM,
+        loaded: true,
+      };
+    });
   }
 
   function schedulePoll() {
@@ -667,6 +789,92 @@ export function createFeatures({
     }
     if (notify) bumpActivity();
     if (msg.fileId && !msg.file && ok()) resolveFile(conv, msg);
+    alertIncoming(conv, msg, Boolean(ev.mention));
+  }
+
+  // ---------------------------------------------------------------- desktop notifications
+
+  /** 'unsupported' | 'prompt' | 'granted' | 'denied' for browser notifications. */
+  function notifyPermission() {
+    if (!Notif || typeof Notif.requestPermission !== 'function') return 'unsupported';
+    const p = Notif.permission;
+    return p === 'granted' || p === 'denied' ? p : 'prompt';
+  }
+
+  /** Ask for permission. Only ever called from enableNotifications() (a click). */
+  function requestPermission() {
+    return new Promise((resolve) => {
+      try {
+        // Older Safari takes a callback; the rest return a promise.
+        const r = Notif.requestPermission(resolve);
+        if (r && typeof r.then === 'function') r.then(resolve, () => resolve('error'));
+      } catch {
+        resolve('error');
+      }
+    }).then((perm) => {
+      const status = perm === 'error' ? 'error' : notifyPermission();
+      mutate((s) => {
+        s.side.notifyPerm = status;
+      });
+      return status;
+    });
+  }
+
+  /** A new message from someone else: tab-title dot and desktop notification. */
+  function alertIncoming(conv, msg, mention) {
+    if (msg.kind === 'notice' || isAuthor(msg, self())) return;
+    const dm = conv.type === 'dm';
+    if (!alertFor({ dm, mention, mute: muteOf(state.side.mutes, conv), dnd: features.dndActive() })) return;
+    if (!isHidden()) return;
+    if (!state.side.tabAlert) {
+      mutate((s) => {
+        s.side.tabAlert = true;
+      });
+    }
+    showNotification(conv, msg, dm);
+  }
+
+  function showNotification(conv, msg, dm) {
+    if (notifyPermission() !== 'granted') return;
+    if (state.side.push === 'on') return; // Web Push shows it (sw.js); never two
+    if (state.side.notify.prefs?.desktop_mode === 'none') return;
+    const label = convLabel(conv);
+    const from = msg.author || 'Someone';
+    const title = dm ? from : `${from} in ${features.title(conv)}`;
+    const text = alertPreview(msg.text);
+    const body = msg.kind === 'action' ? `* ${from} ${text}` : text || (dm ? 'Sent you a message' : 'Mentioned you');
+    const target = { conv: label, msgid: msg.msgid || null, root: msg.replyTo || null };
+    let n;
+    try {
+      // Same tag as a Web Push for the conversation: a newer one replaces it.
+      n = new Notif(title, { body, tag: `conv:${label}`, icon: '/icons/icon-192.png', data: target });
+    } catch (e) {
+      // Android Chrome allows only service worker notifications.
+      log('notification failed', e && e.message);
+      return;
+    }
+    n.onclick = (e) => {
+      if (e && typeof e.preventDefault === 'function') e.preventDefault();
+      try {
+        n.close();
+      } catch {
+        // already gone
+      }
+      openNotification(target);
+    };
+  }
+
+  /** A notification was clicked: focus the tab, open its conversation (and thread). */
+  function openNotification(target) {
+    focusWindow();
+    const opened = features.openConversation(target.conv);
+    if (opened && target.root) {
+      const p = parseConvLabel(target.conv);
+      const conv = p ? getConversation(state, p.name) : null;
+      if (conv) features.openThread(conv.name, target.root);
+    }
+    if (onNotificationOpen) onNotificationOpen(target, opened);
+    return opened;
   }
 
   function onReacted(ev) {
@@ -1076,6 +1284,42 @@ export function createFeatures({
       return syncPush(session, { prompt: true });
     },
 
+    // ---- desktop notifications
+    /** 'unsupported' | 'prompt' | 'granted' | 'denied' (browser notification permission). */
+    notifyPermission,
+
+    /**
+     * "Enable notifications" was clicked: the only place permission is asked.
+     * With Web Push available this subscribes too (push states); otherwise
+     * it resolves the permission ('granted', 'denied', 'prompt', 'error').
+     */
+    enableNotifications() {
+      if (push && ok() && (typeof push.supported !== 'function' || push.supported())) {
+        return features.enablePush().then((status) => {
+          mutate((s) => {
+            s.side.notifyPerm = notifyPermission();
+          });
+          return status;
+        });
+      }
+      if (notifyPermission() !== 'prompt') return Promise.resolve(notifyPermission());
+      return requestPermission();
+    },
+
+    /** A DM or mention arrived while the tab was hidden (tab-title dot). */
+    tabAlert: () => Boolean(state.side.tabAlert),
+
+    /** The tab is visible again: drop the tab-title dot. */
+    clearTabAlert() {
+      if (!state.side.tabAlert) return;
+      mutate((s) => {
+        s.side.tabAlert = false;
+      });
+    },
+
+    /** Open a notification target {conv, root?}: focus, conversation, thread. */
+    openNotification,
+
     /** The browser replaced the subscription (service worker message): register again. */
     resyncPush() {
       if (!push || !ok()) return Promise.resolve(null);
@@ -1119,6 +1363,39 @@ export function createFeatures({
         }
       }
     },
+
+    // ---- user groups and broadcasts
+    /** Re-read GET /v1/groups (after a change elsewhere). */
+    refreshGroups: () => (enabled && ok() ? refreshGroups() : Promise.resolve()),
+    /** User groups for autocomplete: [{handle, description, members}]. */
+    groups: () => state.side.groups.list,
+    /** groupIndex() map for highlighting group mentions. */
+    groupIndex: () => state.side.groups.index,
+    /** Member count at which @channel / @everyone asks first (0 = never). */
+    broadcastConfirmThreshold: () => state.side.groups.confirmThreshold,
+
+    // ---- mute and do-not-disturb
+    /** {muted, muteMentions} for a conversation object. */
+    muteOf: (conv) => muteOf(state.side.mutes, conv),
+    /** Mute a conversation; with `muteMentions`, mentions still notify. */
+    mute: (conv, { muteMentions = false } = {}) => setMuteState(conv, { muteMentions: Boolean(muteMentions) }),
+    unmute: (conv) => setMuteState(conv, null),
+    /** The stored notification preferences, or null before they load. */
+    notificationPrefs: () => state.side.notify.prefs,
+    /** Do-not-disturb or quiet hours right now (the crescent). */
+    dndActive() {
+      const prefs = state.side.notify.prefs;
+      return prefs ? prefsDndActive(prefs, now()) : Boolean(state.side.notify.dndActive);
+    },
+    /** Apply a DND preset from DND_PRESETS (`30m`, `1h`, `2h`, `tomorrow`, `quiet`). */
+    pauseNotifications(id) {
+      const body = dndPresetBody(id, now());
+      return body ? putPrefs(body) : Promise.resolve(false);
+    },
+    /** End do-not-disturb (quiet hours stay). */
+    resumeNotifications: () => putPrefs({ dnd_until: null }),
+    /** Turn quiet hours off. */
+    clearQuietHours: () => putPrefs({ quiet_start: null, quiet_end: null, quiet_tz: null }),
 
     isOk: ok,
     isPerson,

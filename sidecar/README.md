@@ -36,9 +36,10 @@ lines and records with an unknown `v` are skipped.
 
 During ingest the sidecar also keeps read markers (a sender's own message
 marks the conversation read up to it), fills the activity feed (mentions,
-thread replies, reactions), keeps an FTS5 search index in step with
+user-group mentions, `@channel` / `@everyone` broadcasts, `@here`, thread
+replies, reactions), keeps an FTS5 search index in step with
 edits and deletes, and (with `[push]`) queues Web Push notifications for new
-DMs and mentions.
+DMs, mentions, and broadcasts.
 
 dsc-ircd still serves live channel scrollback (`CHATHISTORY`). The sidecar
 also serves pages of any conversation the caller can see, channel **tags**
@@ -171,6 +172,14 @@ GET    /v1/group-dms
 POST   /v1/group-dms                    {"members":[2-8 others],"display_name"?}
 GET    /v1/group-dms/{conv}
 PATCH  /v1/group-dms/{conv}             {"display_name": "..." | "" | null}
+GET    /v1/groups
+PUT    /v1/groups/{handle}              {"members":[...],"description"?}  (group_admins)
+DELETE /v1/groups/{handle}              (group_admins; not config groups)
+GET    /v1/mutes
+PUT    /v1/mutes/{conv}                 {"mute_mentions"?}
+DELETE /v1/mutes/{conv}
+GET    /v1/preferences/notifications
+PUT    /v1/preferences/notifications    {"dnd_until"?,"quiet_start"?,"quiet_end"?,"quiet_tz"?,"desktop_mode"?}
 ```
 
 `conv` is `#channel` or `@peer` (the caller's DM with `peer`).

@@ -16,8 +16,7 @@ Checks:
      reaction; Bob sees both after a reload (the client loads the list
      once at sign-in).
   4. Alice runs `/topic` and `/away` via the slash palette. `/bogus`
-     errors and does not post. `/mute` `/dnd` `/status` error as not yet
-     available.
+     errors and does not post. `/status` errors as not yet available.
   5. Desktop ~1280 + mobile ~390 screenshots.
 
 Prints "[e2e] PASS" and exits 0 on success. Needs Playwright Chromium.
@@ -284,7 +283,7 @@ def run_flow(pw, args, stack):
             raise AssertionError("/bogus leaked into the channel as a message")
         box.fill("")
 
-        for stub in ("/mute", "/dnd", "/status lunch"):
+        for stub in ("/status lunch",):
             box.fill(stub)
             box.press("Enter")
             expect(tid(a, "composer-error")).to_contain_text("not available yet")

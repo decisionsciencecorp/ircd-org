@@ -55,6 +55,9 @@ export function createSide() {
     people: null, // configured account names, once loaded
     members: new Set(), // channel keys the sidecar confirmed membership of
     groupDms: new Map(), // '#gdm-…' key -> group DM object from GET /v1/group-dms
+    // GET /v1/groups: user groups for @handle mentions, and the @channel /
+    // @everyone confirm threshold. `index` is core/text.js groupIndex(list).
+    groups: { list: [], index: new Map(), canManage: false, confirmThreshold: 20, loaded: false },
     activityUnread: 0,
     activity: list(),
     saves: list(),
@@ -68,6 +71,16 @@ export function createSide() {
     highlight: null, // {key, msgid, where: 'main'|'thread', seq}
     uploads: [], // {id, key, name, size, status: 'uploading'|'error', error}
     blobRev: 0,
+    // Mutes (GET /v1/mutes and the `muted` flags of GET /v1/unread):
+    // conversation key -> {muteMentions}. See core/notify-prefs.js.
+    mutes: new Map(),
+    // GET /v1/preferences/notifications; `dndActive` is from GET /v1/people.
+    notify: { prefs: null, dndActive: false, loaded: false },
+    // A DM or mention arrived while the tab was hidden (and passed mute and
+    // do-not-disturb): the tab title shows a dot until the tab is seen.
+    tabAlert: false,
+    // Browser notification permission after the last explicit request.
+    notifyPerm: null,
   };
 }
 
@@ -553,6 +566,10 @@ export function reduce(state, action) {
         const p = parseConvLabel(e.conv);
         if (!p) continue;
         let conv = state.conversations.get(p.key);
+        if (typeof e.muted === 'boolean' && state.side?.mutes) {
+          if (e.muted) state.side.mutes.set(p.key, { muteMentions: Boolean(e.mute_mentions) });
+          else state.side.mutes.delete(p.key);
+        }
         if (!conv && p.type === 'dm' && e.unread > 0 && a.createDms) {
           conv = ensureConversation(state, p.name, 'dm');
           ensureUser(state, p.name);

@@ -84,6 +84,26 @@ session_ttl_secs = 3600
 # Largest accepted upload, in bytes. Default 20 MiB.
 max_upload_bytes = 20971520
 
+# Accounts that may create, change, and delete user groups over the API
+# (PUT/DELETE /v1/groups/{handle}). The event log does not carry channel
+# modes, so IRC channel operators are not admins here. Empty: groups come
+# only from [[groups]] below.
+# group_admins = ["alice"]
+
+# The web client asks "notify N people?" before sending @channel or
+# @everyone to a channel with at least this many members. 0 turns it off.
+# broadcast_confirm_threshold = 20
+
+# User groups (optional, repeatable). "@oncall" in a message notifies each
+# member who can see the conversation. Handles use A-Z a-z 0-9 _ - (1-32)
+# and may not be channel, everyone, or here. Config groups are read-only
+# over the API. Like [push], array tables must come after the plain keys.
+#
+# [[groups]]
+# handle = "oncall"
+# members = ["alice", "bob"]
+# description = "Pager rota"
+
 # Web Push (optional). Without this section push is off and the
 # /v1/push routes answer 404. Keep this table last: TOML keys after it
 # would belong to it.

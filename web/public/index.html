@@ -108,6 +108,7 @@
               <span id="self-presence" class="presence" data-testid="self-presence"></span>
               <span id="self-user" class="me-name" data-testid="self-user"></span>
               <span id="self-status" class="me-status" data-testid="self-status"></span>
+              <span id="self-dnd" class="self-dnd" data-testid="self-dnd" title="Notifications paused" aria-label="Notifications paused" role="img" data-icon="moon" data-icon-size="14" hidden></span>
             </button>
             <div id="user-menu" class="menu" data-testid="user-menu" hidden>
               <form id="away-form" class="away-form" data-testid="away-form">
@@ -115,6 +116,13 @@
                 <input id="away-message" data-testid="away-message" placeholder="Away message (optional)" maxlength="200">
                 <button id="away-toggle" type="submit" class="btn" data-testid="away-toggle">Set yourself away</button>
               </form>
+              <section id="dnd-section" class="dnd-section" data-testid="dnd-section" aria-labelledby="dnd-title" hidden>
+                <h3 id="dnd-title" class="dnd-title">Pause notifications</h3>
+                <p id="dnd-status" class="dnd-status" data-testid="dnd-status" hidden></p>
+                <div id="dnd-presets" class="dnd-presets" data-testid="dnd-presets"></div>
+                <button id="dnd-resume" type="button" class="btn btn-quiet" data-testid="dnd-resume" hidden>Resume notifications</button>
+                <button id="quiet-off" type="button" class="btn btn-quiet" data-testid="quiet-off" hidden>Turn off quiet hours</button>
+              </section>
               <button id="sign-out" class="btn btn-quiet" data-testid="sign-out">Sign out</button>
             </div>
           </footer>
@@ -135,6 +143,7 @@
             <button id="header-search" class="icon-btn narrow-only" data-testid="header-search" title="Search" aria-label="Search" data-icon="search" hidden></button>
             <button id="rename-button" class="btn btn-small wide-only" data-testid="rename-button" hidden>Rename</button>
             <button id="invite-button" class="btn btn-small wide-only" data-testid="invite-button" hidden>Invite</button>
+            <button id="mute-button" class="btn btn-small wide-only" data-testid="mute-button" aria-haspopup="menu" hidden>Mute</button>
             <button id="leave-channel" class="btn btn-small wide-only" data-testid="leave-channel" hidden>Leave</button>
             <button id="member-count" class="btn btn-small member-count" data-testid="member-count" aria-expanded="false" hidden>
               <span class="narrow-only member-glyph" data-icon="members" data-icon-size="16"></span>

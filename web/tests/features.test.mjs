@@ -19,7 +19,10 @@ import { messageActions, runMessageAction } from '../public/js/core/mobile.js';
 import { createPush } from '../public/js/core/push.js';
 import { getConversation } from '../public/js/core/state.js';
 import { byteLength, createDraftStore, DRAFT_SYNC_MS, draftKey } from '../public/js/core/drafts.js';
-import { draftPencil, DRAFTS_TABS, renderDraftsSent } from '../public/js/ui/panels.js';
+import { draftPencil, DRAFTS_TABS, renderActivity, renderDraftsSent } from '../public/js/ui/panels.js';
+import { createComposer } from '../public/js/ui/composer.js';
+import { messageNode } from '../public/js/ui/messages-view.js';
+import { groupIndex, mentionOptions } from '../public/js/core/text.js';
 import { installMiniDom } from './helpers/mini-dom.mjs';
 import { memoryStorage } from '../public/js/core/storage.js';
 import { createFakeClock, socketFactory } from './helpers/fakes.mjs';
@@ -57,6 +60,9 @@ async function boot({
   storage = null,
   account = 'alice',
   password = 'pw',
+  // Desktop notifications: a fake Notification constructor and tab state.
+  Notification = null,
+  hidden = false,
 } = {}) {
   const clock = createFakeClock();
   const sc = sidecar || createFakeSidecar();
@@ -83,6 +89,8 @@ async function boot({
   const blobs = { made: [], revoked: [] };
   const logs = [];
   let isVisible = visible;
+  let isHidden = hidden;
+  const focus = { count: 0, opened: [] };
   const features = createFeatures({
     client,
     api,
@@ -99,6 +107,12 @@ async function boot({
     logger: (...a) => logs.push(a),
     push: push ? push(api, clock) : null,
     storage,
+    Notification,
+    isHidden: () => isHidden,
+    focusWindow: () => {
+      focus.count += 1;
+    },
+    onNotificationOpen: (target, opened) => focus.opened.push([target.conv, opened]),
   });
   if (resume) assert.equal(await features.resume(), true);
   else assert.equal(features.signIn(account, password, { remember }), true);
@@ -130,9 +144,14 @@ async function boot({
     state,
     blobs,
     logs,
+    focus,
     setVisible(v) {
       isVisible = v;
       features.setVisible(v);
+    },
+    setHidden(v) {
+      isHidden = v;
+      if (!v) features.clearTabAlert();
     },
     conv: (name) => getConversation(state, name),
     /** Server lines in, then let async work run. */
@@ -1839,4 +1858,478 @@ test('draft store: tombstones, merge keeps unsynced edits, bad storage is ignore
   store.load('bob');
   assert.deepEqual(store.list().map((d) => d.text), ['ok']);
   assert.equal(byteLength('é😀'), 6);
+});
+
+// ---------------------------------------------------------------- broadcasts and user groups
+
+test('broadcasts: groups load on sign-in; @channel, @here, and my groups count as mentions', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.groupAdmins = ['alice'];
+      sc.broadcastConfirmThreshold = 3;
+      sc.groups = [
+        { handle: 'design', description: 'UI folks', members: ['alice', 'bob'], source: 'api' },
+        { handle: 'ops', description: '', members: ['carol'], source: 'config' },
+      ];
+    },
+  });
+  const { state, features } = t;
+  assert.equal(state.side.groups.loaded, true);
+  assert.equal(state.side.groups.canManage, true);
+  assert.deepEqual(features.groups().map((g) => g.handle), ['design', 'ops']);
+  assert.ok(features.groupIndex().get('design').members.has('alice'));
+  assert.equal(features.broadcastConfirmThreshold(), 3);
+
+  const start = state.side.activityUnread;
+  const mentions = [];
+  t.client.subscribe((_s, ev) => {
+    if (ev.type === 'mention') mentions.push(ev.message.text);
+  });
+  await t.recv('@msgid=dsc20;account=bob :bob!bob@dsc.local PRIVMSG #general :@channel deploy at 5');
+  await t.recv('@msgid=dsc21;account=bob :bob!bob@dsc.local PRIVMSG #general :@here standup');
+  await t.recv('@msgid=dsc22;account=bob :bob!bob@dsc.local PRIVMSG #general :@design review please');
+  // Not for me: another group, a NOTICE, an email-like address, my own broadcast.
+  await t.recv('@msgid=dsc23;account=bob :bob!bob@dsc.local PRIVMSG #general :@ops pager');
+  await t.recv('@msgid=dsc24;account=bob :bob!bob@dsc.local NOTICE #general :@everyone notice');
+  await t.recv('@msgid=dsc25;account=bob :bob!bob@dsc.local PRIVMSG #general :mail ops@channel.example');
+  await t.recv('@msgid=dsc26;account=alice :alice!alice@dsc.local PRIVMSG #general :@channel from me');
+  assert.deepEqual(mentions, ['@channel deploy at 5', '@here standup', '@design review please']);
+  assert.equal(state.side.activityUnread, start + 3);
+});
+
+test('broadcasts: a sidecar without /v1/groups keeps the defaults and still signs in', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.on('GET', '/v1/groups', () => ({ status: 404, body: { error: 'not found' } }));
+    },
+  });
+  assert.equal(t.state.side.status, 'ok');
+  assert.deepEqual(t.features.groups(), []);
+  assert.equal(t.features.broadcastConfirmThreshold(), 20);
+  assert.equal(t.state.side.groups.canManage, false);
+  // A 500 is quiet too.
+  t.sc.on('GET', '/v1/groups', () => ({ status: 500, body: { error: 'internal error' } }));
+  await t.features.refreshGroups();
+  assert.equal(t.state.side.status, 'ok');
+});
+
+test('broadcasts view: Activity lists broadcast and here items and jumps to the message', () => {
+  const uninstall = installMiniDom();
+  try {
+    const calls = [];
+    const item = (id, kind, msgid, text) => ({ id, kind, actor: 'bob', conv: '#lab', msgid, ts: '2026-12-28T12:00:00.000Z', text, reaction: null, read: false });
+    const list = {
+      items: [item(3, 'here', 'm3', '@here standup'), item(2, 'broadcast', 'm2', '@channel <b>deploy</b>'), item(1, 'mention', 'm1', '@design look')],
+      hasMore: false,
+      loading: false,
+      error: null,
+      loaded: true,
+    };
+    const box = document.createElement('div');
+    renderActivity(box, list, { now: Date.parse('2026-12-28T13:00:00Z'), onJump: (it) => calls.push([it.conv, it.msgid]), onMore: () => {} });
+    const items = box.byTestid('activity-item');
+    assert.deepEqual(items.map((b) => b.dataset.kind), ['here', 'broadcast', 'mention']);
+    assert.match(items[0].textContent, /bob notified everyone here in #lab/);
+    assert.match(items[1].textContent, /bob notified everyone in #lab/);
+    assert.deepEqual(box.byTestid('activity-tag').map((x) => x.textContent), ['@here', '@channel']);
+    // Message text stays text.
+    assert.equal(box.byTestid('activity-text')[1].textContent, '@channel <b>deploy</b>');
+    assert.equal(box.findAll((e) => e.tagName === 'B').length, 0);
+    items[1].click();
+    assert.deepEqual(calls, [['#lab', 'm2']]);
+  } finally {
+    uninstall();
+  }
+});
+
+test('broadcasts view: the timeline highlights @channel, @here, and my groups for recipients', () => {
+  const uninstall = installMiniDom();
+  try {
+    const groups = groupIndex([{ handle: 'design', members: ['alice'] }, { handle: 'ops', members: ['carol'] }]);
+    const msg = (text, author = 'bob', kind = 'privmsg') => ({ id: text, msgid: text, author, text, kind, reactions: [], time: Date.parse('2026-12-28T12:00:00Z') });
+    const node = (m, opts = {}) => messageNode(m, true, { selfNick: 'alice', selfAccount: 'alice', isChannel: true, groups, ...opts });
+    const spans = (el) => el.findAll((e) => (e.className || '').split(' ').includes('mention'));
+
+    let el = node(msg('@channel deploy @here'));
+    assert.ok(el.className.split(' ').includes('mentions-self'));
+    assert.deepEqual(spans(el).map((x) => [x.textContent, x.dataset.broadcast, x.dataset.testid]), [
+      ['@channel', 'broadcast', 'mention-self'],
+      ['@here', 'here', 'mention-self'],
+    ]);
+    el = node(msg('@design and @ops'));
+    assert.deepEqual(spans(el).map((x) => [x.dataset.group, x.dataset.testid]), [['design', 'mention-self'], ['ops', 'mention']]);
+    // My own broadcast: marked, not highlighted for me.
+    el = node(msg('@everyone ship it', 'alice'));
+    assert.ok(!el.className.split(' ').includes('mentions-self'));
+    assert.equal(spans(el)[0].dataset.broadcast, 'broadcast');
+    assert.equal(spans(el)[0].dataset.testid, 'mention');
+    // A DM or a NOTICE: no broadcast.
+    el = node(msg('@channel hi'), { isChannel: false });
+    assert.equal(spans(el)[0].dataset.broadcast, undefined);
+    assert.ok(!el.className.split(' ').includes('mentions-self'));
+    el = node(msg('@channel hi', 'bob', 'notice'));
+    assert.equal(spans(el)[0].dataset.broadcast, undefined);
+  } finally {
+    uninstall();
+  }
+});
+
+test('broadcasts view: @ autocomplete offers @channel, @here, @everyone, and groups', () => {
+  const uninstall = installMiniDom();
+  try {
+    const form = document.createElement('form');
+    const input = document.createElement('textarea');
+    const list = document.createElement('ul');
+    document.body.appendChild(form);
+    form.appendChild(input);
+    form.appendChild(list);
+    input.value = '';
+    input.scrollHeight = 20;
+    input.setSelectionRange = (a, b) => {
+      input.selectionStart = a;
+      input.selectionEnd = b;
+    };
+    const sent = [];
+    let channel = true;
+    createComposer({
+      form,
+      input,
+      list,
+      getCandidates: () =>
+        mentionOptions({ nicks: ['bob', 'carol'], groups: [{ handle: 'design', description: 'UI folks', members: ['bob'] }], channel }),
+      onSend: (t) => sent.push(t),
+    });
+    const type = (text) => {
+      input.value = text;
+      input.selectionStart = input.selectionEnd = text.length;
+      input.dispatch('input');
+    };
+    const options = () => list.byTestid('mention-option').map((o) => [o.dataset.nick, o.dataset.type]);
+    type('@');
+    assert.deepEqual(options(), [
+      ['bob', 'nick'],
+      ['carol', 'nick'],
+      ['design', 'group'],
+      ['channel', 'broadcast'],
+      ['everyone', 'broadcast'],
+      ['here', 'broadcast'],
+    ]);
+    assert.match(list.textContent, /UI folks/);
+    type('hey @ch');
+    assert.deepEqual(options(), [['channel', 'broadcast']]);
+    input.dispatch('keydown', { key: 'Enter' });
+    assert.equal(input.value, 'hey @channel ');
+    assert.deepEqual(sent, [], 'picking does not send');
+    type('@de');
+    input.dispatch('keydown', { key: 'Tab' });
+    assert.equal(input.value, '@design ');
+    // In a DM there are no broadcasts.
+    channel = false;
+    type('@h');
+    assert.deepEqual(options(), []);
+  } finally {
+    uninstall();
+  }
+});
+
+test('mute and do-not-disturb: loaded on start, mute / unmute, presets, other accounts untouched', async () => {
+  const start = Date.parse('2026-12-28T12:00:00.000Z');
+  const t = await boot({
+    setup(sc) {
+      sc.now = () => start;
+      sc.channels = ['#general', '#random'];
+      sc.mutes.push({ account: 'alice', conv: '#general', mute_mentions: false, created: '2026-12-28T10:00:00.000Z' });
+      sc.mutes.push({ account: 'bob', conv: '#random', mute_mentions: false, created: '2026-12-28T10:00:00.000Z' });
+      sc.prefs.set('alice', { dnd_until: '2026-12-28T12:30:00.000Z' });
+    },
+  });
+  const general = t.conv('#general');
+  assert.deepEqual(t.features.muteOf(general), { muted: true, muteMentions: false });
+  assert.deepEqual([...t.state.side.mutes.keys()], ['#general'], "bob's mute is not alice's");
+  assert.equal(t.state.side.notify.dndActive, true);
+  assert.equal(t.features.dndActive(), true);
+  assert.equal(t.features.notificationPrefs().dnd_until, '2026-12-28T12:30:00.000Z');
+
+  // Unmute, then mute keeping mentions: optimistic, then stored for alice only.
+  const unmuting = t.features.unmute(general);
+  assert.equal(t.features.muteOf(general).muted, false, 'at once');
+  assert.equal(await unmuting, true);
+  assert.equal(t.sc.callsTo('DELETE', '/v1/mutes/.*').at(-1).path, '/v1/mutes/%23general');
+  assert.deepEqual(t.sc.mutes.map((m) => [m.account, m.conv]), [['bob', '#random']]);
+  assert.equal(await t.features.mute(general, { muteMentions: true }), true);
+  assert.deepEqual(t.features.muteOf(general), { muted: true, muteMentions: true });
+  assert.deepEqual(
+    t.sc.mutes.map((m) => [m.account, m.conv, m.mute_mentions]),
+    [['bob', '#random', false], ['alice', '#general', true]],
+  );
+
+  // A refused mute is rolled back and explained.
+  t.sc.on('PUT', '/v1/mutes/([^/]+)', () => ({ status: 409, body: { error: 'too many mutes' } }));
+  t.client.apply({ type: 'openDm', nick: 'bob', focus: false });
+  const bob = t.conv('bob');
+  assert.equal(await t.features.mute(bob), false);
+  assert.equal(t.features.muteOf(bob).muted, false);
+  assert.ok(t.state.toasts.some((x) => /too many mutes/.test(x.text)), JSON.stringify(t.state.toasts));
+
+  // DND ends on its own at dnd_until (the client compares with its clock).
+  await settle(t.clock, 31 * 60_000, 60_000);
+  assert.equal(t.features.dndActive(), false);
+  assert.equal(await t.features.pauseNotifications('2h'), true);
+  const until = new Date(t.clock.now() + 2 * 3_600_000).toISOString();
+  assert.deepEqual(t.sc.callsTo('PUT', '/v1/preferences/notifications').at(-1).body, { dnd_until: until });
+  assert.equal(t.features.notificationPrefs().dnd_until, until);
+  assert.equal(t.features.dndActive(), true);
+  assert.equal(await t.features.resumeNotifications(), true);
+  assert.equal(t.features.dndActive(), false);
+  assert.equal(t.sc.prefs.get('alice').dnd_until, null);
+  assert.equal(await t.features.pauseNotifications('quiet'), true);
+  assert.equal(t.features.notificationPrefs().quiet_start, '22:00');
+  assert.equal(t.features.notificationPrefs().quiet_end, '08:00');
+  assert.equal(await t.features.clearQuietHours(), true);
+  assert.equal(t.features.notificationPrefs().quiet_start, null);
+  assert.equal(await t.features.pauseNotifications('nope'), false);
+  assert.equal(t.sc.prefs.get('bob'), undefined, "bob's preferences were never written");
+});
+
+test('mute and do-not-disturb: an older sidecar without the routes keeps working', async () => {
+  const t = await boot({
+    setup(sc) {
+      sc.on('GET', '/v1/mutes', () => ({ status: 404, body: { error: 'not found' } }));
+      sc.on('GET', '/v1/preferences/notifications', () => ({ status: 404, body: { error: 'not found' } }));
+      sc.on('GET', '/v1/people', () => ({ people: ['alice', 'bob', 'carol'] }));
+    },
+  });
+  assert.equal(t.state.side.status, 'ok');
+  assert.deepEqual(t.features.muteOf(t.conv('#general')), { muted: false, muteMentions: false });
+  assert.equal(t.features.dndActive(), false);
+  assert.equal(t.features.notificationPrefs(), null);
+});
+
+// ---------------------------------------------------------------- desktop notifications
+
+/** A browser Notification constructor in miniature, with a record of use. */
+function fakeNotification({ permission = 'default', answer = 'granted' } = {}) {
+  const shown = [];
+  const calls = { requestPermission: 0 };
+  class FakeNotification {
+    constructor(title, options = {}) {
+      this.title = title;
+      this.options = options;
+      this.closed = false;
+      this.onclick = null;
+      shown.push(this);
+    }
+    close() {
+      this.closed = true;
+    }
+    static async requestPermission() {
+      calls.requestPermission += 1;
+      FakeNotification.permission = answer;
+      return answer;
+    }
+  }
+  FakeNotification.permission = permission;
+  FakeNotification.shown = shown;
+  FakeNotification.calls = calls;
+  return FakeNotification;
+}
+
+const DM_FROM_BOB = (id, text = 'are you around?') => `@msgid=${id};account=bob :bob!bob@dsc.local PRIVMSG alice :${text}`;
+const IN_GENERAL = (id, text) => `@msgid=${id};account=bob :bob!bob@dsc.local PRIVMSG #general :${text}`;
+
+test('desktop notifications: no permission request on load or sign-in, even with Web Push', async () => {
+  const N = fakeNotification({ permission: 'default' });
+  const t = await boot({ Notification: N, hidden: true });
+  assert.equal(N.calls.requestPermission, 0, 'never asked on load');
+  assert.equal(t.features.notifyPermission(), 'prompt');
+  // Not allowed yet: a DM while hidden shows nothing (and asks nothing).
+  await t.recv(DM_FROM_BOB('dn1'));
+  assert.equal(N.shown.length, 0);
+  assert.equal(N.calls.requestPermission, 0);
+
+  const env = fakePushBrowser({ permission: 'default' });
+  const u = await boot({ Notification: env.Notification, setup: (sc) => (sc.pushKey = VAPID_KEY), push: pushFor(env) });
+  assert.equal(u.state.side.push, 'prompt');
+  assert.equal(env.calls.requestPermission, 0, 'never asked on sign-in');
+
+  const none = await boot();
+  assert.equal(none.features.notifyPermission(), 'unsupported', 'no Notification in this browser');
+});
+
+test('desktop notifications: permission is asked only by Enable notifications', async () => {
+  const N = fakeNotification({ permission: 'default', answer: 'granted' });
+  const t = await boot({ Notification: N });
+  assert.equal(N.calls.requestPermission, 0);
+  assert.equal(await t.features.enableNotifications(), 'granted');
+  assert.equal(N.calls.requestPermission, 1);
+  assert.equal(t.features.notifyPermission(), 'granted');
+  assert.equal(t.state.side.notifyPerm, 'granted');
+  // Already decided: no second prompt.
+  assert.equal(await t.features.enableNotifications(), 'granted');
+  assert.equal(N.calls.requestPermission, 1);
+
+  const D = fakeNotification({ permission: 'default', answer: 'denied' });
+  const u = await boot({ Notification: D });
+  assert.equal(await u.features.enableNotifications(), 'denied');
+  assert.equal(await u.features.enableNotifications(), 'denied');
+  assert.equal(D.calls.requestPermission, 1, 'a denial is not asked again');
+
+  // With Web Push available the same button subscribes, with one prompt.
+  const env = fakePushBrowser({ permission: 'default', answer: 'granted' });
+  const v = await boot({ Notification: env.Notification, setup: (sc) => (sc.pushKey = VAPID_KEY), push: pushFor(env) });
+  assert.equal(await v.features.enableNotifications(), 'on');
+  assert.equal(env.calls.requestPermission, 1);
+  assert.equal(v.state.side.notifyPerm, 'granted');
+});
+
+test('desktop notifications: a DM and a mention notify when hidden, allowed, not muted, and not paused', async () => {
+  const N = fakeNotification({ permission: 'granted' });
+  const t = await boot({
+    Notification: N,
+    hidden: true,
+    setup(sc) {
+      sc.groups = [{ handle: 'design', description: '', members: ['alice', 'bob'], source: 'api' }];
+    },
+  });
+  await t.recv(DM_FROM_BOB('dn1', 'are   you\taround?'));
+  await t.recv(IN_GENERAL('dn2', 'alice: no, @alice can you look'));
+  await t.recv(IN_GENERAL('dn3', '@here standup'));
+  await t.recv(IN_GENERAL('dn4', '@design review please'));
+  await t.recv(`@msgid=dn5;account=bob :bob!bob@dsc.local PRIVMSG alice :\u0001ACTION waves\u0001`);
+  // Not for me: a plain channel message, a NOTICE, my own line.
+  await t.recv(IN_GENERAL('dn6', 'lunch?'));
+  await t.recv('@msgid=dn7;account=bob :bob!bob@dsc.local NOTICE alice :@alice notice');
+  await t.recv('@msgid=dn8;account=alice :alice!alice@dsc.local PRIVMSG #general :@alice note to self');
+  assert.deepEqual(
+    N.shown.map((n) => [n.title, n.options.body, n.options.tag]),
+    [
+      ['bob', 'are you around?', 'conv:@bob'],
+      ['bob in #general', 'alice: no, @alice can you look', 'conv:#general'],
+      ['bob in #general', '@here standup', 'conv:#general'],
+      ['bob in #general', '@design review please', 'conv:#general'],
+      ['bob', '* bob waves', 'conv:@bob'],
+    ],
+  );
+  assert.deepEqual(N.shown[0].options.data, { conv: '@bob', msgid: 'dn1', root: null });
+});
+
+test('desktop notifications: none when muted (unless mute_mentions and a mention), paused, visible, or pushed', async () => {
+  const N = fakeNotification({ permission: 'granted' });
+  const t = await boot({
+    Notification: N,
+    hidden: true,
+    setup(sc) {
+      sc.mutes.push({ account: 'alice', conv: '#general', mute_mentions: false, created: '2026-12-28T10:00:00.000Z' });
+      sc.mutes.push({ account: 'alice', conv: '@bob', mute_mentions: false, created: '2026-12-28T10:00:00.000Z' });
+    },
+  });
+  assert.equal(t.features.muteOf(t.conv('#general')).muted, true);
+  await t.recv(IN_GENERAL('dm1', '@alice ping'));
+  await t.recv(IN_GENERAL('dm2', '@channel deploy'));
+  await t.recv(DM_FROM_BOB('dm3'));
+  assert.equal(N.shown.length, 0, 'muted conversations stay quiet');
+
+  // Muted, but notify me on mentions: mentions (and broadcasts) get through.
+  assert.equal(await t.features.mute(t.conv('#general'), { muteMentions: true }), true);
+  assert.equal(await t.features.mute(t.conv('bob'), { muteMentions: true }), true);
+  await t.recv(IN_GENERAL('dm4', 'no mention here'));
+  await t.recv(DM_FROM_BOB('dm5', 'plain DM'));
+  assert.equal(N.shown.length, 0);
+  await t.recv(IN_GENERAL('dm6', '@alice ping'));
+  await t.recv(IN_GENERAL('dm7', '@here standup'));
+  await t.recv(DM_FROM_BOB('dm8', '@alice look'));
+  assert.deepEqual(N.shown.map((n) => n.options.body), ['@alice ping', '@here standup', '@alice look']);
+
+  // Do-not-disturb holds back everything, mentions included.
+  await t.features.unmute(t.conv('#general'));
+  await t.features.unmute(t.conv('bob'));
+  assert.equal(await t.features.pauseNotifications('1h'), true);
+  assert.equal(t.features.dndActive(), true);
+  await t.recv(IN_GENERAL('dm9', '@alice during dnd'));
+  await t.recv(DM_FROM_BOB('dm10', 'during dnd'));
+  assert.equal(N.shown.length, 3);
+  assert.equal(await t.features.resumeNotifications(), true);
+  await t.recv(DM_FROM_BOB('dm11', 'after dnd'));
+  assert.equal(N.shown.length, 4);
+
+  // Quiet hours count as do-not-disturb too.
+  const q = await boot({ Notification: N, hidden: true, setup: (sc) => sc.prefs.set('alice', { quiet_start: '00:00', quiet_end: '23:59', quiet_tz: '+00:00' }) });
+  assert.equal(q.features.dndActive(), true);
+  await q.recv(DM_FROM_BOB('dq1'));
+  assert.equal(N.shown.length, 4);
+
+  // The tab is visible: no notification.
+  t.setHidden(false);
+  await t.recv(DM_FROM_BOB('dm12', 'while looking'));
+  assert.equal(N.shown.length, 4);
+
+  // desktop_mode "none" turns them off.
+  const off = await boot({ Notification: N, hidden: true, setup: (sc) => sc.prefs.set('alice', { desktop_mode: 'none' }) });
+  await off.recv(DM_FROM_BOB('do1'));
+  assert.equal(N.shown.length, 4);
+
+  // Web Push on: the service worker shows it, never a second one here.
+  const env = fakePushBrowser({ permission: 'granted' });
+  env.Notification = N;
+  const pushed = await boot({ Notification: N, hidden: true, setup: (sc) => (sc.pushKey = VAPID_KEY), push: pushFor(env) });
+  assert.equal(pushed.state.side.push, 'on');
+  await pushed.recv(DM_FROM_BOB('dp1'));
+  assert.equal(N.shown.length, 4);
+});
+
+test('desktop notifications: a click focuses the tab and opens the conversation or thread', async () => {
+  const N = fakeNotification({ permission: 'granted' });
+  const t = await boot({ Notification: N, hidden: true });
+  t.client.setActive('#general');
+  await t.recv(DM_FROM_BOB('dc1', 'hello'));
+  const [dm] = N.shown;
+  dm.onclick({ preventDefault() {} });
+  await flush();
+  assert.equal(dm.closed, true);
+  assert.equal(t.focus.count, 1);
+  assert.equal(t.state.activeKey, 'bob');
+  assert.deepEqual(t.focus.opened, [['@bob', true]]);
+
+  // A thread reply that mentions me opens its conversation and thread.
+  await t.recv(`@msgid=dc2;account=bob;+draft/reply=dsc1 :bob!bob@dsc.local PRIVMSG #general :@alice in the thread`);
+  const reply = N.shown.at(-1);
+  assert.deepEqual(reply.options.data, { conv: '#general', msgid: 'dc2', root: 'dsc1' });
+  reply.onclick();
+  await flush();
+  assert.equal(t.focus.count, 2);
+  assert.equal(t.state.activeKey, '#general');
+  assert.equal(t.state.side.thread?.root, 'dsc1');
+  assert.deepEqual(t.focus.opened.at(-1), ['#general', true]);
+
+  // openNotification for a channel not joined yet reports false (the page retries).
+  assert.equal(t.features.openNotification({ conv: '#nowhere' }), false);
+  assert.deepEqual(t.focus.opened.at(-1), ['#nowhere', false]);
+});
+
+test('desktop notifications: the tab-title dot follows the same mute and do-not-disturb rules', async () => {
+  // No permission needed for the title.
+  const t = await boot({ hidden: true });
+  await t.recv(IN_GENERAL('dt1', 'lunch?'));
+  assert.equal(t.features.tabAlert(), false, 'not a mention');
+  await t.recv(DM_FROM_BOB('dt2'));
+  assert.equal(t.features.tabAlert(), true);
+  t.setHidden(false);
+  assert.equal(t.features.tabAlert(), false, 'cleared once the tab is seen');
+  await t.recv(DM_FROM_BOB('dt3'));
+  assert.equal(t.features.tabAlert(), false, 'visible: no dot');
+
+  t.setHidden(true);
+  assert.equal(await t.features.mute(t.conv('#general')), true);
+  await t.recv(IN_GENERAL('dt4', '@alice muted'));
+  assert.equal(t.features.tabAlert(), false, 'muted');
+  assert.equal(await t.features.mute(t.conv('#general'), { muteMentions: true }), true);
+  await t.recv(IN_GENERAL('dt5', '@alice gets through'));
+  assert.equal(t.features.tabAlert(), true, 'mute_mentions lets a mention through');
+  t.setHidden(false);
+  t.setHidden(true);
+
+  assert.equal(await t.features.pauseNotifications('30m'), true);
+  await t.recv(DM_FROM_BOB('dt6'));
+  await t.recv(IN_GENERAL('dt7', '@channel all hands'));
+  assert.equal(t.features.tabAlert(), false, 'do-not-disturb');
 });
