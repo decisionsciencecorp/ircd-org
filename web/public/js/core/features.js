@@ -2081,6 +2081,9 @@ export function createFeatures({
       const conv = getConversation(state, p.name);
       if (p.type === 'channel' && !(conv && conv.joined)) return { ok: false, error: `You are not in ${features.title(label)}.` };
       if (conv && conv.type === 'channel' && moderation.isArchived(conv)) return { ok: false, error: `${features.title(conv)} is archived.` };
+      // A note over the server's multiline limit stays in the dialog.
+      const check = client.checkMessage(conv ? conv.name : p.name, note);
+      if (!check.ok) return { ok: false, error: check.error };
       if (!client.sendForward(conv ? conv.name : p.name, msg.msgid, note)) return { ok: false, error: 'Not connected to chat right now. Try again in a moment.' };
       return { ok: true, title: features.title(label) };
     },

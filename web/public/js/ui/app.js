@@ -1927,9 +1927,15 @@ async function main() {
 
   function startEdit(conv, msg, where) {
     const input = h('textarea', { class: 'edit-input', rows: '2', 'aria-label': 'Edit message', dataset: { testid: 'edit-input' } });
-    input.value = msg.text;
+    // Old block messages encoded line breaks as U+2028: edit them as real lines.
+    input.value = msg.text.replace(/\u2028/g, '\n');
+    const error = h('div', { class: 'composer-error edit-error', role: 'alert', hidden: true, dataset: { testid: 'edit-error' } });
     const save = () => {
       if (!input.value.trim()) return;
+      const check = client.checkMessage(conv.name, input.value);
+      error.hidden = check.ok;
+      setText(error, check.ok ? '' : check.error);
+      if (!check.ok) return;
       if (features.editMessage(conv.name, msg, input.value)) stopEdit();
     };
     input.addEventListener('keydown', (e) => {
@@ -1953,10 +1959,11 @@ async function main() {
         },
       },
       input,
+      error,
       h(
         'div',
         { class: 'editor-actions' },
-        h('span', { class: 'muted editor-hint' }, 'Enter to save · Escape to cancel'),
+        h('span', { class: 'muted editor-hint' }, 'Enter to save · Shift+Enter for a new line · Escape to cancel'),
         h('button', { type: 'button', class: 'btn btn-small', dataset: { testid: 'edit-cancel' }, onclick: stopEdit }, 'Cancel'),
         h('button', { type: 'submit', class: 'btn btn-small btn-primary', dataset: { testid: 'edit-save' } }, 'Save'),
       ),
@@ -2416,12 +2423,17 @@ async function main() {
     onSend: (text) => {
       const conv = activeConversation(state);
       if (!conv) return false;
+      // Over the server's multiline limit: keep the text, say how much is over.
+      const check = client.checkMessage(conv.name, text);
+      if (!check.ok) return check;
       if (!confirmBroadcast(conv, text)) return false;
       return client.sendMessage(conv.name, text) > 0;
     },
     scheduleButton: $('composer-schedule'),
     onSchedule: (text) => {
       const conv = activeConversation(state);
+      const check = conv ? client.checkMessage(conv.name, text) : { ok: true };
+      if (!check.ok) return check;
       return confirmBroadcast(conv, text) ? scheduleFrom(conv, text) : false;
     },
     onInput: (text) => {
@@ -2451,6 +2463,8 @@ async function main() {
     onSend: (text) => {
       const t = side().thread;
       const conv = t ? state.conversations.get(t.key) || null : null;
+      const check = conv ? client.checkMessage(conv.name, text) : { ok: true };
+      if (!check.ok) return check;
       if (!confirmBroadcast(conv, text)) return false;
       return features.replyInThread(text) > 0;
     },
@@ -2458,6 +2472,8 @@ async function main() {
     onSchedule: (text) => {
       const t = side().thread;
       const conv = t ? state.conversations.get(t.key) || null : null;
+      const check = conv ? client.checkMessage(conv.name, text) : { ok: true };
+      if (!check.ok) return check;
       if (!confirmBroadcast(conv, text)) return false;
       return scheduleFrom(conv, text, t ? t.root : null);
     },

@@ -535,6 +535,7 @@ button.quote-card:hover { background: var(--hover); border-color: #c8c8c8; borde
 /* Inline composer error (slash commands). */
 .composer-error { margin: 0 16px 4px; font-size: 13px; color: var(--danger); }
 .thread-panel .composer-error { margin: 0 12px 4px; }
+.msg-editor .edit-error { margin: 0; overflow-wrap: anywhere; }
 
 /* ------------------------------------------------ right panels (members, thread) */
 .member-panel, .side-panel {

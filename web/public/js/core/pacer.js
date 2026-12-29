@@ -9,6 +9,9 @@ export const DEFAULT_WINDOW_MS = 10_000;
  * createPacer({send, now, setTimeout, clearTimeout, limit, windowMs})
  *  - send(line): actually writes a line
  *  - enqueue(line): queue a line (FIFO)
+ *  - enqueueGroup(lines): queue lines that go out back to back as one unit
+ *    and count once against the window (a multiline BATCH: ircd counts the
+ *    opening BATCH and not the lines it collects)
  *  - enqueueUrgent(line): put a line at the head of the queue (PONG)
  *  - enqueueBackground(line): queue a line behind user traffic; these leave
  *    part of the window free so a typed message is not held up
@@ -59,7 +62,8 @@ export function createPacer({
         line = background.shift();
       } else break;
       sentAt.push(t);
-      send(line);
+      if (Array.isArray(line)) for (const l of line) send(l);
+      else send(line);
       t = now();
       prune(t);
     }
@@ -79,6 +83,11 @@ export function createPacer({
   return {
     enqueue(line) {
       queue.push(line);
+      if (!pumping && (timer === null || background.length)) pump();
+    },
+    enqueueGroup(lines) {
+      if (!lines || !lines.length) return;
+      queue.push([...lines]);
       if (!pumping && (timer === null || background.length)) pump();
     },
     enqueueUrgent(line) {

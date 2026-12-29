@@ -939,10 +939,34 @@ pub fn payload(
     v
 }
 
-/// Message text for a notification: no control characters (IRC
-/// formatting), at most [`MAX_PREVIEW_CHARS`].
+/// Message text for a notification: one line (line breaks of a multiline
+/// message, and runs of whitespace around them, become one space), no
+/// control characters (IRC formatting), at most [`MAX_PREVIEW_CHARS`].
 pub fn preview_text(text: &str) -> String {
-    let clean: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
+    let mut clean: Vec<char> = Vec::with_capacity(text.len());
+    let mut pending_space = false;
+    for c in text.chars() {
+        if matches!(c, '\n' | '\r' | '\u{2028}') {
+            pending_space = true;
+            continue;
+        }
+        if pending_space && matches!(c, ' ' | '\t') {
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        if pending_space {
+            while clean.last() == Some(&' ') {
+                clean.pop();
+            }
+            if !clean.is_empty() {
+                clean.push(' ');
+            }
+            pending_space = false;
+        }
+        clean.push(c);
+    }
     if clean.len() > MAX_PREVIEW_CHARS {
         let mut s: String = clean[..MAX_PREVIEW_CHARS].iter().collect();
         s.push('…');
@@ -1617,6 +1641,8 @@ mod tests {
     #[test]
     fn previews_are_trimmed() {
         assert_eq!(preview_text("\u{2}bold\u{2} text\n"), "bold text");
+        assert_eq!(preview_text("first para  \n\n  second\r\nthird\u{2028}fourth"), "first para second third fourth");
+        assert_eq!(preview_text("\n\nlead"), "lead");
         let long = "é".repeat(MAX_PREVIEW_CHARS + 5);
         let p = preview_text(&long);
         assert_eq!(p.chars().count(), MAX_PREVIEW_CHARS + 1);

@@ -153,6 +153,18 @@ same as one that does not exist.
 ```
 
 - `ts` is for display; order is the event log's file order.
+- `text` may contain line breaks (`\n`): an org-mode multiline message
+  (IRCv3 `draft/multiline`, ircd `docs/EVENT-LOG.md` § 13) is one message whose text
+  is the combined value, blank lines between paragraphs included, up to
+  16384 bytes. Search, mentions, and keywords treat a line break as
+  whitespace; an edit's text may be multiline too. Older web clients sent
+  block markup (lists, quotes, code) as one line with U+2028 between lines;
+  such text is stored as sent.
+
+  ```json
+  {"msgid": "dsc4190", "command": "PRIVMSG", "account": "alice", "target": "#lab",
+   "text": "Plan for Monday:\n\n- ship the release\n- write the notes"}
+  ```
 - `tags` holds the client-only tags as recorded, minus `+typing`.
 - `reply_to` is set only when the parent exists in the same conversation.
 - `reactions` are grouped by value, in the order first added. A reaction
@@ -1419,9 +1431,12 @@ Rows belong to the account that wrote them. No route takes an account
 name: another account (even the other party of a DM, or a fellow channel
 member) cannot list, read, edit, send, or cancel them, and gets `404` as
 for an id that does not exist. Each account may have at most **50 pending**
-rows. Text is at most 8 KiB and at most 20 IRC lines once split the way the
-web client splits it. Sent, failed, and canceled rows are deleted 30 days
-after their last change.
+rows. Text is at most 16 KiB (16384 bytes, ircd's multiline `max-bytes`)
+and must either split into at most 20 IRC lines the way the web client
+splits it for a server without multiline, or fit one multiline batch (at
+most 200 lines of up to 350 bytes, counting blank lines). Line breaks and
+blank lines between paragraphs are kept. Sent, failed, and canceled rows
+are deleted 30 days after their last change.
 
 ### Delivery
 
@@ -1436,12 +1451,33 @@ after a create or "send now"). For each due row it:
 3. opens a short-lived client to `irc_upstream` (`ircs://` IRC over TLS, or
    `wss://` IRC over WebSocket with subprotocol `irc`), sends `CAP LS 302`,
    `NICK`/`USER` (the account name), `CAP REQ :sasl` (plus `message-tags`
-   for a thread reply), and `AUTHENTICATE PLAIN` with the ticket;
+   for a thread reply, and `batch draft/multiline` when the message goes as
+   a batch, see step 5), and `AUTHENTICATE PLAIN` with the ticket;
 4. for a channel, sends `JOIN` and waits for it (the account is already a
    member account, so this only puts the connection on the channel);
-5. sends one `PRIVMSG` per line, with `@+draft/reply=<root>` for a thread
-   reply, then `PING` and waits for the `PONG`, so any refusal numeric
-   (`404 Cannot send to channel`, for example) is seen first;
+5. sends the message, then `PING` and waits for the `PONG`, so any refusal
+   (`404 Cannot send to channel`, `FAIL BATCH MULTILINE_*`, for example) is
+   seen first. A thread reply carries `@+draft/reply=<root>`. When the text
+   has a line break or is longer than one IRC line and the server offers
+   both `batch` and `draft/multiline` (ircd org mode), it goes as **one**
+   message, exactly as the web client sends it:
+
+   ```text
+   @+draft/reply=dsc41 BATCH +s17 draft/multiline #lab
+   @batch=s17 PRIVMSG #lab :Plan for Monday:
+   @batch=s17 PRIVMSG #lab :
+   @batch=s17 PRIVMSG #lab :first 350 bytes of a long line… 
+   @batch=s17;draft/multiline-concat PRIVMSG #lab :…the rest of it
+   BATCH -s17
+   ```
+
+   Lines keep their text exactly; a line over 350 bytes continues with
+   `draft/multiline-concat`. Without those capabilities (or if the server
+   refuses them, or the text is over its advertised `max-bytes` /
+   `max-lines`) it sends one `PRIVMSG` per non-blank line as before; a text
+   that would then need more than 20 lines fails with
+   `This message is too long for the IRC server, which does not take
+   multi-line messages, so it was not sent.` and nothing is sent;
 6. sends `QUIT` and marks the row `sent`, or `failed` with a readable
    `error`.
 
@@ -1497,7 +1533,7 @@ Body `{"conv": "#lab", "reply_to": "<msgid>", "text": "...", "send_at":
 | 403 | `conv` is an [archived channel](#archived-channels) (`{"error": "channel is archived"}`) |
 | 404 | The caller cannot see `conv` (not a member), a DM peer is not a configured account, or `reply_to` is not a visible message in `conv` |
 | 409 | The caller already has 50 pending rows |
-| 413 | Text over 8 KiB or over 20 lines |
+| 413 | Text over 16 KiB, or neither within 20 lines nor within one multiline batch (200 lines) |
 
 ### `PATCH /v1/scheduled/{id}`
 
@@ -1856,8 +1892,9 @@ thread's root msgid, so a click can open the thread:
 ```
 
 `conv` is the conversation address as the
-recipient uses it (`#channel` or `@peer`). `body` (the message text without
-control characters, at most 200 characters) is added only when the
+recipient uses it (`#channel` or `@peer`). `body` (the message text on one
+line: line breaks of a multiline message become one space; no control
+characters; at most 200 characters) is added only when the
 operator sets `push_preview = true`: by default no message text passes
 through the browser vendors' push relays.
 
@@ -1926,7 +1963,7 @@ The caller's subscriptions, oldest first. Keys are never returned.
 | 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message; unknown user group; unknown bookmark; unknown account or no avatar for `GET /v1/profiles/{account}/avatar`; profile writes addressed at another account |
 | 405 | Known route, wrong method |
 | 409 | Too many push subscriptions; custom emoji name taken; account name cannot carry an IRC ticket; 50 pending scheduled messages; scheduled message already sent, canceled, or being sent; user group handle is an account name, a config group, or over 200 groups; 50 bookmarks in one conversation |
-| 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB; scheduled text over 8 KiB or 20 lines; bookmark body over 8 KiB; avatar over 2 MiB; profile or status body over 8 KiB |
+| 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB; scheduled text over 16 KiB or too many lines; bookmark body over 8 KiB; avatar over 2 MiB; profile or status body over 8 KiB |
 | 415 | Custom emoji or avatar upload not multipart, or the image is not PNG/JPEG/GIF/WebP (avatars: PNG/JPEG/WebP) |
 | 429 | Login rate limit |
 | 500 | Database error (details only in the service log) |

@@ -14,6 +14,8 @@
 // Schedule for later: `scheduleButton` (beside Send) hands the text to
 // onSchedule(text), which resolves true once it is queued; the composer then
 // clears like a send. Commands cannot be scheduled.
+// onSend / onSchedule may return {ok: false, error}: the text stays and the
+// error shows inline (e.g. a message over the server's length limit).
 
 import { activeShortcodeQuery, applyShortcode, insertAt, itemValue } from '../core/emoji.js';
 import { activeSlashQuery, completeCommand, filterCommands, parseSlash } from '../core/slash.js';
@@ -261,7 +263,13 @@ export function createComposer({
       return;
     }
     setError('');
-    if (onSend(parsed ? parsed.escaped : text) !== false) cleared();
+    const r = onSend(parsed ? parsed.escaped : text);
+    if (r && typeof r === 'object') {
+      if (r.ok) cleared();
+      else setError(r.error || '');
+      return;
+    }
+    if (r !== false) cleared();
   }
 
   let scheduling = false;
@@ -283,7 +291,13 @@ export function createComposer({
     scheduling = true;
     let ok = false;
     try {
-      ok = Boolean(await onSchedule(parsed ? parsed.escaped : text));
+      const r = await onSchedule(parsed ? parsed.escaped : text);
+      if (r && typeof r === 'object') {
+        ok = Boolean(r.ok);
+        if (!ok && r.error) setError(r.error);
+      } else {
+        ok = Boolean(r);
+      }
     } catch {
       ok = false;
     } finally {

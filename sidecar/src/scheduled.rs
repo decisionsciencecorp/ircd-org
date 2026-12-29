@@ -11,7 +11,10 @@
 //! `irc_upstream`, signs in with SASL PLAIN, joins the channel (only if the
 //! author is still a member account), sends `PRIVMSG` (with
 //! `+draft/reply` for a thread reply), and waits for a `PONG` so a refusal
-//! numeric is seen before the row is marked sent. No account password is
+//! numeric is seen before the row is marked sent. When the server offers
+//! `batch` and `draft/multiline` (ircd org mode), text with a line break or
+//! longer than one line goes as one multiline batch, like the web client
+//! sends it; otherwise it is split into one `PRIVMSG` per line as before. No account password is
 //! ever stored or used, and there is no daemon plugin API: the worker is
 //! just another IRC client.
 //!
@@ -51,10 +54,18 @@ use crate::store::{self, Conv};
 
 /// Most pending rows one account may have.
 pub const MAX_PENDING: i64 = 50;
-/// Longest accepted text, in bytes.
-pub const MAX_TEXT_BYTES: usize = 8 * 1024;
-/// Most `PRIVMSG` lines one scheduled message may turn into.
+/// Longest accepted text, in bytes: ircd's multiline `max-bytes`.
+pub const MAX_TEXT_BYTES: usize = 16 * 1024;
+/// Most `PRIVMSG` lines one scheduled message may turn into when it is
+/// split one line per message (a server without `draft/multiline`).
 pub const MAX_LINES: usize = 20;
+/// ircd's advertised `draft/multiline` limits (the worker reads the
+/// server's own values when it connects).
+pub const MULTILINE_MAX_BYTES: usize = 16384;
+pub const MULTILINE_MAX_LINES: usize = 200;
+/// Text bytes per line of a multiline batch (ircd replays history in
+/// pieces of this size too).
+pub const WIRE_LINE_BYTES: usize = 350;
 /// Furthest ahead a message may be scheduled: 366 days.
 pub const MAX_AHEAD_MS: i64 = 366 * 24 * 3600 * 1000;
 /// Most rows `GET /v1/scheduled` returns.
@@ -290,8 +301,9 @@ pub fn irc_target(conv: &Conv, me: &str) -> (String, bool) {
     }
 }
 
-/// Text checks shared by create and edit: not blank, not too long, and not
-/// more than [`MAX_LINES`] lines once split for IRC.
+/// Text checks shared by create and edit: not blank, not too long, and
+/// either at most [`MAX_LINES`] lines once split for IRC or one multiline
+/// batch within ircd's limits.
 pub fn check_text(me: &str, conv: &Conv, text: &str) -> std::result::Result<(), Refused> {
     if text.trim().is_empty() {
         return Err(Refused::Empty);
@@ -304,7 +316,7 @@ pub fn check_text(me: &str, conv: &Conv, text: &str) -> std::result::Result<(), 
     if lines.is_empty() {
         return Err(Refused::Empty);
     }
-    if lines.len() > MAX_LINES {
+    if lines.len() > MAX_LINES && !fits_multiline(text) {
         return Err(Refused::TooLong);
     }
     Ok(())
@@ -716,6 +728,123 @@ pub fn outgoing_lines(text: &str, max: usize) -> Vec<String> {
         out.extend(split_by_bytes(clean, max));
     }
     out
+}
+
+/// Composer text as one multiline value, the way the web client sends it
+/// with `draft/multiline`: CR/LF and U+2028 become LF, control characters
+/// are dropped, trailing whitespace on each line is trimmed, and blank lines
+/// at the start and end go. Blank lines between paragraphs stay. Blank text
+/// gives an empty string.
+pub fn multiline_text(text: &str) -> String {
+    let unified = text.replace("\r\n", "\n").replace(['\r', LINE_SEP], "\n");
+    let lines: Vec<String> = unified
+        .split('\n')
+        .map(|l| {
+            let clean: String = l.chars().filter(|c| !is_control(*c)).collect();
+            clean.trim_end().to_string()
+        })
+        .collect();
+    let joined = lines.join("\n");
+    let joined = joined.trim_matches('\n');
+    if joined.trim().is_empty() {
+        String::new()
+    } else {
+        joined.to_string()
+    }
+}
+
+/// Split one line into pieces of at most `max` UTF-8 bytes that join back
+/// to exactly `line`, preferring a break after a space in the second half
+/// (the space ends the first piece). A whitespace-only piece joins the one
+/// before it: a concat line may not be blank. Same rule as the web client.
+pub fn split_wire_line(line: &str, max: usize) -> Vec<String> {
+    let max = max.max(4);
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let mut bytes = 0;
+        let mut j = i;
+        let mut last_space = None;
+        while j < chars.len() {
+            let b = chars[j].len_utf8();
+            if bytes + b > max {
+                break;
+            }
+            bytes += b;
+            if chars[j] == ' ' {
+                last_space = Some(j);
+            }
+            j += 1;
+        }
+        if j < chars.len() {
+            if let Some(ls) = last_space {
+                if ls > i && (ls - i) * 2 >= j - i {
+                    j = ls + 1;
+                }
+            }
+        }
+        let piece: String = chars[i..j].iter().collect();
+        match out.last_mut() {
+            Some(prev) if piece.trim().is_empty() => prev.push_str(&piece),
+            _ => out.push(piece),
+        }
+        i = j;
+    }
+    out
+}
+
+/// The lines of one multiline batch for `value` (from [`multiline_text`]):
+/// each line's text and whether it carries `draft/multiline-concat`. A blank
+/// line between paragraphs is an empty, non-concat line.
+pub fn multiline_lines(value: &str, max: usize) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    if value.is_empty() {
+        return out;
+    }
+    for seg in value.split('\n') {
+        if seg.is_empty() {
+            out.push((String::new(), false));
+            continue;
+        }
+        for (i, piece) in split_wire_line(seg, max).into_iter().enumerate() {
+            out.push((piece, i > 0));
+        }
+    }
+    out
+}
+
+/// Whether `text` fits one multiline batch within ircd's default limits.
+pub fn fits_multiline(text: &str) -> bool {
+    let value = multiline_text(text);
+    !value.is_empty()
+        && value.len() <= MULTILINE_MAX_BYTES
+        && multiline_lines(&value, WIRE_LINE_BYTES).len() <= MULTILINE_MAX_LINES
+}
+
+/// `(max_bytes, max_lines)` from a `draft/multiline` value such as
+/// `max-bytes=16384,max-lines=200`. A missing max-bytes is ircd's default;
+/// a missing max-lines means no line limit.
+pub fn parse_multiline_cap(value: &str) -> (usize, usize) {
+    let mut max_bytes = MULTILINE_MAX_BYTES;
+    let mut max_lines = usize::MAX;
+    for part in value.split(',') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let Ok(n) = v.parse::<usize>() else {
+            continue;
+        };
+        if n == 0 {
+            continue;
+        }
+        match k {
+            "max-bytes" => max_bytes = n,
+            "max-lines" => max_lines = n,
+            _ => {}
+        }
+    }
+    (max_bytes, max_lines)
 }
 
 /// Parse an RFC 3339 time (`2026-12-29T15:00:00Z`, optional fraction, `Z`
@@ -1400,8 +1529,15 @@ pub struct Delivery {
     pub target: String,
     pub channel: bool,
     pub reply_to: Option<String>,
+    /// One `PRIVMSG` per line, for a server without `draft/multiline`.
     pub lines: Vec<String>,
+    /// The whole text as one multiline value ([`multiline_text`]).
+    pub text: String,
 }
+
+/// Why a long message cannot go to a server without multiline support.
+const NO_MULTILINE: &str = "This message is too long for the IRC server, which does not take \
+                            multi-line messages, so it was not sent.";
 
 const MAYBE_SENT: &str =
     " The message may have been delivered; check the conversation before retrying.";
@@ -1472,17 +1608,20 @@ async fn converse(
     put(link, &format!("USER {} 0 * :Scheduled send", d.account)).await?;
 
     let mut caps: Vec<String> = Vec::new();
+    let mut multiline_value = String::new();
     loop {
         let m = next(link).await?;
         match m.command.as_str() {
             "CAP" if m.param(1).eq_ignore_ascii_case("LS") => {
                 let more = m.params.len() >= 4 && m.param(2) == "*";
-                caps.extend(
-                    m.last()
-                        .split(' ')
-                        .filter(|c| !c.is_empty())
-                        .map(|c| c.split('=').next().unwrap_or("").to_ascii_lowercase()),
-                );
+                for tok in m.last().split(' ').filter(|c| !c.is_empty()) {
+                    let (name, value) = tok.split_once('=').unwrap_or((tok, ""));
+                    let name = name.to_ascii_lowercase();
+                    if name == "draft/multiline" {
+                        multiline_value = value.to_string();
+                    }
+                    caps.push(name);
+                }
                 if !more {
                     break;
                 }
@@ -1501,13 +1640,41 @@ async fn converse(
                 .into(),
         );
     }
-    let req = if want_tags { "sasl message-tags" } else { "sasl" };
+    // One multiline batch when the text has a line break or is longer than
+    // one line and the server takes it (both caps, within its limits).
+    let has = |name: &str| caps.iter().any(|c| c == name);
+    let needs_batch = d.text.contains('\n') || d.lines.len() > 1;
+    let mut batch = if needs_batch && has("batch") && has("draft/multiline") {
+        let (max_bytes, max_lines) = parse_multiline_cap(&multiline_value);
+        let lines = multiline_lines(&d.text, WIRE_LINE_BYTES);
+        (!lines.is_empty() && d.text.len() <= max_bytes && lines.len() <= max_lines)
+            .then_some(lines)
+    } else {
+        None
+    };
+    if batch.is_none() && d.lines.len() > MAX_LINES {
+        return Err(NO_MULTILINE.into());
+    }
+    let plain_req = if want_tags { "sasl message-tags" } else { "sasl" };
+    let req = match &batch {
+        Some(_) if want_tags || has("message-tags") => "sasl message-tags batch draft/multiline",
+        Some(_) => "sasl batch draft/multiline",
+        None => plain_req,
+    };
     put(link, &format!("CAP REQ :{req}")).await?;
     loop {
         let m = next(link).await?;
         if m.command == "CAP" {
             match m.param(1).to_ascii_uppercase().as_str() {
                 "ACK" => break,
+                "NAK" if batch.is_some() => {
+                    // Without multiline the old split must fit.
+                    if d.lines.len() > MAX_LINES {
+                        return Err(NO_MULTILINE.into());
+                    }
+                    batch = None;
+                    put(link, &format!("CAP REQ :{plain_req}")).await?;
+                }
                 "NAK" => {
                     return Err("The IRC server refused the capabilities needed to sign in.".into())
                 }
@@ -1591,14 +1758,33 @@ async fn converse(
         .as_deref()
         .map(|r| format!("@+draft/reply={} ", escape_tag(r)))
         .unwrap_or_default();
-    for (i, line) in d.lines.iter().enumerate() {
-        if i >= BURST {
-            tokio::time::sleep(LINE_GAP).await;
+    if let Some(lines) = &batch {
+        // One message: nothing is delivered before `BATCH -`, and the server
+        // counts the batch as one line for flood control.
+        let r = format!("s{}", d.id);
+        put(link, &format!("{tags}BATCH +{r} draft/multiline {}", d.target)).await?;
+        for (text, concat) in lines {
+            let t = if *concat {
+                format!("@batch={r};draft/multiline-concat ")
+            } else {
+                format!("@batch={r} ")
+            };
+            put(link, &format!("{t}PRIVMSG {} :{text}", d.target)).await?;
         }
-        put(link, &format!("{tags}PRIVMSG {} :{line}", d.target))
+        put(link, &format!("BATCH -{r}"))
             .await
             .map_err(|e| format!("{e}{MAYBE_SENT}"))?;
         sent.store(true, Ordering::SeqCst);
+    } else {
+        for (i, line) in d.lines.iter().enumerate() {
+            if i >= BURST {
+                tokio::time::sleep(LINE_GAP).await;
+            }
+            put(link, &format!("{tags}PRIVMSG {} :{line}", d.target))
+                .await
+                .map_err(|e| format!("{e}{MAYBE_SENT}"))?;
+            sent.store(true, Ordering::SeqCst);
+        }
     }
     let token = format!("dsc-sched-{}", d.id);
     put(link, &format!("PING :{token}"))
@@ -1668,6 +1854,7 @@ pub fn prepare(conn: &Connection, due: &Due) -> Result<std::result::Result<Deliv
         channel,
         reply_to: (!due.reply_to.is_empty()).then(|| due.reply_to.clone()),
         lines,
+        text: multiline_text(&due.text),
     }))
 }
 
@@ -2041,6 +2228,48 @@ mod tests {
     }
 
     #[test]
+    fn multiline_text_matches_the_web_client() {
+        assert_eq!(multiline_text("\n\n  hello  \r\n\r\nworld\t\n\n"), "  hello\n\nworld");
+        assert_eq!(multiline_text("a\rb\u{2028}c"), "a\nb\nc");
+        assert_eq!(multiline_text("bo\u{2}ld\u{0} \u{85}x"), "bold x");
+        assert_eq!(multiline_text(" \n\t\n "), "");
+        assert_eq!(multiline_text("one\n\n\nthree"), "one\n\n\nthree");
+
+        let words: Vec<String> = (0..120).map(|i| format!("word{i}")).collect();
+        let line = words.join(" ");
+        let pieces = split_wire_line(&line, 50);
+        assert_eq!(pieces.concat(), line, "pieces join back exactly");
+        assert!(pieces.iter().all(|p| p.len() <= 50));
+        assert!(pieces[..pieces.len() - 1].iter().all(|p| p.ends_with(' ')));
+        let emoji = "😀".repeat(30);
+        let e = split_wire_line(&emoji, 10);
+        assert_eq!(e.concat(), emoji);
+        assert!(e.iter().all(|p| p.len() <= 10));
+        let spaced = format!("{}{}b", "a".repeat(8), " ".repeat(12));
+        let s = split_wire_line(&spaced, 8);
+        assert_eq!(s.concat(), spaced);
+        assert!(s.iter().all(|p| !p.trim().is_empty()), "no blank concat piece");
+        assert!(split_wire_line("", 8).is_empty());
+
+        let long = "x".repeat(WIRE_LINE_BYTES + 10);
+        let value = format!("first\n\n{long}\nlast");
+        let lines = multiline_lines(&value, WIRE_LINE_BYTES);
+        let shape: Vec<(usize, bool)> = lines.iter().map(|(t, c)| (t.len(), *c)).collect();
+        assert_eq!(shape, [(5, false), (0, false), (WIRE_LINE_BYTES, false), (10, true), (4, false)]);
+        assert!(multiline_lines("", WIRE_LINE_BYTES).is_empty());
+
+        assert!(fits_multiline("a\n\nb"));
+        assert!(!fits_multiline(" \n "));
+        assert!(!fits_multiline(&"y".repeat(MULTILINE_MAX_BYTES + 1)));
+        assert!(fits_multiline(&"y".repeat(MULTILINE_MAX_BYTES)));
+        assert!(!fits_multiline(&"a\n".repeat(MULTILINE_MAX_LINES + 1)));
+
+        assert_eq!(parse_multiline_cap("max-bytes=16384,max-lines=200"), (16384, 200));
+        assert_eq!(parse_multiline_cap("max-bytes=4096"), (4096, usize::MAX));
+        assert_eq!(parse_multiline_cap("max-bytes=0,max-lines=x,odd,y=2"), (MULTILINE_MAX_BYTES, usize::MAX));
+    }
+
+    #[test]
     fn outgoing_lines_match_the_web_client() {
         assert_eq!(outgoing_lines("hi\n\n  \nthere  \r\nyou", 400), ["hi", "there", "you"]);
         assert_eq!(outgoing_lines("a\u{1}b\u{3}c", 400), ["abc"]);
@@ -2207,7 +2436,11 @@ mod tests {
         assert_eq!(c(&lab, "", "x", now - MIN).unwrap_err(), Refused::Past);
         assert_eq!(c(&lab, "", "x", now + MAX_AHEAD_MS + 1).unwrap_err(), Refused::TooFar);
         assert_eq!(c(&lab, "", " \n ", now + MIN).unwrap_err(), Refused::Empty);
-        let many = "line\n".repeat(MAX_LINES + 1);
+        // More than MAX_LINES lines is fine as one multiline batch ...
+        let paragraphs = "line\n\n".repeat(MAX_LINES + 1);
+        assert!(check_text("alice", &lab, &paragraphs).is_ok());
+        // ... but not past the batch's line limit.
+        let many = "line\n".repeat(MULTILINE_MAX_LINES + 1);
         assert_eq!(c(&lab, "", &many, now + MIN).unwrap_err(), Refused::TooLong);
         assert_eq!(c(&side, "", "x", now + MIN).unwrap_err(), Refused::NotVisible);
         assert_eq!(c(&lab, "s1", "x", now + MIN).unwrap_err(), Refused::BadReply);
@@ -2465,6 +2698,12 @@ mod tests {
         join_error: bool,
         privmsg_error: bool,
         no_message_tags: bool,
+        /// Offer `batch` and `draft/multiline` (ircd org mode).
+        multiline: bool,
+        /// Answer `BATCH -` with `FAIL BATCH MULTILINE_MAX_BYTES`.
+        batch_fail: bool,
+        /// Refuse a `CAP REQ` that asks for `draft/multiline`.
+        nak_multiline: bool,
     }
 
     type Lines = Arc<Mutex<Vec<String>>>;
@@ -2495,10 +2734,17 @@ mod tests {
                     ":srv CAP * LS * :sasl=PLAIN server-time".to_string(),
                     if script.no_message_tags {
                         ":srv CAP * LS :echo-message".to_string()
+                    } else if script.multiline {
+                        ":srv CAP * LS :message-tags echo-message batch \
+                         draft/multiline=max-bytes=16384,max-lines=200"
+                            .to_string()
                     } else {
                         ":srv CAP * LS :message-tags echo-message".to_string()
                     },
                 ],
+                "REQ" if script.nak_multiline && m.last().contains("draft/multiline") => {
+                    vec![format!(":srv CAP {n} NAK :{}", m.last())]
+                }
                 "REQ" => vec![format!(":srv CAP {n} ACK :{}", m.last())],
                 "END" => vec![
                     format!(":srv 001 {n} :Welcome to DSC"),
@@ -2525,6 +2771,10 @@ mod tests {
             "JOIN" => vec![
                 format!(":{n}!{n}@dsc.local JOIN {}", m.param(0)),
                 format!(":srv 366 {n} {} :End of /NAMES list.", m.param(0)),
+            ],
+            "BATCH" if script.batch_fail && m.param(0).starts_with('-') => vec![
+                ":srv FAIL BATCH MULTILINE_MAX_BYTES 16384 :Multiline batch max-bytes exceeded"
+                    .to_string(),
             ],
             "PRIVMSG" if script.privmsg_error => {
                 vec![format!(":srv 404 {n} {} :Cannot send to channel", m.param(0))]
@@ -2777,6 +3027,100 @@ mod tests {
         assert!(lines.contains(&"WS-PONG hi".to_string()), "answered the ping: {lines:?}");
         assert!(lines.contains(&"PRIVMSG #lab :over websocket".to_string()));
         assert_ticket_login(&lines);
+    }
+
+    #[tokio::test]
+    async fn multiline_server_gets_one_batch() {
+        let fx = Fx::with_scheduled();
+        seed(&fx);
+        let peer = fake_irc(Script { multiline: true, ..Script::default() }, false).await;
+        let ctx = worker_ctx(&fx, peer.url.clone());
+        let now = now_ms();
+        let long = "word ".repeat(100);
+        let text = format!("Para one\n\nPara two  \n{}", long.trim_end());
+        let id = queue(&fx, &Conv::channel("#lab"), "c2", &text, now);
+        let short = queue(&fx, &Conv::dm("alice", "bob"), "", "just one line", now + 2 * MIN);
+        assert_eq!(run_once(&ctx, now + MIN).await.unwrap(), 1);
+        assert_eq!(row(&fx, id).status, "sent", "{:?}", row(&fx, id));
+
+        let lines = peer.lines();
+        assert!(lines.contains(&"CAP REQ :sasl message-tags batch draft/multiline".to_string()));
+        let open = lines
+            .iter()
+            .position(|l| *l == format!("@+draft/reply=c2 BATCH +s{id} draft/multiline #lab"))
+            .expect("opening BATCH with the reply tag");
+        let close = lines.iter().position(|l| *l == format!("BATCH -s{id}")).expect("closed");
+        let body: Vec<&String> = lines[open + 1..close].iter().collect();
+        assert_eq!(body[0], &format!("@batch=s{id} PRIVMSG #lab :Para one"));
+        assert_eq!(body[1], &format!("@batch=s{id} PRIVMSG #lab :"));
+        assert_eq!(body[2], &format!("@batch=s{id} PRIVMSG #lab :Para two"));
+        assert!(body[4].starts_with(&format!("@batch=s{id};draft/multiline-concat PRIVMSG #lab :")));
+        let rebuilt: String = body[3..]
+            .iter()
+            .map(|l| l.split_once(" :").unwrap().1)
+            .collect();
+        assert_eq!(rebuilt, long.trim_end(), "concat pieces rebuild the line");
+        assert!(!lines.iter().any(|l| l.starts_with("@+draft/reply=c2 PRIVMSG")));
+        assert!(close < lines.iter().position(|l| *l == format!("PING :dsc-sched-{id}")).unwrap());
+
+        // A single short line stays one plain PRIVMSG, without the batch caps.
+        let peer2 = fake_irc(Script { multiline: true, ..Script::default() }, false).await;
+        assert_eq!(run_once(&worker_ctx(&fx, peer2.url.clone()), now + 3 * MIN).await.unwrap(), 1);
+        assert_eq!(row(&fx, short).status, "sent");
+        let lines = peer2.lines();
+        assert!(lines.contains(&"CAP REQ :sasl".to_string()));
+        assert!(lines.contains(&"PRIVMSG bob :just one line".to_string()));
+        assert!(!lines.iter().any(|l| l.contains("BATCH")));
+    }
+
+    #[tokio::test]
+    async fn multiline_refusals_and_fallbacks() {
+        let fx = Fx::with_scheduled();
+        seed(&fx);
+        let now = now_ms();
+        let lab = Conv::channel("#lab");
+        let bob = Conv::dm("alice", "bob");
+
+        // FAIL BATCH: the row fails with the server's reason.
+        let peer = fake_irc(Script { multiline: true, batch_fail: true, ..Script::default() }, false).await;
+        let id = queue(&fx, &lab, "", "one\ntwo", now);
+        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN).await.unwrap();
+        let r = row(&fx, id);
+        assert_eq!(r.status, "failed");
+        assert_eq!(
+            r.error.as_deref(),
+            Some("The IRC server refused the message: Multiline batch max-bytes exceeded")
+        );
+        assert!(peer.lines().contains(&"CAP REQ :sasl message-tags batch draft/multiline".to_string()));
+
+        // NAK for multiline: retried without it, sent the old way.
+        let peer = fake_irc(Script { multiline: true, nak_multiline: true, ..Script::default() }, false).await;
+        let id = queue(&fx, &bob, "", "first\n\nsecond", now + MIN);
+        run_once(&worker_ctx(&fx, peer.url.clone()), now + 2 * MIN).await.unwrap();
+        assert_eq!(row(&fx, id).status, "sent", "{:?}", row(&fx, id));
+        let lines = peer.lines();
+        assert!(lines.contains(&"CAP REQ :sasl".to_string()));
+        let sends: Vec<_> = lines.iter().filter(|l| l.contains("PRIVMSG")).collect();
+        assert_eq!(sends, ["PRIVMSG bob :first", "PRIVMSG bob :second"]);
+
+        // No multiline and more than MAX_LINES lines: refused, nothing sent.
+        let tall = "line\n".repeat(MAX_LINES + 5);
+        let peer = fake_irc(Script::default(), false).await;
+        let id = queue(&fx, &lab, "", &tall, now + 2 * MIN);
+        run_once(&worker_ctx(&fx, peer.url.clone()), now + 3 * MIN).await.unwrap();
+        let r = row(&fx, id);
+        assert_eq!(r.status, "failed");
+        assert_eq!(r.error.as_deref(), Some(NO_MULTILINE));
+        assert!(!peer.lines().iter().any(|l| l.contains("PRIVMSG") || l.starts_with("CAP REQ")));
+
+        // Multiline NAK with a text the old split cannot carry.
+        let peer = fake_irc(Script { multiline: true, nak_multiline: true, ..Script::default() }, false).await;
+        let id = queue(&fx, &lab, "", &tall, now + 3 * MIN);
+        run_once(&worker_ctx(&fx, peer.url.clone()), now + 4 * MIN).await.unwrap();
+        let r = row(&fx, id);
+        assert_eq!(r.status, "failed");
+        assert_eq!(r.error.as_deref(), Some(NO_MULTILINE));
+        assert!(!peer.lines().iter().any(|l| l.contains("PRIVMSG")));
     }
 
     #[tokio::test]

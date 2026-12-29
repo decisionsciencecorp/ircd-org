@@ -110,12 +110,19 @@ export function normalizeChannelName(input, maxLen = 50) {
 
 // ---------------------------------------------------------------- incoming
 
-/** Remove mIRC formatting codes and other controls from received text. */
+// Controls except LF: a multi-line message (draft/multiline) keeps its line breaks.
+const CONTROL_KEEP_LF_RE = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g;
+
+/**
+ * Remove mIRC formatting codes and other controls from received text.
+ * Line breaks stay (CRLF / CR become LF) so multi-line messages render.
+ */
 export function stripFormatting(text) {
   return String(text)
     .replace(/\u0003(\d{1,2}(,\d{1,2})?)?/g, '')
     .replace(/\u0004[0-9a-fA-F]{6}(,[0-9a-fA-F]{6})?/g, '')
-    .replace(CONTROL_RE, '');
+    .replace(/\r\n?/g, '\n')
+    .replace(CONTROL_KEEP_LF_RE, '');
 }
 
 /** Parse a CTCP ACTION ("\x01ACTION text\x01"). Returns the text or null. */

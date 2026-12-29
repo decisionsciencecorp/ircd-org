@@ -610,6 +610,40 @@ mod tests {
     }
 
     #[test]
+    fn multiline_records_keep_their_line_breaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db(dir.path());
+        // EVENT-LOG.md section 13: one record whose text is the combined
+        // value, LFs included (JSON-escaped on the wire).
+        let line = br##"{"v":1,"ts":"2026-12-29T10:00:00.000Z","msgid":"dsc4190","command":"PRIVMSG","prefix":"alice!alice@dsc.local","account":"alice","target_account":null,"target":"#lab","text":"  hello  \n\nhow is everyone?","tags":{"+note":"x"}}"##;
+        assert_eq!(apply_line(&conn, line).unwrap(), Applied::Message);
+        let got = store::get_message(&conn, "dsc4190").unwrap().unwrap();
+        assert_eq!(got.text, "  hello  \n\nhow is everyone?");
+        let hits = |word: &str| -> i64 {
+            conn.query_row(
+                "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH ?1",
+                [word],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(hits("everyone"), 1, "search sees words after a line break");
+        assert_eq!(hits("hello"), 1);
+
+        // A multiline edit replaces the whole text.
+        let mut edit = with_tags(
+            rec("dse-2", "PRIVMSG", Some("alice"), "#lab"),
+            json!({"+dsc/edit": "dsc4190"}),
+        );
+        edit["text"] = Value::from("new\n\nparagraphs");
+        assert_eq!(apply(&conn, &edit), Applied::Edited);
+        let got = store::get_message(&conn, "dsc4190").unwrap().unwrap();
+        assert_eq!(got.text, "new\n\nparagraphs");
+        assert_eq!(hits("paragraphs"), 1);
+        assert_eq!(hits("everyone"), 0);
+    }
+
+    #[test]
     fn dms_need_both_accounts() {
         let dir = tempfile::tempdir().unwrap();
         let conn = db(dir.path());

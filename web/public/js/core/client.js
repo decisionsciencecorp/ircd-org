@@ -25,8 +25,19 @@ import {
   splitFrame,
 } from './irc.js';
 import { isQuoteId, oldestSelector, QUOTE_TAG } from './messages.js';
-import { forwardBody } from './forward.js';
+import { FORWARD_PLACEHOLDER, forwardBody } from './forward.js';
 import { isGroupDmName, reactTag, replyTag, TAGS, unreactTag } from './meta.js';
+import {
+  batchLines,
+  createMultilineAssembler,
+  MULTILINE_CAP,
+  multilineFailText,
+  multilinePlan,
+  needsBatch,
+  normalizeMultiline,
+  overLimitMessage,
+  parseMultilineCap,
+} from './multiline.js';
 import { createPacer } from './pacer.js';
 import { authenticateChunks, plainPayload, SASL_FAILURE_NUMERICS } from './sasl.js';
 import {
@@ -122,6 +133,10 @@ export function createClient({
   let open = false;
   let phase = 'idle'; // idle | refreshing | connecting | cap | capreq | sasl | registering | ready
   let enabled = new Set();
+  let capValues = new Map(); // lowercased advertised cap -> value
+  const multiline = createMultilineAssembler();
+  let batchSeq = 0;
+  let lastBatch = null; // {target, kind}: the batch a FAIL BATCH answers
   let capCollector = createCapLsCollector();
   let capRetry = 0;
   let isupport = {};
@@ -153,8 +168,9 @@ export function createClient({
   }
 
   function trackDmSend(line) {
-    const m = /^(?:@(\S+) )?(?:PRIVMSG|TAGMSG) ([^\s#&]+)/.exec(line);
-    if (!m) return;
+    // A multiline batch counts once, by its opening line.
+    const m = /^(?:@(\S+) )?(?:PRIVMSG|TAGMSG|BATCH \+\S+ draft\/multiline) ([^\s#&]+)/.exec(line);
+    if (!m || (m[1] && /(?:^|;)batch=/.test(m[1]))) return;
     const key = casefold(m[2]);
     const list = recentDmSends(key);
     list.push({ typing: Boolean(m[1] && m[1].startsWith(`${TYPING_TAG}=`)), at: now() });
@@ -254,6 +270,8 @@ export function createClient({
     dmSends.clear();
     pacer.reset();
     history.reset();
+    multiline.reset();
+    lastBatch = null;
     if (s) {
       s.onopen = s.onmessage = s.onclose = s.onerror = null;
       try {
@@ -273,6 +291,7 @@ export function createClient({
     dropSocket();
     phase = 'connecting';
     enabled = new Set();
+    capValues = new Map();
     capCollector = createCapLsCollector();
     capRetry = 0;
     isupport = {};
@@ -362,6 +381,7 @@ export function createClient({
     open = false;
     pacer.reset();
     history.reset();
+    multiline.reset();
     if (regTimer !== null) timers.clearTimeout(regTimer);
     regTimer = null;
     phase = 'idle';
@@ -432,6 +452,7 @@ export function createClient({
     if (sub === 'LS') {
       const full = capCollector.feed(msg.params);
       if (!full || phase !== 'cap') return;
+      capValues = new Map([...full].map(([k, v]) => [k.toLowerCase(), v]));
       if (!saslSupportsPlain(full)) {
         fatal(MESSAGES.noSasl);
         return;
@@ -458,7 +479,7 @@ export function createClient({
       // CAP REQ is atomic. Retry without optional caps, then with sasl alone.
       capRetry += 1;
       if (capRetry === 1) {
-        requestCaps(lastCapRequest.filter((c) => c !== 'echo-message'));
+        requestCaps(lastCapRequest.filter((c) => c !== 'echo-message' && c !== MULTILINE_CAP));
       } else if (capRetry === 2) {
         requestCaps(['sasl']);
       } else {
@@ -744,8 +765,15 @@ export function createClient({
   }
 
   function handleLine(raw) {
-    const msg = parseLine(raw);
+    let msg = parseLine(raw);
     if (!msg) return;
+    // A draft/multiline batch (live, or nested in CHATHISTORY) becomes one
+    // PRIVMSG/NOTICE once it closes; its lines are never messages of their own.
+    const ml = multiline.feed(msg);
+    if (ml) {
+      if (!ml.message) return;
+      msg = ml.message;
+    }
     if (history.capture(msg)) return;
     const p = msg.params;
     const time = parseServerTime(msg.tags.time) ?? now();
@@ -862,10 +890,14 @@ export function createClient({
       case 'INVITE':
         if (p[1] && isSelf(state, p[0])) dispatch({ type: 'invite', channel: p[1], from: msg.nick });
         return;
-      case 'FAIL':
-        if ((p[0] || '').toUpperCase() === 'CHATHISTORY') history.error(null, p[p.length - 1]);
+      case 'FAIL': {
+        const cmd = (p[0] || '').toUpperCase();
+        const batchFail = cmd === 'BATCH' ? multilineFailText(p) : null;
+        if (cmd === 'CHATHISTORY') history.error(null, p[p.length - 1]);
+        else if (batchFail) onBatchFail(batchFail, time);
         else dispatch({ type: 'toast', text: p[p.length - 1] || 'The server rejected a request.' });
         return;
+      }
       default:
         break;
     }
@@ -1010,6 +1042,53 @@ export function createClient({
     }
   }
 
+  /** FAIL BATCH MULTILINE_*: the last batch we sent was refused, nothing was delivered. */
+  function onBatchFail(text, time) {
+    const b = lastBatch;
+    lastBatch = null;
+    if (b && b.kind === 'message' && getConversation(state, b.target)) {
+      dispatch({ type: 'sendFailed', target: b.target, reason: text, time });
+    } else {
+      dispatch({ type: 'toast', text });
+    }
+  }
+
+  // ------------------------------------------------------------ outgoing text
+
+  /** {maxBytes, maxLines} when this connection sends multiline batches, else null. */
+  function multilineLimits() {
+    if (!hasCap('batch') || !hasCap(MULTILINE_CAP)) return null;
+    return parseMultilineCap(capValues.get(MULTILINE_CAP));
+  }
+
+  /**
+   * How `text` goes to `target`. With draft/multiline: one PRIVMSG when it
+   * is a single short line, else one batch ({plan}), or {error} when it is
+   * over the server's limits (nothing is ever split silently). Without it:
+   * `legacy(singleLineBytes)` gives the payloads, as before.
+   * Returns {parts: [...]} | {plan} | {error}; `parts` is empty for blank text.
+   */
+  function outgoing(target, text, legacy) {
+    const nick = selfNick() || '';
+    const single = maxMessageBytes({ nick, user: nick, target });
+    const limits = multilineLimits();
+    if (!limits) return { parts: legacy(single) };
+    const value = normalizeMultiline(text);
+    if (!value) return { parts: [] };
+    if (!needsBatch(value, single)) return { parts: [value] };
+    const plan = multilinePlan(value, limits);
+    if (!plan.ok) return { error: overLimitMessage(plan, limits) };
+    return { plan };
+  }
+
+  /** Queue one multiline batch as a single paced unit. */
+  function sendBatch(target, plan, tags, kind) {
+    batchSeq += 1;
+    const ref = `ml${batchSeq}`;
+    lastBatch = { target, kind };
+    pacer.enqueueGroup(batchLines(ref, 'PRIVMSG', target, plan, tags));
+  }
+
   // ------------------------------------------------------------ public API
 
   function ready() {
@@ -1141,17 +1220,30 @@ export function createClient({
     },
 
     /**
-     * Send composer text to a conversation. Returns the number of lines queued.
-     * With `replyTo` (a msgid) every line is a thread reply.
+     * Send composer text to a conversation. Returns the number of messages
+     * queued (0 when nothing was sent). With draft/multiline, text with a
+     * line break or longer than one line is one batch (1); without it, one
+     * PRIVMSG per line as before. With `replyTo` (a msgid) it is a thread reply.
      */
     sendMessage(target, text, { replyTo = null } = {}) {
       if (!target) return 0;
       if (!requireReady()) return 0;
       if (replyTo && !requireTags()) return 0;
-      const nick = selfNick();
-      const parts = outgoingMessages(text, maxMessageBytes({ nick, user: nick, target }));
+      const out = outgoing(target, text, (single) => outgoingMessages(text, single));
+      if (out.error) {
+        dispatch({ type: 'toast', text: out.error });
+        return 0;
+      }
       const echo = hasCap('echo-message');
       const tags = replyTo ? { [TAGS.reply]: replyTo } : null;
+      if (out.plan) {
+        // One message: the local copy holds exactly the value the echo carries.
+        localSeq += 1;
+        dispatch({ type: 'localEcho', id: `local-${localSeq}`, target, text: out.plan.text, time: now(), pending: echo, replyTo });
+        sendBatch(target, out.plan, tags, 'message');
+        return 1;
+      }
+      const parts = out.parts;
       for (const part of parts) {
         localSeq += 1;
         dispatch({ type: 'localEcho', id: `local-${localSeq}`, target, text: part, time: now(), pending: echo, replyTo });
@@ -1267,18 +1359,27 @@ export function createClient({
     },
 
     /**
-     * Forward message `quoteId` to `target`: one PRIVMSG tagged
+     * Forward message `quoteId` to `target`: one message tagged
      * `+dsc/quote=<quoteId>` whose text is the note (or the placeholder).
-     * Only the msgid goes on the wire, never the quoted text.
+     * With draft/multiline the note keeps its line breaks (one batch);
+     * without it, the note is one line. Only the msgid goes on the wire,
+     * never the quoted text.
      */
     sendForward(target, quoteId, note = '') {
       if (!target || !isQuoteId(quoteId)) return false;
       if (!requireReady() || !requireTags()) return false;
-      const nick = selfNick();
-      const body = splitByBytes(forwardBody(note), maxMessageBytes({ nick, user: nick, target }))[0];
+      const text = normalizeMultiline(note) ? String(note) : FORWARD_PLACEHOLDER;
+      const out = outgoing(target, text, (single) => [splitByBytes(forwardBody(note), single)[0]]);
+      if (out.error) {
+        dispatch({ type: 'toast', text: out.error });
+        return false;
+      }
+      const body = out.plan ? out.plan.text : out.parts[0];
+      const tags = { [QUOTE_TAG]: quoteId };
       localSeq += 1;
       dispatch({ type: 'localEcho', id: `local-${localSeq}`, target, text: body, time: now(), pending: hasCap('echo-message'), quoteId });
-      sendLine(serializeLine('PRIVMSG', [target, body], { [QUOTE_TAG]: quoteId }, { trailing: true }));
+      if (out.plan) sendBatch(target, out.plan, tags, 'message');
+      else sendLine(serializeLine('PRIVMSG', [target, body], tags, { trailing: true }));
       return true;
     },
 
@@ -1293,19 +1394,44 @@ export function createClient({
       return true;
     },
 
-    /** Replace the text of our own message. Multi-line text is joined. */
+    /**
+     * Replace the text of our own message. With draft/multiline the new text
+     * keeps its line breaks (a batch with `+dsc/edit` on the opening line);
+     * without it, multi-line text is joined into one line as before.
+     */
     editMessage(target, msgid, text) {
-      const lines = composerLines(text);
-      if (!target || !msgid || !lines.length) return false;
+      if (!target || !msgid) return false;
+      const out = outgoing(target, text, (single) => {
+        const lines = composerLines(text);
+        return lines.length ? [splitByBytes(lines.join(' '), single)[0]] : [];
+      });
+      if (!out.error && !out.plan && !out.parts.length) return false;
       if (!requireReady() || !requireTags()) return false;
-      const nick = selfNick();
-      const body = splitByBytes(lines.join(' '), maxMessageBytes({ nick, user: nick, target }))[0];
+      if (out.error) {
+        dispatch({ type: 'toast', text: out.error });
+        return false;
+      }
+      const body = out.plan ? out.plan.text : out.parts[0];
       const action = { type: 'edit', target, msgid, text: body, ...selfSender() };
       dispatch(action);
       if (!action.result) return false;
-      sendLine(serializeLine('PRIVMSG', [target, body], { [TAGS.edit]: msgid }, { trailing: true }));
+      if (out.plan) sendBatch(target, out.plan, { [TAGS.edit]: msgid }, 'edit');
+      else sendLine(serializeLine('PRIVMSG', [target, body], { [TAGS.edit]: msgid }, { trailing: true }));
       return true;
     },
+
+    /**
+     * Would `text` go to `target` as it stands? {ok: true}, or {ok: false,
+     * error} when it is over the server's multiline limits (the composer
+     * keeps the text and shows `error`). Never sends anything.
+     */
+    checkMessage(target, text) {
+      const out = outgoing(target || '*', text, () => []);
+      return out.error ? { ok: false, error: out.error } : { ok: true };
+    },
+
+    /** {maxBytes, maxLines} when multi-line messages are available, else null. */
+    multilineLimits,
 
     /** Delete our own message. */
     deleteMessage(target, msgid) {

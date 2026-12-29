@@ -6,6 +6,7 @@ import { dayLabel, formatFull, formatTime } from '../core/format.js';
 import { describeSendAt } from '../core/scheduled.js';
 import { casefold } from '../core/irc.js';
 import { lineText, nickFromPrefix } from '../core/meta.js';
+import { flattenText } from '../core/multiline.js';
 import { convDisplay, highlightSegments } from '../core/search.js';
 import { h } from './dom.js';
 import { icon } from './icons.js';
@@ -24,7 +25,8 @@ function preview(m) {
   if (!m) return '';
   if (m.deleted) return 'This message was deleted.';
   if (m.file) return `${m.file.name}`;
-  return lineText(m.text).text;
+  // A list row is one line: a multi-line message reads with spaces.
+  return flattenText(lineText(m.text).text);
 }
 
 /** Loading / error / empty line for a list. */
@@ -88,7 +90,7 @@ export function renderActivity(container, list, { now, onJump, onMore, title = c
                 ? h('span', { class: 'activity-tag', dataset: { testid: 'activity-tag' } }, ACTIVITY_TAG[it.kind])
                 : null,
             ),
-            h('span', { class: 'view-item-text', dataset: { testid: 'activity-text' } }, it.text || ''),
+            h('span', { class: 'view-item-text', dataset: { testid: 'activity-text' } }, flattenText(it.text || '')),
           ),
           when(it.ts, now),
         ),

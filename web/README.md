@@ -132,6 +132,17 @@ browser ──https/wss──▶ gateway (Python stdlib) ──wss──▶ dsc-
   its own PRIVMSG with control characters stripped, and long lines are split by
   bytes. URLs are linkified safely. Consecutive messages are grouped, with
   timestamps and day separators. Rendering uses `textContent` only.
+- **Long and multi-paragraph messages** (slice 20): on an ircd in org mode
+  (`batch` + `draft/multiline`), a message with line breaks or longer than
+  one IRC line is sent as **one** message, blank lines between paragraphs
+  included, and arrives, reloads, and searches as one. Thread replies,
+  edits, forwards, and scheduled sends work the same way. A message over
+  the server's limit (16,384 bytes by default) is not sent: it stays in the
+  composer with "This message is N characters over the limit…". Without the
+  capability, the old one-message-per-line split is kept. Older messages that
+  used the U+2028 line encoding still render as lines. Lists, search
+  results, and notifications show a multi-line message on one line.
+  Rules: `core/multiline.js`.
 - **@mentions**: typing `@` opens a member picker (arrows, Enter/Tab, Escape).
   Mentions are highlighted, more strongly when they mention you.
 - **Broadcasts and groups**: in a channel the picker also offers `@channel`,

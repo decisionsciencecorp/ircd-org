@@ -4,6 +4,7 @@
 // core/mobile.js; this file only draws them. Text via textContent only.
 
 import { historyPlan, viewportBox } from '../core/mobile.js';
+import { flattenText } from '../core/multiline.js';
 import { h, setText } from './dom.js';
 import { icon } from './icons.js';
 
@@ -64,7 +65,7 @@ export function openActionSheet(dialog, { msg, items, reactions, onReact, onActi
     close();
     fn();
   };
-  const preview = msg.text ? msg.text.split('\n')[0].slice(0, 140) : '';
+  const preview = msg.text ? flattenText(msg.text).slice(0, 140) : '';
   const rows = items.filter((it) => it.id !== 'react');
   const showReactions = items.some((it) => it.id === 'react');
   dialog.replaceChildren(

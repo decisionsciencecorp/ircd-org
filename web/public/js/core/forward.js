@@ -78,7 +78,8 @@ export function quoteView(msg, { live = true, title = (label) => label } = {}) {
     convTitle: title(q.conv) || q.conv,
     author: q.account || 'Someone',
     time: q.time,
-    text: q.deleted ? DELETED_TEXT : line.text,
+    // Old block messages encoded line breaks as U+2028.
+    text: q.deleted ? DELETED_TEXT : line.text.replace(/\u2028/g, '\n'),
     action: !q.deleted && line.kind === 'action',
   };
 }

@@ -1,6 +1,10 @@
 // Capability negotiation helpers.
 
-/** Caps this client knows how to use. echo-message is optional (may NAK / be absent). */
+/**
+ * Caps this client knows how to use. echo-message is optional (may NAK / be
+ * absent). draft/multiline (ircd org mode) needs batch too; it is last so
+ * the request is unchanged on servers that do not offer it.
+ */
 export const WANTED_CAPS = [
   'sasl',
   'message-tags',
@@ -10,6 +14,7 @@ export const WANTED_CAPS = [
   'away-notify',
   'draft/chathistory',
   'echo-message',
+  'draft/multiline',
 ];
 
 /** Parse a CAP LS / ACK value list into Map(name -> value|''). */

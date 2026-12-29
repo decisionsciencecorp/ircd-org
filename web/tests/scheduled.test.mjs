@@ -247,7 +247,7 @@ test('store: the 50-pending cap and reset', async () => {
 
 // ---------------------------------------------------------------- composer: Schedule for later
 
-function composerFixture({ onSchedule } = {}) {
+function composerFixture({ onSchedule, onSend } = {}) {
   const form = document.createElement('form');
   const input = document.createElement('textarea');
   const list = document.createElement('ul');
@@ -270,7 +270,10 @@ function composerFixture({ onSchedule } = {}) {
     input,
     list,
     getCandidates: () => [],
-    onSend: (t) => sent.push(t),
+    onSend: (t) => {
+      sent.push(t);
+      return onSend ? onSend(t) : undefined;
+    },
     onInput: (t) => inputs.push(t),
     errorEl,
     scheduleButton: button,
@@ -340,6 +343,32 @@ test('Schedule for later: text typed while the picker is open is kept', async ()
   resolve(true);
   assert.equal(await done, true);
   assert.equal(f.input.value, 'first, then more');
+});
+
+test('Composer: {ok: false, error} keeps the text and shows the error (over the limit)', async () => {
+  let verdict = { ok: false, error: 'This message is 5 characters over the limit of 10.' };
+  const f = composerFixture({ onSend: () => verdict, onSchedule: () => Promise.resolve(verdict) });
+  f.c.setScheduleAvailable(true);
+  f.type('a long message');
+  f.input.dispatch('keydown', { key: 'Enter' });
+  assert.deepEqual(f.sent, ['a long message']);
+  assert.equal(f.input.value, 'a long message', 'kept');
+  assert.equal(f.errorEl.hidden, false);
+  assert.match(f.errorEl.textContent, /5 characters over/);
+  f.type('a long message!');
+  assert.equal(f.errorEl.hidden, true, 'typing clears the error');
+  assert.equal(await f.c.schedule(), false);
+  assert.equal(f.input.value, 'a long message!');
+  assert.match(f.errorEl.textContent, /5 characters over/);
+  verdict = { ok: false };
+  assert.equal(await f.c.schedule(), false);
+  verdict = { ok: true };
+  assert.equal(await f.c.schedule(), true);
+  assert.equal(f.input.value, '', 'scheduled: cleared');
+  f.type('short');
+  f.input.dispatch('keydown', { key: 'Enter' });
+  assert.equal(f.input.value, '', 'sent: cleared');
+  assert.equal(f.errorEl.hidden, true);
 });
 
 // ---------------------------------------------------------------- the picker
