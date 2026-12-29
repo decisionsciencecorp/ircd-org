@@ -134,10 +134,21 @@
             <button id="user-menu-button" class="me-btn" data-testid="user-menu-button" aria-haspopup="true" aria-expanded="false">
               <span id="self-presence" class="presence" data-testid="self-presence"></span>
               <span id="self-user" class="me-name" data-testid="self-user"></span>
+              <span id="self-status-slot" class="self-status-slot"></span>
               <span id="self-status" class="me-status" data-testid="self-status"></span>
               <span id="self-dnd" class="self-dnd" data-testid="self-dnd" title="Notifications paused" aria-label="Notifications paused" role="img" data-icon="moon" data-icon-size="14" hidden></span>
             </button>
             <div id="user-menu" class="menu" data-testid="user-menu" hidden>
+              <div id="user-menu-profile-items" class="user-menu-profile-items" hidden>
+                <button id="user-menu-status" type="button" class="btn btn-quiet user-menu-item" data-testid="user-menu-status">
+                  <span id="user-menu-status-glyph" class="user-menu-glyph" data-icon="smile" data-icon-size="16"></span>
+                  <span id="user-menu-status-label">Set a status</span>
+                </button>
+                <button id="user-menu-profile" type="button" class="btn btn-quiet user-menu-item" data-testid="user-menu-profile">
+                  <span class="user-menu-glyph" data-icon="user" data-icon-size="16"></span>
+                  <span>Edit profile</span>
+                </button>
+              </div>
               <form id="away-form" class="away-form" data-testid="away-form">
                 <label for="away-message">Status</label>
                 <input id="away-message" data-testid="away-message" placeholder="Away message (optional)" maxlength="200">
@@ -385,6 +396,52 @@
         <button id="forward-send" type="submit" class="btn btn-primary" data-testid="forward-send" disabled>Forward</button>
       </footer>
     </form>
+  </dialog>
+
+  <dialog id="profile-dialog" class="dialog profile-dialog" data-testid="profile-dialog" aria-labelledby="profile-dialog-title">
+    <form id="profile-form" class="dialog-body" novalidate>
+      <header class="dialog-head"><h2 id="profile-dialog-title">Edit profile</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
+      <div class="profile-avatar-row">
+        <span id="profile-avatar-preview" class="profile-avatar-preview" data-testid="profile-avatar-preview"></span>
+        <div class="profile-avatar-actions">
+          <button id="profile-avatar-upload" type="button" class="btn btn-small" data-testid="profile-avatar-upload">Upload photo</button>
+          <button id="profile-avatar-remove" type="button" class="btn btn-small btn-quiet" data-testid="profile-avatar-remove" hidden>Remove photo</button>
+          <input id="profile-avatar-input" class="visually-hidden" type="file" accept="image/png,image/jpeg,image/webp" tabindex="-1" aria-hidden="true" data-testid="profile-avatar-input">
+          <span class="muted dialog-hint">PNG, JPEG, or WebP, up to 2 MB.</span>
+        </div>
+      </div>
+      <label for="profile-display-name">Display name</label>
+      <input id="profile-display-name" data-testid="profile-display-name" maxlength="64" autocomplete="off">
+      <label for="profile-title">Title</label>
+      <input id="profile-title" data-testid="profile-title" maxlength="80" autocomplete="off">
+      <label for="profile-bio">Bio</label>
+      <textarea id="profile-bio" class="profile-bio" data-testid="profile-bio" rows="3" maxlength="280"></textarea>
+      <label for="profile-timezone">Time zone</label>
+      <select id="profile-timezone" class="profile-timezone" data-testid="profile-timezone"></select>
+      <p id="profile-error" class="login-error" data-testid="profile-error" role="alert" hidden></p>
+      <footer class="dialog-foot"><button type="button" class="btn" data-close data-testid="profile-cancel">Cancel</button><button id="profile-save" type="submit" class="btn btn-primary" data-testid="profile-save">Save</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="status-dialog" class="dialog status-dialog" data-testid="status-dialog" aria-labelledby="status-dialog-title">
+    <div class="dialog-body">
+      <header class="dialog-head"><h2 id="status-dialog-title">Set a status</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
+      <div class="status-input-row">
+        <button id="status-emoji-button" type="button" class="status-emoji-btn" data-testid="status-emoji-button" aria-expanded="false" aria-controls="status-picker"></button>
+        <input id="status-text" data-testid="status-text" maxlength="120" placeholder="What's your status?" aria-label="Status text" autocomplete="off">
+        <button id="status-emoji-remove" type="button" class="icon-btn" data-testid="status-emoji-remove" title="Remove emoji" aria-label="Remove emoji" data-icon="close" data-icon-size="14" hidden></button>
+      </div>
+      <div id="status-picker" class="status-picker" data-testid="status-picker" hidden></div>
+      <label for="status-expiry">Clear after</label>
+      <select id="status-expiry" class="status-expiry" data-testid="status-expiry"></select>
+      <label class="check"><input id="status-away" type="checkbox" data-testid="status-away"> Also show me as away</label>
+      <p id="status-error" class="login-error" data-testid="status-error" role="alert" hidden></p>
+      <footer class="dialog-foot">
+        <button id="status-clear" type="button" class="btn btn-quiet status-clear" data-testid="status-clear" hidden>Clear status</button>
+        <button type="button" class="btn" data-close data-testid="status-cancel">Cancel</button>
+        <button id="status-save" type="button" class="btn btn-primary" data-testid="status-save">Save</button>
+      </footer>
+    </div>
   </dialog>
 
   <dialog id="topic-dialog" class="dialog" data-testid="topic-dialog">

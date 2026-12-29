@@ -16,6 +16,9 @@ const ICONS = {
     ['path', { d: 'M9 9.5v.5M15 9.5v.5' }],
   ],
   thread: [['path', { d: 'M4 5h16v10h-8l-5 4v-4H4z' }], ['path', { d: 'M8 9h8M8 12h5' }]],
+  // A text-only custom status: a speech bubble with a dot.
+  status: [['path', { d: 'M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-7l-4 3v-3H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z' }], ['circle', { cx: 12, cy: 10.5, r: 1.4, fill: 'currentColor', stroke: 'none' }]],
+  user: [['circle', { cx: 12, cy: 8, r: 4 }], ['path', { d: 'M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6' }]],
   more: [
     ['circle', { cx: 5, cy: 12, r: 1.6, fill: 'currentColor', stroke: 'none' }],
     ['circle', { cx: 12, cy: 12, r: 1.6, fill: 'currentColor', stroke: 'none' }],

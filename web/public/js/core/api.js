@@ -579,6 +579,28 @@ export function createApi({
       request('PUT', `/v1/groups/${seg(handle)}`, { json: { members: [...(members || [])].map(String), description: String(description ?? '') } }),
     deleteGroup: (handle) => request('DELETE', `/v1/groups/${seg(handle)}`),
 
+    // ---------------------------------------------------------------- profiles
+    /** {profiles: [profile, ...]}: every configured account; 404 on an older sidecar. */
+    profiles: () => get('/v1/profiles'),
+    /** The caller's own display_name / title / bio / timezone; returns the profile. */
+    putProfile: (fields) => request('PUT', '/v1/profile', { json: { ...(fields || {}) } }),
+    /** {emoji, text, expires_at}; returns the profile. */
+    putStatus: ({ emoji = '', text = '', expires_at = null } = {}) =>
+      request('PUT', '/v1/profile/status', { json: { emoji: String(emoji), text: String(text), expires_at } }),
+    deleteStatus: () => request('DELETE', '/v1/profile/status'),
+    /** Upload `file` (a Blob) as the caller's avatar; multipart field `avatar`. Returns the profile. */
+    putAvatar(file, { FormData: FD = globalThis.FormData } = {}) {
+      const form = new FD();
+      form.append('avatar', file, String(file?.name || 'avatar'));
+      return request('PUT', '/v1/profile/avatar', { form });
+    },
+    deleteAvatar: () => request('DELETE', '/v1/profile/avatar'),
+    /** An avatar as a Blob (fetched with the bearer token, never via URL). */
+    avatarBlob(account, avatarId) {
+      if (!account || !FILE_ID_RE.test(String(avatarId))) return Promise.reject(new ApiError(400, 'bad avatar'));
+      return request('GET', `/v1/profiles/${seg(account)}/avatar`, { query: { v: avatarId }, as: 'blob' });
+    },
+
     // ---------------------------------------------------------------- Web Push
     /** {public_key}; 404 when the sidecar has no [push]. */
     pushVapidKey: () => get('/v1/push/vapid-public-key'),

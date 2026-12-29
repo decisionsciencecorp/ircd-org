@@ -52,6 +52,9 @@ pub struct Config {
     /// Custom emoji directory. Default: `emoji` beside the database.
     #[serde(default)]
     pub emoji_dir: Option<PathBuf>,
+    /// Profile avatar directory. Default: `avatars` beside the database.
+    #[serde(default)]
+    pub avatars_dir: Option<PathBuf>,
     /// Largest accepted upload, in bytes.
     #[serde(default = "default_max_upload")]
     pub max_upload_bytes: u64,
@@ -199,6 +202,18 @@ impl Config {
         }
     }
 
+    /// Where profile avatars live: `avatars_dir`, or `avatars` beside the
+    /// database.
+    pub fn avatars_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.avatars_dir {
+            return dir.clone();
+        }
+        match self.db.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join("avatars"),
+            _ => PathBuf::from("avatars"),
+        }
+    }
+
     fn validate(&mut self) -> Result<()> {
         if self.max_upload_bytes == 0 {
             bail!("max_upload_bytes must be greater than 0");
@@ -299,6 +314,7 @@ mod tests {
         assert_eq!(cfg.max_upload_bytes, DEFAULT_MAX_UPLOAD);
         assert_eq!(cfg.files_dir(), PathBuf::from("files"));
         assert_eq!(cfg.emoji_dir(), PathBuf::from("emoji"));
+        assert_eq!(cfg.avatars_dir(), PathBuf::from("avatars"));
         assert!(cfg.push.is_none(), "push is off unless configured");
         assert!(cfg.session_secret_file.is_none(), "tickets are off unless configured");
         assert!(!cfg.persist_sessions, "sessions are memory-only by default");
@@ -404,6 +420,7 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.files_dir(), PathBuf::from("/var/h/files"));
         assert_eq!(cfg.emoji_dir(), PathBuf::from("/var/h/emoji"));
+        assert_eq!(cfg.avatars_dir(), PathBuf::from("/var/h/avatars"));
         let cfg = Config::from_toml(&format!(
             "{MIN}files_dir = \"/srv/up\"\nmax_upload_bytes = 10\n"
         ))
@@ -412,6 +429,8 @@ mod tests {
         assert_eq!(cfg.max_upload_bytes, 10);
         let cfg = Config::from_toml(&format!("{MIN}emoji_dir = \"/srv/emoji\"\n")).unwrap();
         assert_eq!(cfg.emoji_dir(), PathBuf::from("/srv/emoji"));
+        let cfg = Config::from_toml(&format!("{MIN}avatars_dir = \"/srv/avatars\"\n")).unwrap();
+        assert_eq!(cfg.avatars_dir(), PathBuf::from("/srv/avatars"));
         assert!(Config::from_toml(&format!("{MIN}max_upload_bytes = 0\n")).is_err());
     }
 

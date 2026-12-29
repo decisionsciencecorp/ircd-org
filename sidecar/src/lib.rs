@@ -10,7 +10,8 @@
 //! do-not-disturb preferences, custom sidebar sections, conversation
 //! bookmarks (with channel operator status from org-mode `JOIN` / `OP` /
 //! `DEOP` records), channel descriptions and archive state (from `ARCHIVE` /
-//! `UNARCHIVE` records; archived channels are read-only), and Web Push notifications for DMs, mentions,
+//! `UNARCHIVE` records; archived channels are read-only), user profiles
+//! (display name, title, bio, time zone, avatar, custom status), and Web Push notifications for DMs, mentions,
 //! and `@channel` / `@here` broadcasts (held back by mutes and DND). With the daemon's
 //! session secret it also mints IRC session tickets, so a reloaded browser
 //! signs back in without a password,
@@ -37,6 +38,7 @@ pub mod messages;
 pub mod ops;
 pub mod pins;
 pub mod prefs;
+pub mod profiles;
 pub mod push;
 pub mod quotes;
 pub mod saves;
@@ -111,6 +113,8 @@ pub async fn start(cfg: &Config) -> Result<Running> {
     files::prepare_dir(&files_dir)?;
     let emoji_dir = cfg.emoji_dir();
     emoji::prepare_dir(&emoji_dir)?;
+    let avatars_dir = cfg.avatars_dir();
+    profiles::prepare_dir(&avatars_dir)?;
     let push = match &cfg.push {
         Some(p) => Some(Arc::new(push::Push::from_config(p)?)),
         None => {
@@ -186,6 +190,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         cors_origin: cfg.cors_origin.clone(),
         files_dir,
         emoji_dir,
+        avatars_dir,
         max_upload_bytes: cfg.max_upload_bytes,
         push,
         tickets,
@@ -254,6 +259,9 @@ mod tests {
         let emoji = dir.path().join("db").join("emoji");
         let mode = std::fs::metadata(emoji).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "emoji directory is private");
+        let avatars = dir.path().join("db").join("avatars");
+        let mode = std::fs::metadata(avatars).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "avatar directory is private");
     }
 
     #[tokio::test(flavor = "multi_thread")]

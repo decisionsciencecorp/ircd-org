@@ -81,6 +81,12 @@ session_ttl_secs = 3600
 # database.
 # emoji_dir = "/var/lib/ircd-history/emoji"
 
+# Where profile avatars are stored. Forced to 0700; each image is 0600 under
+# a random id, and replacing or removing an avatar deletes the old file.
+# Avatars are capped at 2 MiB and must be PNG, JPEG, or WebP. Default: an
+# "avatars" directory beside the database.
+# avatars_dir = "/var/lib/ircd-history/avatars"
+
 # Largest accepted upload, in bytes. Default 20 MiB.
 max_upload_bytes = 20971520
 

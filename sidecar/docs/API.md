@@ -930,6 +930,120 @@ malformed names). Headers:
 Uploader only. `204`; `403` for another account; `404` for an unknown name.
 Removes the row and the bytes.
 
+## Profiles
+
+Every configured account has a profile. Any signed-in account can read all
+of them; an account can change only its own. The write routes live under
+`/v1/profile` (singular) and take no account: there is no route that
+writes another account's profile, and request bodies reject unknown fields
+(an `account` field included) with `400`. Do-not-disturb state is not part
+of a profile.
+
+Avatars are stored in `avatars_dir` (default `avatars` beside the
+database, forced to `0700`) under a random 32-hex-character id, each file
+`0600`. Replacing or removing an avatar deletes the old file. `avatar_id`
+changes on every upload, so clients can use it as a cache key.
+
+### Profile object
+
+```json
+{
+  "account": "alice",
+  "display_name": "Alice Liddell",
+  "title": "SRE",
+  "bio": "On call this week.\nPing me in #ops.",
+  "timezone": "America/Chicago",
+  "avatar_id": "3f9c0a7d1e2b4c5d6e7f8091a2b3c4d5",
+  "status_emoji": ":party_parrot:",
+  "status_text": "Launch day",
+  "status_expires_at": "2026-12-29T23:00:00.000Z"
+}
+```
+
+Unset strings are `""`; `avatar_id` and `status_expires_at` are `null`
+when unset. An account that never saved a profile reads as all empty.
+
+| Field | Rule |
+|---|---|
+| `display_name` | trimmed, at most 64 characters, no control or bidi control characters |
+| `title` | trimmed, at most 80 characters, same rule |
+| `bio` | trimmed, at most 280 characters, newline allowed, no other control characters |
+| `timezone` | an IANA name by shape: 1 to 3 `/`-separated segments, each starting with an ASCII capital and made of ASCII letters, digits, `_`, `-`, `+` (`UTC`, `America/Chicago`, `America/Argentina/Buenos_Aires`, `Etc/GMT+5`); not looked up in a zone database |
+| `status_emoji` | at most 32 bytes: Unicode emoji (ZWJ sequences, skin tones, flags, keycaps) or a custom emoji reference `:name:` (the name need not exist) |
+| `status_text` | trimmed, at most 120 characters, no control characters |
+| `status_expires_at` | RFC 3339, normalized to UTC (`...Z`); must be in the future when set |
+
+### `GET /v1/profiles`
+
+Every configured account (the same list as `GET /v1/people`), sorted the
+same way. A status whose `status_expires_at` has passed is cleared (in the
+database too) before the list is read.
+
+```json
+{"profiles": [ ...profile object..., ... ]}
+```
+
+### `PUT /v1/profile`
+
+The caller's own `display_name`, `title`, `bio`, and `timezone`. Omitted
+or `null` fields stay unchanged; `""` clears one. Returns the full
+profile object. Body at most 8 KiB.
+
+```json
+{"display_name": "Alice Liddell", "timezone": "America/Chicago"}
+```
+
+`400` for a bad value or any other field (`account`, `avatar_id`,
+`status_text`, ...).
+
+### `PUT /v1/profile/status`
+
+```json
+{"emoji": "🌴", "text": "Out sick", "expires_at": "2026-12-30T17:00:00Z"}
+```
+
+At least one of `emoji` / `text` (empty strings count as absent);
+`expires_at` is optional (`null` or omitted: no expiry). Replaces the
+whole status: an omitted half is cleared. Returns the profile object.
+`400` for no emoji and no text, a bad emoji or text, an `expires_at` that
+is malformed or not in the future, or an unknown field.
+
+### `DELETE /v1/profile/status`
+
+Clears the caller's status. `200` with the profile object (also when
+there was none).
+
+### `PUT /v1/profile/avatar`
+
+`multipart/form-data` with exactly one part: a file field named `avatar`.
+At most 2 MiB, PNG, JPEG, or WebP by magic bytes; the part's declared
+`Content-Type` and filename are ignored. GIF and SVG are refused.
+
+| Status | Meaning |
+|---|---|
+| 200 | The profile object, with the new `avatar_id` |
+| 400 | Malformed form, no `avatar` file field, extra parts, empty image |
+| 413 | Image over 2 MiB (or form body over 2 MiB + 16 KiB) |
+| 415 | Not `multipart/form-data`, or the image is not PNG/JPEG/WebP |
+
+### `DELETE /v1/profile/avatar`
+
+Removes the caller's avatar (row and file). `200` with the profile object
+(also when there was none).
+
+### `GET /v1/profiles/{account}/avatar`
+
+The bytes, with a bearer token (`401` without). `404` for an unknown
+account, an account without an avatar, or a stored file that is missing or
+no longer an avatar type. The account name compares case-insensitively.
+Clients may append `?v=<avatar_id>`; the query is ignored. Headers:
+
+- `Content-Type`: detected from the stored bytes
+- `X-Content-Type-Options: nosniff`
+- `Content-Security-Policy: sandbox`
+- `Cache-Control: private, no-store`
+- `Content-Disposition: inline`
+
 ## Edits and deletes
 
 These come from the event log, not from HTTP:
@@ -1634,17 +1748,17 @@ The caller's subscriptions, oldest first. Keys are never returned.
 
 | Code | When |
 |---|---|
-| 200 | OK (also: an existing unnamed group DM reused) |
+| 200 | OK (also: an existing unnamed group DM reused; profile, status, and avatar writes and deletes) |
 | 201 | File or custom emoji uploaded, push subscription saved, group DM created, message scheduled, user group created, bookmark added |
 | 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete, custom emoji delete, push unsubscribe, finished scheduled message removed, user group deleted, bookmark removed |
-| 400 | Bad body, bad `limit`/`offset`/`before`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name, bad emoji form or name, bad or reserved user group handle, bad group members, bad sidebar sections, bad bookmark title or URL, unknown `has:` search modifier |
+| 400 | Bad body, bad `limit`/`offset`/`before`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name, bad emoji form or name, bad or reserved user group handle, bad group members, bad sidebar sections, bad bookmark title or URL, unknown `has:` search modifier, bad profile field or status, unknown field in a profile or status body, bad avatar form |
 | 401 | Missing or invalid token, wrong login |
 | 403 | Channel tags for a non-member; deleting someone else's file or custom emoji; changing user groups without `group_admins`; removing someone else's bookmark without being a channel operator |
-| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message; unknown user group; unknown bookmark |
+| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message; unknown user group; unknown bookmark; unknown account or no avatar for `GET /v1/profiles/{account}/avatar`; profile writes addressed at another account |
 | 405 | Known route, wrong method |
 | 409 | Too many push subscriptions; custom emoji name taken; account name cannot carry an IRC ticket; 50 pending scheduled messages; scheduled message already sent, canceled, or being sent; user group handle is an account name, a config group, or over 200 groups; 50 bookmarks in one conversation |
-| 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB; scheduled text over 8 KiB or 20 lines; bookmark body over 8 KiB |
-| 415 | Custom emoji upload not multipart, or the image is not PNG/JPEG/GIF/WebP |
+| 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB; scheduled text over 8 KiB or 20 lines; bookmark body over 8 KiB; avatar over 2 MiB; profile or status body over 8 KiB |
+| 415 | Custom emoji or avatar upload not multipart, or the image is not PNG/JPEG/GIF/WebP (avatars: PNG/JPEG/WebP) |
 | 429 | Login rate limit |
 | 500 | Database error (details only in the service log) |
 | 503 | Session table full |

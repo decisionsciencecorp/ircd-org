@@ -12,6 +12,7 @@ import { casefold } from '../core/irc.js';
 import { tokenize } from '../core/text.js';
 import { h } from './dom.js';
 import { icon } from './icons.js';
+import { statusBadge } from './profile-ui.js';
 
 /** `:name:` as an image, a sized placeholder while it loads, or text if it failed. */
 export function customEmojiNode(name, customEmoji, { testid = 'custom-emoji' } = {}) {
@@ -341,9 +342,39 @@ export function messageNode(msg, header, opts) {
       : null;
 
   const showHeader = header && kind !== 'system';
-  const left = showHeader
-    ? h('div', { class: 'msg-avatar', 'aria-hidden': 'true', style: { '--hue': String(nickHue(msg.author)) } }, initials(msg.author))
-    : h('div', { class: 'msg-gutter' }, kind === 'system' ? '' : formatTime(msg.time));
+  // Profiles (opts.profiles: {view, open(msg, anchor), now}): the avatar
+  // image, the display name, and the status. The nick stays in data-author
+  // and is what mentions and replies use.
+  const prof = opts.profiles || null;
+  const who = msg.account || msg.author;
+  const avatarUrl = showHeader && prof && prof.view && msg.author ? prof.view.avatarUrl(who) : null;
+  const shown = prof && prof.view && msg.author ? prof.view.name(who) : msg.author || '';
+  const openProfile = prof && prof.open && msg.author ? (e) => prof.open(msg, e.currentTarget) : null;
+  let left;
+  if (!showHeader) {
+    left = h('div', { class: 'msg-gutter' }, kind === 'system' ? '' : formatTime(msg.time));
+  } else if (openProfile) {
+    left = h(
+      'button',
+      {
+        type: 'button',
+        class: avatarUrl ? 'msg-avatar has-image' : 'msg-avatar',
+        tabindex: '-1',
+        title: `View profile of ${shown}`,
+        'aria-label': `View profile of ${shown}`,
+        style: { '--hue': String(nickHue(msg.author)) },
+        dataset: { testid: 'avatar', where: 'message', account: who, image: String(Boolean(avatarUrl)) },
+        onclick: openProfile,
+      },
+      avatarUrl ? h('img', { src: avatarUrl, alt: '', draggable: 'false' }) : initials(msg.author),
+    );
+  } else {
+    left = h(
+      'div',
+      { class: avatarUrl ? 'msg-avatar has-image' : 'msg-avatar', 'aria-hidden': 'true', style: { '--hue': String(nickHue(msg.author)) } },
+      avatarUrl ? h('img', { src: avatarUrl, alt: '', draggable: 'false' }) : initials(msg.author),
+    );
+  }
 
   const pinned = msg.pinned
     ? h('div', { class: 'msg-pinned', dataset: { testid: 'pinned-marker' } }, icon('pin', { size: 12 }), ' Pinned')
@@ -373,7 +404,18 @@ export function messageNode(msg, header, opts) {
     'div',
     { class: 'msg-body' },
     pinned,
-    showHeader ? h('div', { class: 'msg-meta' }, h('span', { class: 'msg-author', dataset: { testid: 'message-author' } }, msg.author || ''), time, state) : null,
+    showHeader
+      ? h(
+          'div',
+          { class: 'msg-meta' },
+          openProfile
+            ? h('button', { type: 'button', class: 'msg-author', title: msg.author, dataset: { testid: 'message-author', nick: msg.author }, onclick: openProfile }, shown)
+            : h('span', { class: 'msg-author', dataset: { testid: 'message-author' } }, shown),
+          prof && prof.view && msg.author ? statusBadge(prof.view, who, { where: 'message', customEmoji: opts.customEmoji || null, now: prof.now || Date.now() }) : null,
+          time,
+          state,
+        )
+      : null,
     textNode,
     quote,
     attachment,

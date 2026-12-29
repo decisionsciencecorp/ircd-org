@@ -52,6 +52,7 @@ const SHELL = [
   '/js/core/notify-prefs.js',
   '/js/core/pacer.js',
   '/js/core/permalink.js',
+  '/js/core/profiles.js',
   '/js/core/push.js',
   '/js/core/sasl.js',
   '/js/core/scheduled.js',
@@ -72,6 +73,7 @@ const SHELL = [
   '/js/ui/messages-view.js',
   '/js/ui/mobile-shell.js',
   '/js/ui/panels.js',
+  '/js/ui/profile-ui.js',
   '/js/ui/schedule-dialog.js',
   '/js/ui/switcher.js',
 ];

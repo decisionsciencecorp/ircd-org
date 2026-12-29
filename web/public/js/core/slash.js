@@ -9,6 +9,7 @@
 import { isChannelName } from './irc.js';
 import { isGroupDmName } from './meta.js';
 import { DND_PRESETS } from './notify-prefs.js';
+import { parseStatusArgs } from './profiles.js';
 import { isValidNick } from './text.js';
 
 /**
@@ -27,7 +28,7 @@ export const COMMANDS = Object.freeze([
   { name: 'leave', args: '', description: 'Leave this conversation' },
   { name: 'mute', args: '', description: 'Mute or unmute this conversation' },
   { name: 'dnd', args: '[30m|1h|2h|tomorrow|quiet|off]', description: 'Pause notifications (default 1h)' },
-  { name: 'status', args: '<text>', description: 'Set a status (coming soon)', pending: true },
+  { name: 'status', args: '[emoji] [text] | clear', description: 'Set or clear your status' },
 ].map((c) => Object.freeze(c)));
 
 const BY_NAME = new Map(COMMANDS.map((c) => [c.name, c]));
@@ -111,11 +112,13 @@ const done = { ok: true };
  * ctx: {client, conversation: {name, type, joined}|null, replyTo: msgid|null,
  *       leave(conv)?: the app's own leave flow (confirmations, navigation),
  *       notify?: the features object (isOk, muteOf, mute, unmute,
- *       pauseNotifications, resumeNotifications); its calls report their own errors}
+ *       pauseNotifications, resumeNotifications); its calls report their own errors,
+ *       profiles?: {isOk(), setStatus({emoji, text}), clearStatus(), openStatus()};
+ *       its calls report their own errors}
  * -> {ok: true} | {ok: false, error}
  * Never sends a chat message for an unknown or pending command.
  */
-export function runSlash(parsed, { client, conversation = null, replyTo = null, leave = null, notify = null } = {}) {
+export function runSlash(parsed, { client, conversation = null, replyTo = null, leave = null, notify = null, profiles = null } = {}) {
   if (!parsed || parsed.escaped !== undefined) return fail(SLASH_ERRORS.empty);
   const { name, args } = parsed;
   if (!name) return fail(SLASH_ERRORS.empty);
@@ -214,6 +217,16 @@ export function runSlash(parsed, { client, conversation = null, replyTo = null, 
       if (!notify || !notify.isOk()) return fail(SLASH_ERRORS.noSidecar(cmd.name));
       if (choice === 'off') notify.resumeNotifications();
       else notify.pauseNotifications(choice);
+      return done;
+    }
+
+    case 'status': {
+      if (!profiles || !profiles.isOk()) return fail(SLASH_ERRORS.noSidecar(cmd.name));
+      const p = parseStatusArgs(args);
+      if (p.error) return fail(p.error);
+      if (p.open) profiles.openStatus();
+      else if (p.clear) profiles.clearStatus();
+      else profiles.setStatus(p.set);
       return done;
     }
 

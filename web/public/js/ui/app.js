@@ -36,6 +36,7 @@ import {
   withoutHash,
 } from '../core/permalink.js';
 import { browseSections, confirmText, isModeratable, maskLabel, messageMenuActions, moderationItems, MODERATION_TEXT } from '../core/moderation.js';
+import { presenceOf, shownName } from '../core/profiles.js';
 import { createPush } from '../core/push.js';
 import { createScheduled, describeSendAt } from '../core/scheduled.js';
 import { highlightTerms, SEARCH_HINTS } from '../core/search.js';
@@ -66,6 +67,7 @@ import { $, clear, h, setText } from './dom.js';
 import { createEmojiPicker } from './emoji-picker.js';
 import { hydrateIcons, icon } from './icons.js';
 import { renderMessages } from './messages-view.js';
+import { avatarNode, createProfileEditor, createStatusEditor, profileCard, statusBadge } from './profile-ui.js';
 import { createScheduleDialog } from './schedule-dialog.js';
 import { createShortcutsDialog, createSwitcher } from './switcher.js';
 import {
@@ -560,6 +562,128 @@ async function main() {
     if (client.hasUnsent()) e.preventDefault();
   });
 
+  // ---------------------------------------------------------------- profiles
+  // core/profiles.js keeps the list, statuses, and avatar blob URLs; these
+  // are the user menu entries, the two dialogs, and the profile card.
+  const profiles = features.profiles;
+  /** The store for rendering once the sidecar listed profiles; else null (nicks and initials). */
+  const profileView = () => (features.enabled && profiles.loaded ? profiles : null);
+  const profilesOn = () => Boolean(features.enabled && features.isOk() && profiles.available !== false);
+  const selfName = () => state.self.account || state.self.nick || '';
+  const isSelfName = (name) =>
+    Boolean(name) && [state.self.nick, state.self.account].some((n) => n && casefold(n) === casefold(name));
+  /** The name to show for a person: the display name when set, else exactly `nick`. */
+  const personName = (nick) => shownName(profileView()?.get(nick) || null, nick);
+  const profileEditor = createProfileEditor({
+    dialog: $('profile-dialog'),
+    profiles,
+    self: selfName,
+    createObjectURL: (b) => URL.createObjectURL(b),
+    revokeObjectURL: (u) => URL.revokeObjectURL(u),
+    $,
+  });
+  const statusEditor = createStatusEditor({
+    dialog: $('status-dialog'),
+    profiles,
+    self: selfName,
+    recents: emojiRecents,
+    customEmoji: () => (emojiOn() ? customEmoji : null),
+    $,
+  });
+  function profileGate() {
+    closePopover();
+    userMenu.hidden = true;
+    $('user-menu-button').setAttribute('aria-expanded', 'false');
+    if (profilesOn()) return true;
+    client.toast(NOTICES.needsApi);
+    return false;
+  }
+  function openProfileEditor() {
+    if (profileGate()) profileEditor.open();
+  }
+  function openStatusEditor() {
+    if (profileGate()) {
+      if (emojiOn()) customEmoji.ensureLoaded();
+      statusEditor.open();
+    }
+  }
+  $('user-menu-profile').addEventListener('click', openProfileEditor);
+  $('user-menu-status').addEventListener('click', openStatusEditor);
+  async function reportProfileResult(p) {
+    const res = await p;
+    if (!res.ok) client.toast(res.error);
+    return res;
+  }
+  // `/status` (core/slash.js): no expiry; its errors are toasts.
+  const slashProfiles = {
+    isOk: () => profilesOn(),
+    setStatus: (st) => reportProfileResult(profiles.setStatus({ ...st, expiry: 'never' })),
+    clearStatus: () => reportProfileResult(profiles.clearStatus()),
+    openStatus: () => openStatusEditor(),
+  };
+
+  /** Presence for the card: DND is known only for yourself. */
+  function cardPresence(nick) {
+    if (isSelfName(nick)) return presenceOf({ away: state.self.away, dnd: features.dndActive() });
+    return presenceOf({ offline: userOffline(state, nick), away: userAway(state, nick) });
+  }
+  let profileCardFor = null; // {nick, sig} while the popover shows a profile card
+  function cardNode(nick) {
+    return profileCard({
+      view: profileView(),
+      nick,
+      isSelf: isSelfName(nick),
+      presence: cardPresence(nick),
+      customEmoji: emojiView(),
+      now: Date.now(),
+      onMessage: () => {
+        closePopover();
+        if (!client.openDm(nick)) return;
+        if (NARROW.matches) ui.membersOpen = false;
+        showConversation('list');
+        if (!NARROW.matches && !TOUCH.matches) composer.focus();
+        schedule();
+      },
+      onEdit: openProfileEditor,
+      onStatus: openStatusEditor,
+    });
+  }
+  const cardSig = (nick) => [side().profilesRev, customEmoji?.rev, cardPresence(nick), Math.floor(Date.now() / 60_000)].join('|');
+  /** Open (or, from the same anchor, close) the profile card for `nick`. */
+  function openProfileCard(nick, anchor) {
+    if (!nick || !anchor) return;
+    if (!pop.hidden && popAnchor === anchor && profileCardFor) {
+      closePopover();
+      return;
+    }
+    if (profilesOn()) profiles.ensureLoaded();
+    ui.toolsFor = null;
+    closePopover();
+    pop.classList.add('profile-pop'); // sized before openPopover measures it
+    openPopover(anchor, cardNode(nick));
+    profileCardFor = { nick, sig: cardSig(nick) };
+  }
+  /** Keep an open card current (an avatar loaded, a status changed, presence). */
+  function refreshProfileCard() {
+    if (!profileCardFor || pop.hidden) return;
+    const sig = cardSig(profileCardFor.nick);
+    if (sig === profileCardFor.sig) return;
+    profileCardFor.sig = sig;
+    const focused = pop.contains(document.activeElement) ? document.activeElement.dataset.testid : null;
+    pop.replaceChildren(cardNode(profileCardFor.nick));
+    if (focused) pop.querySelector(`[data-testid="${focused}"]`)?.focus();
+  }
+  function renderSelfProfile() {
+    const view = profileView();
+    setText($('self-user'), personName(state.self.nick || ''));
+    $('self-user').title = view && state.self.nick && personName(state.self.nick) !== state.self.nick ? `@${state.self.nick}` : '';
+    const badge = view && state.self.nick ? statusBadge(view, selfName(), { where: 'self', customEmoji: emojiView(), now: Date.now() }) : null;
+    $('self-status-slot').replaceChildren(...(badge ? [badge] : []));
+    $('user-menu-profile-items').hidden = !profilesOn();
+    const st = view ? view.status(selfName()) : null;
+    setText($('user-menu-status-label'), st ? 'Update your status' : 'Set a status');
+  }
+
   // Members panel
   function toggleMembers(open = !ui.membersOpen) {
     ui.membersOpen = open;
@@ -573,7 +697,7 @@ async function main() {
   function wireDialog(dialog) {
     for (const b of dialog.querySelectorAll('[data-close]')) b.addEventListener('click', () => dialog.close());
   }
-  for (const id of ['create-dialog', 'invite-dialog', 'dm-dialog', 'topic-dialog', 'rename-dialog', 'schedule-dialog', 'forward-dialog', 'bookmark-dialog']) wireDialog($(id));
+  for (const id of ['create-dialog', 'invite-dialog', 'dm-dialog', 'topic-dialog', 'rename-dialog', 'schedule-dialog', 'forward-dialog', 'bookmark-dialog', 'profile-dialog', 'status-dialog']) wireDialog($(id));
 
   // ---------------------------------------------------------------- bookmarks
   // core/bookmarks.js holds the list, the URL rules, and the requests; this
@@ -1158,17 +1282,24 @@ async function main() {
     if (pop.hidden) return;
     pop.hidden = true;
     clear(pop);
+    pop.classList.remove('profile-pop');
     popAnchor = null;
     openPicker = null;
+    profileCardFor = null;
   }
   function openPopover(anchor, content) {
+    if (profileCardFor) {
+      pop.classList.remove('profile-pop');
+      profileCardFor = null;
+    }
     pop.replaceChildren(content);
     pop.hidden = false;
     popAnchor = anchor;
     const r = anchor.getBoundingClientRect();
     const pw = pop.offsetWidth;
     const ph = pop.offsetHeight;
-    const left = Math.max(8, Math.min(r.right - pw, window.innerWidth - pw - 8));
+    const want = pop.classList.contains('profile-pop') ? r.left : r.right - pw;
+    const left = Math.max(8, Math.min(want, window.innerWidth - pw - 8));
     let top = r.bottom + 4;
     if (top + ph > window.innerHeight - 8) top = Math.max(8, r.top - ph - 4);
     pop.style.setProperty('left', `${left}px`);
@@ -2045,6 +2176,7 @@ async function main() {
       customEmoji: emojiView(),
       convTitle: (l) => features.title(l),
       quotesLive: features.isOk(),
+      profiles: msgProfiles(),
     });
   }
 
@@ -2211,6 +2343,7 @@ async function main() {
         conversation: activeConversation(state),
         leave: () => leaveActive(),
         notify: features,
+        profiles: slashProfiles,
       }),
     errorEl: $('composer-error'),
   });
@@ -2250,6 +2383,7 @@ async function main() {
         replyTo: t ? t.root : null,
         leave: (c) => (c === activeConversation(state) ? leaveActive() : client.leave(c.name)),
         notify: features,
+        profiles: slashProfiles,
       });
     },
     errorEl: $('thread-composer-error'),
@@ -2292,6 +2426,15 @@ async function main() {
     if (userOffline(state, nick)) return 'presence offline';
     const u = state.users.get(casefold(nick));
     return u?.away ? 'presence away' : 'presence';
+  }
+
+  /** Profiles for message rows: avatars, display names, statuses, and the card on click. */
+  function msgProfiles() {
+    return {
+      view: profileView(),
+      now: Date.now(),
+      open: (msg, anchor) => openProfileCard(msg.account || msg.author, anchor),
+    };
   }
 
   function msgActions(conv, where) {
@@ -2443,8 +2586,14 @@ async function main() {
           onclick: () => selectConversation(d.name),
           oncontextmenu: rowMenu(d),
         },
-        h('span', { class: presenceClass(d.name), dataset: { testid: 'dm-presence' }, 'aria-label': userOffline(state, d.name) ? 'offline' : away ? 'away' : 'active' }),
-        h('span', { class: 'name' }, d.name),
+        h(
+          'span',
+          { class: 'dm-avatar-wrap' },
+          avatarNode(profileView(), d.name, { where: 'dm', className: 'avatar-sm' }),
+          h('span', { class: presenceClass(d.name), dataset: { testid: 'dm-presence' }, 'aria-label': userOffline(state, d.name) ? 'offline' : away ? 'away' : 'active' }),
+        ),
+        h('span', { class: 'name', title: personName(d.name) !== d.name ? `@${d.name}` : null }, personName(d.name)),
+        statusBadge(profileView(), d.name, { where: 'dm', customEmoji: emojiView(), now: Date.now() }),
         draftPencil(d.key !== active && features.hasDraft(d)),
         mutedGlyph(flags),
         unreadBadge(d, flags),
@@ -2514,7 +2663,7 @@ async function main() {
     const dms = $('dm-list');
     clear(dms);
     for (const item of layout.rows) dms.appendChild(sideRow(item, active));
-    setText($('self-user'), state.self.nick || '');
+    renderSelfProfile();
     $('self-presence').className = state.self.away ? 'presence away' : 'presence';
     $('self-presence').dataset.away = String(state.self.away);
     setText($('self-status'), state.self.away ? state.self.awayMessage || 'Away' : '');
@@ -2572,8 +2721,9 @@ async function main() {
     const isChan = conv?.type === 'channel';
     const group = isGroup(conv);
     const info = group ? features.groupDmInfo(conv) : null;
-    setText($('conversation-title'), conv ? features.title(conv) : '');
-    $('conversation-title').title = info ? info.people.join(', ') : '';
+    // A 1:1 DM shows the peer's display name when set; otherwise exactly the title.
+    setText($('conversation-title'), conv ? (conv.type === 'dm' && !group ? personName(features.title(conv)) : features.title(conv)) : '');
+    $('conversation-title').title = info ? info.people.join(', ') : conv && conv.type === 'dm' && personName(conv.name) !== conv.name ? `@${conv.name}` : '';
     $('lock-icon').hidden = !(isChan && !group && conv.modes.has('i'));
     const topicEl = $('conversation-topic');
     const editable = isChan && !group && canEditTopic(state, conv);
@@ -2646,6 +2796,12 @@ async function main() {
         h(
           'li',
           { class: m.offline ? 'member-row offline' : 'member-row' },
+          // The avatar opens the profile card; the row itself still opens a DM.
+          avatarNode(profileView(), m.nick, {
+            where: 'member',
+            className: 'avatar-sm member-avatar',
+            onOpen: (anchor) => openProfileCard(m.nick, anchor),
+          }),
           h(
             'button',
             {
@@ -2660,7 +2816,8 @@ async function main() {
               },
             },
             h('span', { class: presence, dataset: { testid: 'member-presence' } }),
-            h('span', { class: 'member-name' }, m.nick, isSelfMember ? ' (you)' : ''),
+            h('span', { class: 'member-name', title: personName(m.nick) !== m.nick ? `@${m.nick}` : null }, personName(m.nick), isSelfMember ? ' (you)' : ''),
+            statusBadge(profileView(), m.nick, { where: 'member', customEmoji: emojiView(), now: Date.now() }),
             m.away && m.awayMessage ? h('span', { class: 'away-text' }, m.awayMessage) : null,
             m.op ? h('span', { class: 'badge', title: 'Channel operator' }, 'op') : null,
           ),
@@ -2800,7 +2957,7 @@ async function main() {
       conv.key, conv.log.rev, state.self.nick, conv.log.loadingOlder, canOlder, hl?.seq, editingId,
       JSON.stringify(conv.divider), side().blobRev, features.threadsOn(), ctx?.anchor, ui.toolsFor, side().status,
       client.isReady(), features.title(conv), customEmoji?.rev, groupsSig(), state.self.account, archived,
-      features.moderation.canModerate(conv),
+      features.moderation.canModerate(conv), side().profilesRev,
     ].join('|');
     if (sig === ui.renderedSig) return;
     const same = ui.renderedKey === conv.key;
@@ -2833,6 +2990,7 @@ async function main() {
       convTitle: (l) => features.title(l),
       quotesLive: features.isOk(),
       readOnly: archived,
+      profiles: msgProfiles(),
     });
     if ((editorFocused || ui.focusEditor) && editingId && ui.editorInput) {
       ui.focusEditor = false;
@@ -2895,7 +3053,7 @@ async function main() {
     const sig = [
       t.root, conv.log.rev, t.loading, t.error, hl?.seq, editingId, side().blobRev, ui.toolsFor, state.self.nick,
       client.isReady(), side().status, customEmoji?.rev, groupsSig(), state.self.account, archived,
-      features.moderation.canModerate(conv),
+      features.moderation.canModerate(conv), side().profilesRev,
     ].join('|');
     $('thread-composer').hidden = archived;
     if (archived) $('thread-composer-error').hidden = true;
@@ -2930,6 +3088,7 @@ async function main() {
       convTitle: (l) => features.title(l),
       quotesLive: features.isOk(),
       readOnly: archived,
+      profiles: msgProfiles(),
     });
     if (root) {
       const rootEl = tlist.querySelector(`[data-msgid="${CSS.escape(root.msgid)}"]`);
@@ -3058,7 +3217,7 @@ async function main() {
     const mutes = [...side().mutes.keys()].join(',');
     const narrow = NARROW.matches;
     const sig = [
-      ui.view, labels, triage.rev, narrow, mutes, groupsSig(), customEmoji?.rev, side().blobRev, state.self.nick,
+      ui.view, labels, triage.rev, narrow, mutes, groupsSig(), customEmoji?.rev, side().blobRev, state.self.nick, side().profilesRev,
       features.moderation.archivedChannels().map((a) => a.name).join(','),
     ].join('|');
     if (sig === ui.viewSig) return;
@@ -3308,7 +3467,9 @@ async function main() {
       if (scheduled && (scheduled.loaded || scheduled.loading)) scheduled.reset();
       if (scheduleDialog.isOpen()) $('schedule-dialog').close();
       // Moderation dialogs belong to the signed-in account.
-      for (const id of ['settings-dialog', 'moderate-dialog', 'bans-dialog']) if ($(id).open) $(id).close();
+      for (const id of ['settings-dialog', 'moderate-dialog', 'bans-dialog', 'profile-dialog', 'status-dialog']) if ($(id).open) $(id).close();
+      // Profiles and avatar blob URLs belong to the signed-in session.
+      if (profiles.loaded || profiles.avatarCount) profiles.reset();
       // The next sign-in starts with no switcher history.
       switcher.close();
       shortcutsDialog.close();
@@ -3359,6 +3520,9 @@ async function main() {
     renderSidebar();
     renderPushControl();
     renderDnd();
+    refreshProfileCard();
+    profileEditor.refresh(side().profilesRev);
+    statusEditor.refresh(`${side().profilesRev}|${customEmoji?.rev}`);
     renderView();
     renderHeader(conv);
     renderBookmarks(conv);

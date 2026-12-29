@@ -16,7 +16,7 @@ Checks:
      reaction; Bob sees both after a reload (the client loads the list
      once at sign-in).
   4. Alice runs `/topic` and `/away` via the slash palette. `/bogus`
-     errors and does not post. `/status` errors as not yet available.
+     errors and does not post. `/status lunch` sets a custom status.
   5. Desktop ~1280 + mobile ~390 screenshots.
 
 Prints "[e2e] PASS" and exits 0 on success. Needs Playwright Chromium.
@@ -283,13 +283,17 @@ def run_flow(pw, args, stack):
             raise AssertionError("/bogus leaked into the channel as a message")
         box.fill("")
 
-        for stub in ("/status lunch",):
-            box.fill(stub)
-            box.press("Enter")
-            expect(tid(a, "composer-error")).to_contain_text("not available yet")
-            expect(box).to_have_value(stub)
-            box.fill("")
-        log("slash palette: topic, away, /bogus, stubs")
+        # /status (slice 18) sets a custom status through the sidecar.
+        box.fill("/status lunch")
+        box.press("Enter")
+        expect(box).to_have_value("")
+        expect(tid(a, "composer-error")).to_be_hidden()
+        expect(a.locator('[data-testid="status-badge"][data-where="self"]')).to_have_attribute(
+            "data-text", "lunch", timeout=10_000
+        )
+        if main_msg(a, "/status lunch").count() or main_msg(b, "/status").count():
+            raise AssertionError("/status leaked into the channel as a message")
+        log("slash palette: topic, away, /bogus, /status")
 
         # Palette shot, then mobile.
         tid(a, "composer-input").fill("/")

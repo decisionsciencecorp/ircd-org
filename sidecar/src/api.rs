@@ -42,6 +42,8 @@ pub struct AppState {
     pub files_dir: PathBuf,
     /// Directory holding custom emoji images (`0700`).
     pub emoji_dir: PathBuf,
+    /// Directory holding profile avatar images (`0700`).
+    pub avatars_dir: PathBuf,
     /// Largest accepted upload body.
     pub max_upload_bytes: u64,
     /// Web Push key and settings; `None` when `[push]` is not configured.
@@ -138,6 +140,7 @@ pub fn router(state: Shared) -> Router {
         .merge(crate::quotes::routes())
         .merge(crate::bookmarks::routes())
         .merge(crate::channel_meta::routes())
+        .merge(crate::profiles::routes())
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(Arc::clone(&state), cors))
         .with_state(state)
@@ -608,6 +611,7 @@ mod tests {
             cors_origin: cors_origin.map(String::from),
             files_dir: dir.path().join("files"),
             emoji_dir: dir.path().join("emoji"),
+            avatars_dir: dir.path().join("avatars"),
             max_upload_bytes: 1024,
             push: None,
             tickets,
@@ -843,6 +847,7 @@ mod tests {
             cors_origin: None,
             files_dir: dir.path().join("files"),
             emoji_dir: dir.path().join("emoji"),
+            avatars_dir: dir.path().join("avatars"),
             max_upload_bytes: 1024,
             push: None,
             tickets: Some(TicketKey::new(TEST_SECRET, None).unwrap()),

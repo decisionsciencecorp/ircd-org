@@ -75,6 +75,7 @@ export function createSide() {
     sectionsRev: 0, // core/sections.js store revision (custom sidebar sections)
     bookmarksRev: 0, // core/bookmarks.js revision (the open conversation's bookmark bar)
     moderationRev: 0, // core/moderation.js revision (channel details, offline members)
+    profilesRev: 0, // core/profiles.js revision (display names, avatars, statuses)
     // Mutes (GET /v1/mutes and the `muted` flags of GET /v1/unread):
     // conversation key -> {muteMentions}. See core/notify-prefs.js.
     mutes: new Map(),

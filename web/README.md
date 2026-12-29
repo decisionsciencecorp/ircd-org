@@ -287,6 +287,26 @@ working. The client retries every 30 s.
   Opening a thread pane anywhere marks that thread read too. New replies
   show up live; a reply to a thread not listed yet refetches the list after
   a moment (the sidecar ingests with a small lag).
+- **Profiles and custom status**: the user menu's **Edit profile** sets a
+  display name, title, bio, time zone (from the browser's list), and an
+  avatar (PNG, JPEG, or WebP up to 2 MB; previewed, uploaded on Save, or
+  removed). **Set a status** picks an emoji (custom emoji included) and text,
+  clears after 30 min / 1 h / 4 h / today / never, and can also mark you away
+  over IRC; clearing the status ends an away it set. `/status [emoji] text`
+  sets one with no expiry, `/status clear` clears it, bare `/status` opens the
+  dialog. Display names replace nicks in message headers, the member list,
+  the DM sidebar, the DM title, and next to your own name (nicks still drive
+  mentions and IRC addressing; with no display name the nick shows exactly as
+  before). Statuses show as an emoji (a speech bubble for text only) with the
+  text and expiry as a tooltip; expired ones are hidden. Avatars are fetched
+  with the bearer token as `blob:` URLs (revoked when replaced and on
+  sign-out); without one the colored initial stays. Clicking an author name
+  or avatar opens a profile card (local time, presence, status, Message;
+  your own card offers Edit profile and Set a status, and shows paused
+  notifications); in the member list the small avatar opens it while the row
+  still opens a DM. Profiles load at sign-in and on the 15 s reconcile poll;
+  an older sidecar without `/v1/profiles` keeps nicks and initials. Logic:
+  `core/profiles.js`.
 
 Without the sidecar (`apiEnabled: false`) these controls are hidden and the
 shell behaves as in slice 4. Thread replies then show inline.

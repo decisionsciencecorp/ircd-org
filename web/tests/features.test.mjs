@@ -2645,3 +2645,51 @@ test('sidebar sections: an older sidecar without the route hides them', async ()
   assert.equal(t.features.sections.create('Work').ok, false);
   assert.equal(t.sc.callsTo('PUT', '/v1/sidebar/sections').length, 0);
 });
+
+test('profiles: loaded on session start, refreshed by the reconcile poll, dropped on sign-out', async () => {
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]);
+  const t = await boot({
+    setup: (sc) => {
+      sc.setProfile('bob', { display_name: 'Robert', avatar_id: sc.newAvatarId(), bytes: PNG, mime: 'image/png' });
+    },
+  });
+  const { features, state, sc, clock, blobs } = t;
+  const p = features.profiles;
+  assert.equal(p.available, true);
+  assert.equal(p.name('bob'), 'Robert');
+  assert.equal(p.name('carol'), 'carol');
+  const rev = state.side.profilesRev;
+  assert.ok(rev > 0, 'changes re-render the app');
+  p.avatarUrl('bob');
+  await flush();
+  assert.equal(p.avatarCount, 1);
+
+  // Someone sets a status elsewhere; the reconcile poll picks it up.
+  sc.setProfile('carol', { status_emoji: '🌴', status_text: 'Out' });
+  const before = sc.callsTo('GET', '/v1/profiles').length;
+  await settle(clock, RECONCILE_MS + 100);
+  assert.ok(sc.callsTo('GET', '/v1/profiles').length > before);
+  assert.equal(p.status('carol').text, 'Out');
+
+  // "Also show me as away" sends IRC AWAY; clearing the status ends it.
+  const from = t.s.sent.length;
+  assert.equal((await p.setStatus({ text: 'Lunch', away: true })).ok, true);
+  assert.ok(t.s.sent.slice(from).includes('AWAY :Lunch'));
+  await t.recv(':srv 306 alice :You have been marked as being away');
+  assert.equal((await p.clearStatus()).ok, true);
+  assert.ok(t.s.sent.slice(from).includes('AWAY'));
+
+  features.signOut();
+  assert.equal(p.loaded, false);
+  assert.equal(p.avatarCount, 0);
+  assert.ok(blobs.revoked.length >= 1, 'avatar blob URL revoked');
+});
+
+test('profiles: an older sidecar (404) leaves nicks and the rest of the session alone', async () => {
+  const t = await boot({
+    setup: (sc) => sc.on('GET', '/v1/profiles', () => ({ status: 404, body: { error: 'not found' } })),
+  });
+  assert.equal(t.state.side.status, 'ok');
+  assert.equal(t.features.profiles.available, false);
+  assert.equal(t.features.profiles.name('bob'), 'bob');
+});

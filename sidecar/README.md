@@ -152,6 +152,13 @@ GET    /v1/threads/{msgid}
 GET    /v1/threads?before=<root msgid>&limit=N      (threads you wrote or replied to)
 POST   /v1/threads/{msgid}/read
 GET    /v1/people
+GET    /v1/profiles                     -> {"profiles":[{account,display_name,title,bio,timezone,avatar_id,status_emoji,status_text,status_expires_at}]}
+PUT    /v1/profile                      {"display_name"?,"title"?,"bio"?,"timezone"?}  (own profile only)
+PUT    /v1/profile/avatar               multipart, one file field "avatar" (PNG/JPEG/WebP, <= 2 MiB)
+DELETE /v1/profile/avatar
+GET    /v1/profiles/{account}/avatar
+PUT    /v1/profile/status               {"emoji"?,"text"?,"expires_at"?}
+DELETE /v1/profile/status
 GET    /v1/channels
 GET    /v1/channels/details             -> {"channels":[{name,archived,archived_at,archived_by,description,is_op}]}
 PUT    /v1/channels/{channel}/meta      {"description"} (channel operators)

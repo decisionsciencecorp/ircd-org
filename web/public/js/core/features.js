@@ -83,6 +83,7 @@ import { createSectionStore } from './sections.js';
 import { canForwardMessage, createQuoteResolver, forwardTargets } from './forward.js';
 import { createBookmarks } from './bookmarks.js';
 import { createModeration } from './moderation.js';
+import { createProfiles } from './profiles.js';
 
 export const UNREAD_POLL_MS = 30_000;
 export const RECONCILE_MS = 15_000;
@@ -302,6 +303,25 @@ export function createFeatures({
     onError: (e, what) => handleError(e, what),
   });
 
+  // Profiles (display names, avatars, custom status): GET /v1/profiles on
+  // session start and on the reconcile poll; avatars as blob: URLs revoked
+  // on replacement and on sign-out (stop()).
+  const profiles = createProfiles({
+    api: enabled ? api : null,
+    createObjectURL,
+    revokeObjectURL,
+    now,
+    log,
+    self: () => state.self.account || state.self.nick,
+    away: {
+      get: () => ({ away: Boolean(state.self.away), message: state.self.awayMessage || '' }),
+      set: (message) => client.setAway(message),
+    },
+    onChange: () => mutate((s) => {
+      s.side.profilesRev += 1;
+    }),
+  });
+
   /** Follow the active conversation's bookmarks (or none). */
   function followBookmarks(conv) {
     const shown = conv && ok() && (conv.type === 'channel' || isPerson(conv.name));
@@ -362,6 +382,7 @@ export function createFeatures({
     quotes.reset();
     bookmarks.reset();
     moderation.reset();
+    profiles.reset();
   }
 
   // ---------------------------------------------------------------- session
@@ -399,6 +420,8 @@ export function createFeatures({
       scheduleReconcile();
       // Channel details (archived flags, descriptions); best effort, needs the session up.
       moderation.loadDetails();
+      // Profiles: best effort (an older sidecar answers 404 and nothing changes).
+      profiles.refresh();
       // Drafts changed while the sidecar was away (or before a reload) go out now.
       for (const key of drafts.dirtyKeys()) syncDraft(key);
       // Channels whose history arrived before the API session was up.
@@ -587,6 +610,7 @@ export function createFeatures({
       await reconcileOpen();
       // Channel details (archived, descriptions) and the member panel's offline members.
       if (gen === session && ok()) await moderation.refresh();
+      if (gen === session && ok()) await profiles.refresh();
       if (gen === session && ok()) scheduleReconcile();
     }, RECONCILE_MS);
   }
@@ -1426,6 +1450,7 @@ export function createFeatures({
     bookmarks,
     /** Kick, ban, operators, channel settings, archived channels (core/moderation.js). */
     moderation,
+    profiles,
 
     /**
      * Sign in to IRC with the password, holding it in memory for the sidecar

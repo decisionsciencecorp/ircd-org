@@ -417,17 +417,51 @@ test('/mute toggles mute and /dnd pauses or resumes, never posting', () => {
   assert.deepEqual(t.since(n), []);
 });
 
-test('/status errors inline and never posts', () => {
+test('/status: needs the sidecar, sets, clears, opens the dialog, never posts', () => {
   const t = connected();
   const n = t.mark();
-  for (const name of ['status']) {
-    const r = t.run(`/${name} please`);
-    assert.equal(r.ok, false);
-    assert.equal(r.error, `/${name} is not available yet.`);
-    assert.ok(findCommand(name).pending);
-  }
+  assert.equal(findCommand('status').pending, undefined);
+  // No sidecar (no profiles context, or it is down): a plain error.
+  assert.equal(t.run('/status lunch').error, SLASH_ERRORS.noSidecar('status'));
+  const calls = [];
+  const profiles = {
+    up: false,
+    isOk() {
+      return this.up;
+    },
+    setStatus: (s) => calls.push(['set', s]),
+    clearStatus: () => calls.push(['clear']),
+    openStatus: () => calls.push(['open']),
+  };
+  const run = (text) => runSlash(parseSlash(text), { client: t.client, conversation: t.general(), profiles });
+  assert.equal(run('/status lunch').error, SLASH_ERRORS.noSidecar('status'));
+  profiles.up = true;
+  assert.deepEqual(run('/status :palm_tree: Out sick'), { ok: true });
+  assert.deepEqual(run('/status 🍕 lunch'), { ok: true });
+  assert.deepEqual(run('/status :party_parrot: launch'), { ok: true });
+  assert.deepEqual(run('/status in a meeting'), { ok: true });
+  assert.deepEqual(run('/status CLEAR'), { ok: true });
+  assert.deepEqual(run('/status'), { ok: true });
+  assert.equal(run(`/status ${'x'.repeat(121)}`).ok, false);
+  assert.deepEqual(calls, [
+    ['set', { emoji: '🌴', text: 'Out sick' }],
+    ['set', { emoji: '🍕', text: 'lunch' }],
+    ['set', { emoji: ':party_parrot:', text: 'launch' }],
+    ['set', { emoji: '', text: 'in a meeting' }],
+    ['clear'],
+    ['open'],
+  ]);
   assert.deepEqual(t.since(n), []);
-  assert.equal(t.general().log.items.some((m) => /please/.test(m.text)), false);
+  assert.equal(t.general().log.items.some((m) => /lunch|meeting/.test(m.text)), false);
+});
+
+test('a pending command errors inline', () => {
+  const t = connected();
+  const cmds = [{ name: 'later', args: '', description: 'x', pending: true }];
+  assert.equal(filterCommands('lat', cmds)[0].name, 'later');
+  // runSlash only knows the shipped list; pending entries are not in it.
+  assert.equal(COMMANDS.some((c) => c.pending), false);
+  assert.equal(t.run('/later').error, SLASH_ERRORS.unknown('later'));
 });
 
 test('offline: commands that need the server error inline instead of queueing', () => {

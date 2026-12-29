@@ -5,8 +5,8 @@
 //! broadcast mentions (`@channel`, `@here`) with user groups, mutes and
 //! do-not-disturb preferences, and the threads index, unread feed, and
 //! read-all markers, custom sidebar sections, forwarded-message
-//! quotes resolved per caller, and channel descriptions with archived
-//! (read-only) channels.
+//! quotes resolved per caller, channel descriptions with archived
+//! (read-only) channels, and user profiles with avatars and custom status.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -2562,5 +2562,198 @@ async fn channel_meta_and_archive_over_http_survive_restart() {
     )
     .await;
     assert_eq!(up.status, 201);
+    running.stop().await.unwrap();
+}
+
+// ---------------------------------------------------------------- Profiles
+
+const AVATAR_BOUNDARY: &str = "e2eAvatarBoundary";
+const JPEG: &[u8] = b"\xff\xd8\xff\xe0\0\x10JFIF fake avatar";
+
+fn avatar_form(image: &[u8]) -> Vec<u8> {
+    let b = AVATAR_BOUNDARY;
+    let mut out = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"me.png\"\r\n\
+         Content-Type: image/svg+xml\r\n\r\n"
+    )
+    .into_bytes();
+    out.extend_from_slice(image);
+    out.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+    out
+}
+
+async fn put_avatar(addr: SocketAddr, token: &str, image: &[u8]) -> (u16, Value) {
+    let ct = format!("multipart/form-data; boundary={AVATAR_BOUNDARY}");
+    let r = request(
+        addr,
+        "PUT",
+        "/v1/profile/avatar",
+        Some(token),
+        Some(&ct),
+        &avatar_form(image),
+    )
+    .await;
+    (r.status, r.json())
+}
+
+fn profile<'a>(list: &'a Value, account: &str) -> &'a Value {
+    list["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["account"] == account)
+        .unwrap()
+}
+
+fn stored_avatars(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profiles_avatars_and_status_over_http_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let accounts = dir.path().join("accounts.toml");
+    std::fs::write(&accounts, ACCOUNTS).unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    let avatars = dir.path().join("avatar-store");
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\navatars_dir = \"{}\"\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+        avatars.display(),
+    ))
+    .unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    assert_eq!(mode(&avatars), 0o700, "avatar dir is never world-readable");
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+
+    // Everyone is listed, saved or not; no token, no profiles.
+    let (s, list) = get(addr, "/v1/profiles", &bob).await;
+    assert_eq!(s, 200, "{list}");
+    assert_eq!(list["profiles"].as_array().unwrap().len(), 3);
+    assert_eq!(profile(&list, "carol")["display_name"], "");
+    assert_eq!(profile(&list, "carol")["avatar_id"], Value::Null);
+    let anon = request(addr, "GET", "/v1/profiles", None, None, b"").await;
+    assert_eq!(anon.status, 401);
+
+    // Own profile: partial updates, validation, unknown fields refused.
+    let edit = json!({"display_name": "Alice L", "title": "SRE", "timezone": "America/Argentina/Buenos_Aires"});
+    let (s, p) = send(addr, "PUT", "/v1/profile", &alice, Some(edit)).await;
+    assert_eq!(s, 200, "{p}");
+    assert_eq!(p["account"], "alice");
+    let (s, p) = send(addr, "PUT", "/v1/profile", &alice, Some(json!({"bio": "On call\nthis week"}))).await;
+    assert_eq!(s, 200);
+    assert_eq!((p["title"].as_str(), p["bio"].as_str()), (Some("SRE"), Some("On call\nthis week")));
+    for bad in [
+        json!({"timezone": "Not/a zone"}),
+        json!({"display_name": "x".repeat(65)}),
+        json!({"account": "bob", "display_name": "Mallory"}),
+    ] {
+        assert_eq!(send(addr, "PUT", "/v1/profile", &alice, Some(bad.clone())).await.0, 400, "{bad}");
+    }
+    let (s, _) = send(addr, "PUT", "/v1/profiles/bob", &alice, Some(json!({"display_name": "M"}))).await;
+    assert!(s == 404 || s == 405, "{s}");
+
+    // Status: expires in the future only; cleared on read once expired.
+    let soon = clock::format_ts(now_ms() + 2000);
+    let (s, p) = send(
+        addr,
+        "PUT",
+        "/v1/profile/status",
+        &bob,
+        Some(json!({"emoji": "\u{1F334}", "text": "Back soon", "expires_at": soon})),
+    )
+    .await;
+    assert_eq!(s, 200, "{p}");
+    assert_eq!(p["status_expires_at"], soon.as_str());
+    let past = clock::format_ts(now_ms() - 1000);
+    let (s, _) = send(addr, "PUT", "/v1/profile/status", &bob, Some(json!({"text": "x", "expires_at": past}))).await;
+    assert_eq!(s, 400);
+    let (s, _) = send(addr, "PUT", "/v1/profile/status", &alice, Some(json!({"account": "bob", "text": "x"}))).await;
+    assert_eq!(s, 400);
+    let (_, list) = get(addr, "/v1/profiles", &alice).await;
+    assert_eq!(profile(&list, "bob")["status_text"], "Back soon");
+    let (s, p) = send(addr, "PUT", "/v1/profile/status", &alice, Some(json!({"emoji": ":shipit:"}))).await;
+    assert_eq!((s, p["status_emoji"].as_str()), (200, Some(":shipit:")));
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let (_, list) = get(addr, "/v1/profiles", &alice).await;
+    assert_eq!(profile(&list, "bob")["status_text"], "", "expired status cleared");
+    assert_eq!(profile(&list, "bob")["status_expires_at"], Value::Null);
+    assert_eq!(profile(&list, "alice")["status_emoji"], ":shipit:", "no expiry");
+
+    // Avatar: magic bytes decide; stored 0600 under a random id.
+    let (s, p) = put_avatar(addr, &alice, PNG).await;
+    assert_eq!(s, 200, "{p}");
+    let first = p["avatar_id"].as_str().unwrap().to_string();
+    assert_eq!(stored_avatars(&avatars), [first.clone()]);
+    assert_eq!(first.len(), 32);
+    assert_eq!(mode(&avatars.join(&first)), 0o600);
+    assert_eq!(put_avatar(addr, &bob, b"GIF89a not allowed").await.0, 415);
+    assert_eq!(put_avatar(addr, &bob, b"<svg onload=\"alert(1)\"/>").await.0, 415);
+    let mut big = PNG.to_vec();
+    big.resize(2 * 1024 * 1024 + 1, 0);
+    assert_eq!(put_avatar(addr, &bob, &big).await.0, 413);
+    let r = request(addr, "PUT", "/v1/profile/avatar", Some(&bob), Some("image/png"), PNG).await;
+    assert_eq!(r.status, 415);
+    let r = request(addr, "PUT", "/v1/profiles/alice/avatar", Some(&bob), None, PNG).await;
+    assert!(r.status == 404 || r.status == 405, "{}", r.status);
+    assert_eq!(stored_avatars(&avatars).len(), 1, "refusals left nothing");
+
+    let img = request(addr, "GET", "/v1/profiles/alice/avatar", Some(&bob), None, b"").await;
+    assert_eq!(img.status, 200);
+    assert_eq!(img.body, PNG);
+    assert_eq!(img.header("x-content-type-options").as_deref(), Some("nosniff"));
+    assert_eq!(img.header("content-type").as_deref(), Some("image/png"));
+    let anon = request(addr, "GET", "/v1/profiles/alice/avatar", None, None, b"").await;
+    assert_eq!(anon.status, 401);
+    assert_eq!(get(addr, "/v1/profiles/bob/avatar", &alice).await.0, 404);
+
+    // A full 2 MiB replacement fits; the old file is removed.
+    let mut full = JPEG.to_vec();
+    full.resize(2 * 1024 * 1024, 0);
+    let (s, p) = put_avatar(addr, &alice, &full).await;
+    assert_eq!(s, 200, "{p}");
+    let second = p["avatar_id"].as_str().unwrap().to_string();
+    assert_ne!(second, first);
+    assert_eq!(stored_avatars(&avatars), [second.clone()]);
+
+    // Everything survives a restart.
+    running.stop().await.unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    let bob = login(addr, "bob").await;
+    assert_eq!(mode(&avatars), 0o700);
+    let (_, list) = get(addr, "/v1/profiles", &bob).await;
+    let a = profile(&list, "alice");
+    assert_eq!(a["display_name"], "Alice L");
+    assert_eq!(a["timezone"], "America/Argentina/Buenos_Aires");
+    assert_eq!(a["avatar_id"], second.as_str());
+    assert_eq!(a["status_emoji"], ":shipit:");
+    let img = request(addr, "GET", "/v1/profiles/ALICE/avatar", Some(&bob), None, b"").await;
+    assert_eq!((img.status, img.body.len()), (200, 2 * 1024 * 1024));
+    assert_eq!(img.header("content-type").as_deref(), Some("image/jpeg"));
+
+    // Removal: avatar and status, own account only.
+    assert_eq!(send(addr, "DELETE", "/v1/profile/avatar", &bob, None).await.0, 200);
+    assert_eq!(stored_avatars(&avatars).len(), 1, "bob's delete kept alice's avatar");
+    let (s, p) = send(addr, "DELETE", "/v1/profile/avatar", &alice, None).await;
+    assert_eq!((s, p["avatar_id"].clone()), (200, Value::Null));
+    assert!(stored_avatars(&avatars).is_empty());
+    assert_eq!(get(addr, "/v1/profiles/alice/avatar", &bob).await.0, 404);
+    let (s, p) = send(addr, "DELETE", "/v1/profile/status", &alice, None).await;
+    assert_eq!((s, p["status_emoji"].as_str()), (200, Some("")));
+    assert_eq!(p["display_name"], "Alice L", "the rest of the profile stays");
     running.stop().await.unwrap();
 }

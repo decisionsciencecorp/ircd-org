@@ -447,6 +447,82 @@ export function createFakeSidecar({ accounts = { alice: 'pw', bob: 'pw2', carol:
     return { status: 204 };
   });
 
+  // Profiles (sidecar docs/API.md "Profiles"). `sc.profileNow()` is the
+  // clock expired statuses are judged by.
+  sc.profiles = new Map(); // lowercased account -> stored profile
+  sc.profileNow = () => Date.now();
+  let avatarSeq = 0;
+  const emptyProfile = (account) => ({
+    account,
+    display_name: '',
+    title: '',
+    bio: '',
+    timezone: '',
+    avatar_id: null,
+    status_emoji: '',
+    status_text: '',
+    status_expires_at: null,
+  });
+  const profileOf = (account) => {
+    const key = String(account).toLowerCase();
+    if (!sc.profiles.has(key)) sc.profiles.set(key, { ...emptyProfile(key), bytes: null });
+    return sc.profiles.get(key);
+  };
+  const profileView = (account) => {
+    const p = sc.profiles.get(String(account).toLowerCase());
+    if (!p) return emptyProfile(account);
+    if (p.status_expires_at && Date.parse(p.status_expires_at) <= sc.profileNow()) {
+      p.status_emoji = '';
+      p.status_text = '';
+      p.status_expires_at = null;
+    }
+    const { bytes, ...rest } = p;
+    return { ...rest, account };
+  };
+  sc.newAvatarId = () => (avatarSeq++).toString(16).padStart(32, 'a');
+  /** Set fields of a profile directly. */
+  sc.setProfile = (account, fields) => Object.assign(profileOf(account), fields);
+  sc.on('GET', '/v1/profiles', () => ({ profiles: Object.keys(accounts).map(profileView) }));
+  const onlyFields = (body, allowed) => body && typeof body === 'object' && Object.keys(body).every((k) => allowed.includes(k));
+  sc.on('PUT', '/v1/profile', (req) => {
+    if (!onlyFields(req.body, ['display_name', 'title', 'bio', 'timezone'])) return { status: 400, body: { error: 'unknown field' } };
+    const p = profileOf(req.account);
+    for (const [k, v] of Object.entries(req.body)) if (v !== null && v !== undefined) p[k] = String(v).trim();
+    return profileView(req.account);
+  });
+  sc.on('PUT', '/v1/profile/status', (req) => {
+    if (!onlyFields(req.body, ['emoji', 'text', 'expires_at'])) return { status: 400, body: { error: 'unknown field' } };
+    const { emoji = '', text = '', expires_at: exp = null } = req.body;
+    if (!emoji && !text) return { status: 400, body: { error: 'status needs an emoji or text' } };
+    if (exp && !(Date.parse(exp) > sc.profileNow())) return { status: 400, body: { error: 'expires_at must be in the future' } };
+    Object.assign(profileOf(req.account), { status_emoji: emoji || '', status_text: text || '', status_expires_at: exp ? new Date(Date.parse(exp)).toISOString() : null });
+    return profileView(req.account);
+  });
+  sc.on('DELETE', '/v1/profile/status', (req) => {
+    Object.assign(profileOf(req.account), { status_emoji: '', status_text: '', status_expires_at: null });
+    return profileView(req.account);
+  });
+  sc.on('PUT', '/v1/profile/avatar', async (req) => {
+    if (!(req.body instanceof FormData) || req.headers['content-type']) return { status: 415, body: { error: 'expected multipart/form-data' } };
+    const file = req.body.get('avatar');
+    if (!file || typeof file.arrayBuffer !== 'function') return { status: 400, body: { error: 'missing avatar field' } };
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (!bytes.length) return { status: 400, body: { error: 'empty image' } };
+    if (bytes.length > 2 * 1024 * 1024) return { status: 413, body: { error: 'avatar too large' } };
+    const mime = sc.detectImage(bytes);
+    if (!mime || mime === 'image/gif') return { status: 415, body: { error: 'avatar must be PNG, JPEG, or WebP' } };
+    Object.assign(profileOf(req.account), { avatar_id: sc.newAvatarId(), bytes, mime });
+    return profileView(req.account);
+  });
+  sc.on('DELETE', '/v1/profile/avatar', (req) => {
+    Object.assign(profileOf(req.account), { avatar_id: null, bytes: null });
+    return profileView(req.account);
+  });
+  sc.on('GET', '/v1/profiles/([^/]+)/avatar', (req) => {
+    const p = sc.profiles.get(req.params[0].toLowerCase());
+    return p && p.bytes ? { status: 200, body: new Blob([p.bytes], { type: p.mime }) } : { status: 404, body: { error: 'not found' } };
+  });
+
   // Group DMs (sidecar docs/API.md "Group DMs"). `joined` stands in for the
   // event-log membership table: visible to joined accounts, and to the
   // creator while nobody is joined.

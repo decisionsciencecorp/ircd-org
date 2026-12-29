@@ -100,6 +100,8 @@ impl Fx {
         crate::files::prepare_dir(&files_dir).unwrap();
         let emoji_dir = dir.path().join("db").join("emoji");
         crate::emoji::prepare_dir(&emoji_dir).unwrap();
+        let avatars_dir = dir.path().join("db").join("avatars");
+        crate::profiles::prepare_dir(&avatars_dir).unwrap();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             sessions: Sessions::new(Duration::from_secs(60)),
@@ -107,6 +109,7 @@ impl Fx {
             cors_origin: None,
             files_dir,
             emoji_dir,
+            avatars_dir,
             max_upload_bytes: TEST_MAX_UPLOAD,
             push,
             tickets: None,
