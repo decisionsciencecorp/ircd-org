@@ -77,7 +77,7 @@ See [config.example.toml](config.example.toml) for an annotated file, and [docs/
 
 Required keys: `event_log`, `db`, `accounts_file`. Common optional ones: `bind` (default `127.0.0.1:7680`), `cors_origin` (split installs), `session_secret_file` and `persist_sessions` (reload-safe sign-in), `irc_upstream` (scheduled send), `[push]` (Web Push), `[link_previews]`, `[[groups]]`, `group_admins`.
 
-`accounts_file` holds `[[accounts]]` entries with `name` and `password`, the same shape as dsc-ircd's config, so it may point at the dsc-ircd config. It is read at startup; restart the sidecar after changing accounts.
+`accounts_file` holds `[[accounts]]` entries with `name` and `password`, the same shape as dsc-ircd's config, so it may point at the dsc-ircd config. A `password` that starts with `$argon2id$` is an Argon2id PHC string (the hashed form dsc-ircd stores) and is checked with Argon2id; any other value is a legacy plaintext password, still accepted and compared in constant time. A value that starts with `$argon2id$` but does not parse stops the sidecar at startup. The file is read at startup; restart the sidecar after changing accounts.
 
 Upgrading an existing database is automatic and idempotent: new tables and columns are added on start, and one-time backfills (search index, read markers, Activity, thread mentions) run once from the rows already stored.
 
@@ -110,7 +110,7 @@ Follow dsc-ircd's rule: stop the daemon before moving, truncating, or replacing 
 
 ## Scheduled send
 
-With `irc_upstream` set (and `session_secret_file`, which it requires), `/v1/scheduled` keeps a per-account queue of messages to post later (at most 50 pending each, author only). A delivery worker in the sidecar posts each one when it is due as an ordinary IRC client: it mints a two-minute session ticket for the author, connects to `irc_upstream` over TLS (`ircs://`) or WSS (`wss://`), signs in with SASL PLAIN, joins the channel if the author is still a member account, sends the message (as one `draft/multiline` batch when the server offers it, otherwise one `PRIVMSG` per line, with `+draft/reply` for a thread reply), confirms with `PING`, and marks the row `sent` or `failed` with a readable reason. No password is stored and there is no daemon plugin. Since dsc-ircd allows one connection per account, a delivery briefly replaces the author's live connection; the web client reconnects on its own. Details in [docs/API.md](docs/API.md#scheduled-send).
+With `irc_upstream` set (and `session_secret_file`, which it requires), `/v1/scheduled` keeps a per-account queue of messages to post later (at most 50 pending each, author only). A delivery worker in the sidecar posts each one when it is due as an ordinary IRC client: it mints a two-minute session ticket for the author, connects to `irc_upstream` over TLS (`ircs://`) or WSS (`wss://`), signs in with SASL PLAIN, joins the channel if the author is still a member account, sends the message (as one `draft/multiline` batch when the server offers it, otherwise one `PRIVMSG` per line, with `+draft/reply` for a thread reply), confirms with `PING`, and marks the row `sent` or `failed` with a readable reason. No password is stored and there is no daemon plugin. The delivery signs in as the author on its own connection, beside any other devices that account already has open. Details in [docs/API.md](docs/API.md#scheduled-send).
 
 ## Reminders
 

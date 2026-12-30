@@ -51,10 +51,9 @@ Ask in one or two short rounds. Offer the default each time, and skip questions 
 
 If the user asks for any of these, say it is unavailable and ask whether to continue:
 
-- Single sign-on, LDAP, self sign-up, password reset, or an admin screen. Accounts are entries in a config file with unhashed passwords, and changes need a restart.
-- One account connected on two devices at once. The newer connection replaces the older one.
+- Single sign-on, LDAP, self sign-up, password reset, or an admin screen. Accounts are entries in a config file, each password an Argon2id hash (`$argon2id$...`) or legacy plaintext, and changes need a restart.
 - Voice, video, screen sharing, or end-to-end encryption. The server operator can read messages.
-- Retention policies or automatic deletion. Deleted messages remain in the event log and dsc-ircd's history.
+- Retention policies or automatic deletion. The event log keeps the original text. In org mode, an author's channel delete blanks the history row, and replay shows `[message deleted]`.
 - A native iOS or desktop app. Those users install the web app.
 - Importing history from another chat tool, or running several servers together.
 
@@ -236,7 +235,7 @@ push_preview = false
 - The sidecar must run on the same host and as the same user as dsc-ircd. Keep `bind` on loopback.
 - Push needs outbound HTTPS to the browser vendors' push services. Use the user's real contact address. The key file is created on first start; back it up.
 - Define groups in `[[groups]]`. `group_admins` only grants access to the HTTP API for groups.
-- Each scheduled delivery briefly replaces the author's connection. The web client reconnects.
+- Each scheduled delivery signs in as the author on its own connection, next to the author's other devices. Nobody is disconnected.
 
 Every key: https://github.com/decisionsciencecorp/ircd-org/blob/main/docs/dev/configuration.md
 

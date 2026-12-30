@@ -33,7 +33,7 @@ There is no end-to-end encryption between users. Messages are readable on the se
 
 | Secret | Location | Protection |
 |--------|----------|------------|
-| Account passwords | dsc-ircd config `[[accounts]]`, plaintext; the sidecar's `accounts_file` (often the same file) | File mode `0600`. dsc-ircd does not hash them. The sidecar warns if the accounts file is readable by group or others. |
+| Account passwords | dsc-ircd config `[[accounts]]`, as Argon2id PHC strings (`$argon2id$...`) or legacy plaintext; the sidecar's `accounts_file` (often the same file) | File mode `0600`. Prefer Argon2id hashes; plaintext is still accepted. The sidecar warns if the accounts file is readable by group or others. |
 | Session ticket secret | `session_secret_file` (+ `.nonce`) | Both services refuse a file with group or other permission bits. Never commit it or copy it into a config. |
 | Bearer tokens | Browser memory, plus Web Storage in ticket mode | 256-bit random. Only their SHA-256 is kept server side. Revocable. |
 | IRC tickets | In flight only | Short lifetime (default 5 min), never stored. |
@@ -55,7 +55,7 @@ Passwords, tokens, tickets, the ticket secret, and push endpoint URLs are never 
 
 Covered in [auth.md](auth.md). Summary:
 
-- Both services check the same account list. The sidecar compares passwords in constant time across all entries.
+- Both services check the same account list. The sidecar verifies an Argon2id hash for a matching name, and compares legacy plaintext passwords in constant time across all entries.
 - Failed sidecar logins are rate limited (5 per account name and 100 overall per minute).
 - Bearer tokens are sent only in the `Authorization` header, never in URLs or cookies, so there is no cookie-based CSRF surface.
 - Tickets are HMAC-signed, short-lived, and bound to one account. Revocation of all tickets is a nonce change and a restart.
@@ -85,7 +85,7 @@ Details per resource: [sidecar.md](sidecar.md#authorization).
 
 Nothing is encrypted at rest by Toight. Use disk encryption if the threat model needs it, and encrypt backups.
 
-The sidecar keeps every message it has read for as long as the database exists. A delete (`+dsc/delete`) clears the text in the sidecar and removes the message's search entry, reactions, pins, saves, Activity items, file link, quote, and previews. It does not remove the original record from the event log, or channel history from dsc-ircd's own history store.
+The sidecar keeps every message it has read for as long as the database exists. A delete (`+dsc/delete`) clears the text in the sidecar and removes the message's search entry, reactions, pins, saves, Activity items, file link, quote, and previews. It does not remove the original record from the event log. In org mode, the author's channel delete blanks dsc-ircd's history row so scrollback shows `[message deleted]`; that store no longer serves the original text.
 
 ## Browser client
 

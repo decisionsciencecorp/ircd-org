@@ -61,7 +61,7 @@ password = "replace-me"
 ```
 
 - `allowed_origins` is the origin of the page the browser loaded: scheme, host, and the port if it is not 443. On a monolith that is the public chat URL. On a split install it is the static site's URL, which is a different host from dsc-ircd.
-- Keep the config file `0600`: `[[accounts]]` holds plaintext passwords.
+- Keep the config file `0600`: `[[accounts]]` holds passwords. A `password` may be an Argon2id PHC string (`$argon2id$...`) instead of plaintext; the sidecar accepts both. Check that your dsc-ircd build accepts hashes before you switch an account to one.
 - In a monolith the listener stays on loopback and the gateway connects to it; a lab certificate from `ircd gen-cert` is enough, because the gateway pins it. In a split install browsers connect to it directly, so it needs a certificate browsers trust.
 - With the gateway, every browser connects from the gateway's address. Raise `[limits] max_clients_per_ip` (default 32) to the number of concurrent sessions you expect.
 
@@ -148,7 +148,7 @@ irc_ca_file = "/etc/dsc-ircd/certs/cert.pem"    # only for a self-signed daemon 
 irc_tls_name = "localhost"                      # only if the certificate name is not the irc_upstream host
 ```
 
-The WSS listener from section 1 works as is: the worker sends no `Origin` header (allowed by dsc-ircd's default `allow_missing_origin = true`) and offers the `irc` subprotocol. dsc-ircd allows one connection per account, so a delivery briefly replaces the author's own connection (`Session replaced by a new connection`); the web client reconnects by itself. Without `irc_upstream`, `/v1/scheduled` answers `404` and the web client hides **Schedule for later**.
+The WSS listener from section 1 works as is: the worker sends no `Origin` header (allowed by dsc-ircd's default `allow_missing_origin = true`) and offers the `irc` subprotocol. The delivery signs in as the author on its own connection, beside any other devices that account already has open. Nobody is disconnected. Without `irc_upstream`, `/v1/scheduled` answers `404` and the web client hides **Schedule for later**.
 
 ### Web Push (optional)
 

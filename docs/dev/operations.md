@@ -36,7 +36,7 @@ The paths below are the ones used throughout these docs. Any layout works as lon
 
 | Path | Owner | Mode | Contents |
 |------|-------|------|----------|
-| `/etc/dsc-ircd/config.toml` | `dsc-ircd` | `0600` | Daemon config, including `[[accounts]]` with plaintext passwords |
+| `/etc/dsc-ircd/config.toml` | `dsc-ircd` | `0600` | Daemon config, including `[[accounts]]` passwords (Argon2id hashes or legacy plaintext) |
 | `/etc/dsc-ircd/certs/` | `dsc-ircd` | `0700` | Daemon TLS certificate and key |
 | `/etc/dsc-ircd/session.key` (and `.nonce`) | `dsc-ircd` | `0600` | Session ticket secret, optional |
 | `/var/lib/dsc-ircd/data/` | `dsc-ircd` | `0700` | `events.ndjson`, `org.sqlite3`, `history.sqlite3` |

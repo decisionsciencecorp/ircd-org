@@ -38,7 +38,7 @@ Symptoms, likely causes, and checks. Start with the browser's developer console 
 | Same, behind the gateway | The gateway's `--allowed-origin` list (if set) does not include the origin, or the gateway cannot verify dsc-ircd's certificate (`--irc-ca`, `--irc-tls-name`). The gateway logs `irc upstream handshake failed`. |
 | WebSocket fails only through nginx | nginx is not forwarding the upgrade (`Upgrade` and `Connection` headers), or rewrites `Origin` or `Sec-WebSocket-Protocol`. |
 | Connections drop after about a minute of quiet | A proxy read timeout on `/irc` is too short. Use a long one (for example `proxy_read_timeout 1h`). |
-| Users are disconnected with a "Session replaced by a new connection" quit | dsc-ircd allows one connection per account. Another tab, device, or a scheduled-send delivery signed in as the same account. The web client reconnects on its own. |
+| Users are disconnected with a "Session replaced by a new connection" quit | That quit belongs to an older org-mode daemon that kept one connection per account. The multi-device daemon keeps several connections of the same account. If this still happens, the running daemon is not that build. |
 | New connections are refused when many people are online | Behind the gateway every connection comes from one address. Raise dsc-ircd `[limits] max_clients_per_ip` (default 32). |
 | Disconnected while pasting or sending fast | dsc-ircd's flood limit. Keep `sendLimit` in `/config.json` below `flood_lines_per_window` (default 30 per 10 s). |
 

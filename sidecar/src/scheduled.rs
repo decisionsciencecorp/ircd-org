@@ -18,9 +18,8 @@
 //! ever stored or used, and there is no daemon plugin API: the worker is
 //! just another IRC client.
 //!
-//! The daemon allows one connection per account, so a delivery replaces the
-//! author's live connection for a moment (`Session replaced by a new
-//! connection`); the web client reconnects on its own.
+//! The delivery signs in as the author on its own connection, beside any
+//! other devices that account already has open. Nobody is disconnected.
 
 use std::collections::VecDeque;
 use std::io;

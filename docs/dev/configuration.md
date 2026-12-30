@@ -97,6 +97,13 @@ Web Push. Without this table push is off and the `/v1/push` routes answer `404`.
 
 `accounts_file` is read once at startup. Only `[[accounts]]` entries with a non-empty `name` and `password` are used; every other key is ignored, so the dsc-ircd config works as is.
 
+`password` takes one of two forms:
+
+- An Argon2id PHC string, starting with `$argon2id$` (for example `$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>`). This is the hashed form dsc-ircd stores; the sidecar checks the submitted password with Argon2id using the parameters and salt in the string. A value that starts with `$argon2id$` but does not parse as a valid Argon2id PHC string stops the sidecar at startup.
+- Anything else: a legacy plaintext password, compared in constant time. Existing files keep working unchanged.
+
+Only `$argon2id$` is treated as a hash. Other `$argon2...` variants are compared as plaintext, and the sidecar logs a warning for them. When the sidecar reads the dsc-ircd config itself, use a form your dsc-ircd build accepts too.
+
 ```toml
 [[accounts]]
 name = "alice"

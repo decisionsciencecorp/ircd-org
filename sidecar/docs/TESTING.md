@@ -15,7 +15,7 @@ Every module has tests next to its code. Handler tests call the router through `
 | Area | Covered |
 |------|---------|
 | `config` | Defaults, every validation error, table parsing |
-| `auth` | Account file parsing, case-insensitive names, constant-time compare, sessions (sliding renewal, remember lifetime, persistence), rate limits, ticket minting and the secret and nonce file checks |
+| `auth` | Account file parsing, case-insensitive names, Argon2id hash verify, legacy constant-time compare, sessions (sliding renewal, remember lifetime, persistence), rate limits, ticket minting and the secret and nonce file checks |
 | `store` | Schema, file permissions, guarded migrations, upgrading an older schema, queries, privacy of DMs and channels |
 | `ingest` | Record handling, malformed and unknown-version lines, de-duplication, offsets, truncation and replacement, partial and oversized lines, thread rooting, reaction limits, multiline text, broadcast replies, preview queueing and change hints for fresh messages only |
 | `changes` | Cursors and resets, scopes per account and conversation, the writing client's own changes, coalescing, shutdown, and `every_documented_write_is_covered` (see below) |

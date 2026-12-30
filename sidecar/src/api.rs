@@ -331,8 +331,9 @@ async fn login(State(st): State<Shared>, body: Bytes) -> ApiResult<Json<Value>> 
         .map_err(|_| ApiError::bad_request("expected {\"account\", \"password\"}"))?;
     let st2 = Arc::clone(&st);
     let now = unix_now();
-    // Blocking pool: the password check is constant-time over every account
-    // and a persistent session is written to SQLite.
+    // Blocking pool: the password check is constant-time over every
+    // plaintext account, may run Argon2id (slow on purpose), and a
+    // persistent session is written to SQLite.
     let result = tokio::task::spawn_blocking(move || {
         st2.sessions
             .login(&st2.accounts, &req.account, &req.password, req.remember, now)

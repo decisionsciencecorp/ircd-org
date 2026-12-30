@@ -169,7 +169,11 @@ unless `session_secret_file` is configured.
 
 Accounts come from `accounts_file` (`[[accounts]]` `name` / `password`, the
 same entries dsc-ircd uses for SASL PLAIN). Names compare ASCII
-case-insensitively; passwords are compared in constant time.
+case-insensitively. A stored `password` that starts with `$argon2id$` is an
+Argon2id PHC string, and the submitted password is checked against it with
+Argon2id; any other stored value is a legacy plaintext password, compared in
+constant time. Clients always send the real password in the login body; the
+stored form makes no difference to them.
 
 Tokens are 32 random bytes, hex encoded (64 characters). They expire after
 `session_ttl_secs` (default 3600), or `remember_ttl_secs` (default 30 days,
@@ -1888,10 +1892,9 @@ after a create or "send now"). For each due row it:
    out, the `error` ends with `The message may have been delivered; check
    the conversation before retrying.`
 
-The whole delivery is bounded by 30 seconds. The daemon allows one
-connection per account, so a delivery briefly replaces the author's live
-connection (`Session replaced by a new connection`); the web client
-reconnects by itself. A row that was mid-delivery when the sidecar stopped
+The whole delivery is bounded by 30 seconds. The delivery signs in as the
+author on its own connection, beside any other devices that account
+already has open. Nobody is disconnected. A row that was mid-delivery when the sidecar stopped
 is marked `failed` at the next start (`The sidecar stopped while sending
 this message, so it may or may not have been delivered. Check the
 conversation before retrying.`), never resent blindly.

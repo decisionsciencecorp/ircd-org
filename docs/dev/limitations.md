@@ -4,10 +4,10 @@ Current limits of Toight, as of this version. Each one follows from the code or 
 
 ## Accounts and sign-in
 
-- **Accounts are config entries.** They live in dsc-ircd's `[[accounts]]` with plaintext passwords. There is no sign-up, password change, password reset, admin UI, or external identity provider (LDAP, OIDC, SSO).
+- **Accounts are config entries.** They live in dsc-ircd's `[[accounts]]`, with each password stored as an Argon2id hash or as legacy plaintext. There is no sign-up, password change, password reset, admin UI, or external identity provider (LDAP, OIDC, SSO).
 - **Account changes need restarts** of dsc-ircd and the sidecar. Restarting dsc-ircd disconnects everyone.
-- **One IRC connection per account.** dsc-ircd in org mode keeps one connection per account and disconnects the older one when the account signs in again. The web client reconnects after an unexpected disconnect, so two clients open at the same time on one account (two browsers, or a browser and the Android app) keep replacing each other's connection. Keep one client open per account at a time.
-- **Scheduled send borrows the author's connection.** Each delivery signs in as the author, which briefly replaces the author's own connection.
+- **Several connections can share one account.** In org mode a second sign-in of the same account no longer disconnects the first. A laptop and a phone can stay signed in together. Messages reach every live connection. `QUIT` is sent to peers only when the last connection of that account leaves.
+- **Scheduled send uses its own connection.** Each delivery signs in as the author beside the author's other devices. Nobody is disconnected.
 - **Changing a password does not end existing sidecar sessions.** See [auth.md](auth.md#sign-out-and-revocation).
 - **Without session tickets, a reload means signing in again.**
 
@@ -15,7 +15,7 @@ Current limits of Toight, as of this version. Each one follows from the code or 
 
 - **Channel scrollback is bounded by dsc-ircd.** Scrolling up in a channel pages through dsc-ircd's `CHATHISTORY`, which keeps `[history] max_per_channel` rows (default 1000). The sidecar keeps every channel message, so search, message links, and jumps can still open older messages with their surrounding context.
 - **Nothing is pruned from the sidecar.** Messages, uploads, and the event log grow without limit. There are no retention policies, and no export tool.
-- **Deletes are soft at the source.** Deleting a message clears it in the sidecar, but the original stays in the event log and in dsc-ircd's channel history.
+- **Deletes leave the event log unchanged.** Deleting a message clears it in the sidecar. In org mode, the author's channel delete blanks dsc-ircd's history row, and scrollback shows `[message deleted]`. The original record stays in the append-only event log.
 - **Messages from before the event log was enabled** are not in the sidecar.
 - **Only messages between two signed-in accounts are stored as DMs.** A nick message where either side has no SASL account is not stored.
 - **One sidecar per event log.** The change feed and sessions live in the process; running two sidecars against one database is not supported.

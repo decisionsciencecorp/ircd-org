@@ -7,6 +7,9 @@
 //! table (hash, account, expiry) and reloaded at startup, so a restart does
 //! not sign anyone out. Without it, sessions live only in memory.
 //!
+//! Stored account passwords are either Argon2id PHC strings (`$argon2id$...`,
+//! the format dsc-ircd writes) or legacy plaintext.
+//!
 //! Passwords, tokens, tickets, and the ticket secret are never logged.
 
 use std::collections::HashMap;
@@ -15,6 +18,8 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use argon2::password_hash::{PasswordHash, PasswordVerifier};
+use argon2::Argon2;
 use rusqlite::Connection;
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -65,13 +70,32 @@ pub struct Accounts {
 impl Accounts {
     /// Parse `[[accounts]]` entries. Every other key in the file is ignored,
     /// so the dsc-ircd config itself is a valid accounts file.
+    ///
+    /// A `password` starting with `$argon2id$` is an Argon2id PHC string and
+    /// must parse as one, or loading fails (naming the account, never the
+    /// value). Anything else is a legacy plaintext password.
     pub fn from_toml(text: &str) -> Result<Self> {
         let file: AccountsFile = toml::from_str(text).context("parse accounts file")?;
-        let entries = file
+        let entries: Vec<AccountEntry> = file
             .accounts
             .into_iter()
             .filter(|a| !a.name.is_empty() && !a.password.is_empty())
             .collect();
+        for entry in &entries {
+            if is_argon2id(&entry.password) {
+                if parse_argon2id(&entry.password).is_none() {
+                    bail!(
+                        "account {:?}: password looks like an Argon2id hash but is not a valid Argon2id PHC string",
+                        entry.name
+                    );
+                }
+            } else if entry.password.starts_with("$argon2") {
+                tracing::warn!(
+                    account = %entry.name,
+                    "password looks like a non-Argon2id hash; only $argon2id$ is hashed, so it is compared as plaintext"
+                );
+            }
+        }
         Ok(Self { entries })
     }
 
@@ -108,19 +132,76 @@ impl Accounts {
     }
 
     /// Check a name and password. Names compare ASCII case-insensitively, as in
-    /// dsc-ircd SASL. Every entry's password is compared in constant time so the
-    /// work done does not depend on which account matched. Returns the account
-    /// name as configured.
+    /// dsc-ircd SASL. Returns the account name as configured.
+    ///
+    /// Stored passwords come in two forms:
+    /// - an Argon2id PHC string (`$argon2id$...`), checked with Argon2id using
+    ///   the parameters and salt in the string;
+    /// - anything else, a legacy plaintext password, compared in constant time.
+    ///
+    /// Every plaintext entry is compared so that work does not depend on which
+    /// account matched. Argon2id is slow on purpose, so it runs only for
+    /// entries whose name matches; when no hashed entry matches the name but
+    /// the file has hashed entries, one throwaway Argon2id check runs against
+    /// a configured hash so an unknown name costs about the same as a known one.
     pub fn verify(&self, name: &str, password: &str) -> Option<String> {
         let mut found = None;
+        let mut ran_argon2 = false;
+        let mut any_hash: Option<&str> = None;
         for entry in &self.entries {
             let name_ok = entry.name.eq_ignore_ascii_case(name);
-            let pw_ok = ct_eq_bytes(entry.password.as_bytes(), password.as_bytes());
+            let pw_ok = if is_argon2id(&entry.password) {
+                any_hash.get_or_insert(entry.password.as_str());
+                if name_ok {
+                    ran_argon2 = true;
+                    argon2id_matches(&entry.password, password)
+                } else {
+                    false
+                }
+            } else {
+                ct_eq_bytes(entry.password.as_bytes(), password.as_bytes())
+            };
             if name_ok && pw_ok && found.is_none() {
                 found = Some(entry.name.clone());
             }
         }
+        if !ran_argon2 {
+            if let Some(hash) = any_hash {
+                // Result discarded: this only evens out the timing.
+                let _ = argon2id_matches(hash, password);
+            }
+        }
         found
+    }
+}
+
+/// Prefix of an Argon2id PHC string, the hashed form dsc-ircd stores.
+pub const ARGON2ID_PREFIX: &str = "$argon2id$";
+
+/// Whether a stored password is an Argon2id PHC string.
+fn is_argon2id(stored: &str) -> bool {
+    stored.starts_with(ARGON2ID_PREFIX)
+}
+
+/// Parse an Argon2id PHC string, checking the algorithm and parameters.
+fn parse_argon2id(phc: &str) -> Option<PasswordHash<'_>> {
+    let parsed = PasswordHash::new(phc).ok()?;
+    if parsed.algorithm.as_str() != "argon2id" || parsed.hash.is_none() {
+        return None;
+    }
+    argon2::Params::try_from(&parsed).ok()?;
+    Some(parsed)
+}
+
+/// Check `password` against an Argon2id PHC string. A string that does not
+/// parse never matches (the loader already refuses those). The final compare
+/// inside the argon2 crate is constant time.
+fn argon2id_matches(phc: &str, password: &str) -> bool {
+    match parse_argon2id(phc) {
+        Some(parsed) => Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok(),
+        None => false,
     }
 }
 
@@ -609,6 +690,94 @@ password = "x"
         assert_eq!(a.verify("alice", "bob-pass"), None);
         assert_eq!(a.verify("carol", "alice-pass"), None);
         assert_eq!(a.verify("alice", ""), None);
+    }
+
+    /// An Argon2id PHC string for a made-up test password, with a fixed salt
+    /// and the smallest parameters so tests stay fast. Same format dsc-ircd
+    /// stores (`$argon2id$v=19$m=...,t=...,p=...$salt$hash`).
+    fn test_hash(password: &str) -> String {
+        use argon2::password_hash::{PasswordHasher, SaltString};
+        let salt = SaltString::encode_b64(b"test-only-salt-0").unwrap();
+        let params = argon2::Params::new(8, 1, 1, None).unwrap();
+        Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+            .hash_password(password.as_bytes(), &salt)
+            .unwrap()
+            .to_string()
+    }
+
+    /// A file mixing a hashed account (carol) with a legacy plaintext one (dave).
+    fn mixed_accounts() -> Accounts {
+        let hash = test_hash("carol-test-pass");
+        assert!(hash.starts_with(ARGON2ID_PREFIX), "{hash}");
+        Accounts::from_toml(&format!(
+            "[[accounts]]\nname = \"carol\"\npassword = \"{hash}\"\n\
+             [[accounts]]\nname = \"dave\"\npassword = \"dave-pass\"\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn verify_accepts_argon2id_hash() {
+        let a = mixed_accounts();
+        assert_eq!(a.verify("carol", "carol-test-pass").as_deref(), Some("carol"));
+        assert_eq!(a.verify("CAROL", "carol-test-pass").as_deref(), Some("carol"));
+    }
+
+    #[test]
+    fn verify_rejects_wrong_password_for_argon2id_hash() {
+        let a = mixed_accounts();
+        let hash = test_hash("carol-test-pass");
+        assert_eq!(a.verify("carol", "wrong-pass"), None);
+        assert_eq!(a.verify("carol", "CAROL-TEST-PASS"), None);
+        assert_eq!(a.verify("carol", ""), None);
+        // The stored hash itself is not a password.
+        assert_eq!(a.verify("carol", &hash), None);
+        // Another account's password does not open the hashed one.
+        assert_eq!(a.verify("carol", "dave-pass"), None);
+        // Unknown names fail (and still run the throwaway check).
+        assert_eq!(a.verify("erin", "carol-test-pass"), None);
+    }
+
+    #[test]
+    fn verify_keeps_legacy_plaintext_beside_hashes() {
+        let a = mixed_accounts();
+        assert_eq!(a.verify("dave", "dave-pass").as_deref(), Some("dave"));
+        assert_eq!(a.verify("dave", "carol-test-pass"), None);
+        // A plaintext-only file works as before.
+        assert_eq!(accounts().verify("bob", "bob-pass").as_deref(), Some("bob"));
+    }
+
+    #[test]
+    fn hashed_login_issues_a_session() {
+        let s = Sessions::new(Duration::from_secs(10));
+        let a = mixed_accounts();
+        assert_eq!(
+            s.login(&a, "carol", "nope", false, T0).unwrap_err(),
+            LoginError::Invalid
+        );
+        let issued = s.login(&a, "carol", "carol-test-pass", false, T0).unwrap();
+        assert_eq!(issued.account, "carol");
+        assert_eq!(s.check(&issued.token, T0).as_deref(), Some("carol"));
+    }
+
+    #[test]
+    fn malformed_argon2id_string_is_refused_at_load() {
+        for bad in [
+            "$argon2id$",
+            "$argon2id$v=19$m=8,t=1,p=1$not-valid",
+            "$argon2id$v=19$m=1,t=1,p=1$dGVzdC1vbmx5LXNhbHQtMA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ] {
+            let text = format!("[[accounts]]\nname = \"x\"\npassword = \"{bad}\"\n");
+            let err = match Accounts::from_toml(&text) {
+                Ok(_) => panic!("accepted {bad:?}"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(!err.contains(bad), "error must not echo the stored value");
+        }
+        // Other `$argon2` variants are not hashes here: plaintext, as before.
+        let a = Accounts::from_toml("[[accounts]]\nname = \"x\"\npassword = \"$argon2i$lit\"\n")
+            .unwrap();
+        assert_eq!(a.verify("x", "$argon2i$lit").as_deref(), Some("x"));
     }
 
     #[test]

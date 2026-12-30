@@ -43,7 +43,7 @@ The event log file is created `0600` and dsc-ircd refuses to start if it is grou
 With `[org] enabled = true` dsc-ircd becomes a closed chat for the configured accounts. What Toight relies on:
 
 - **SASL is required**, and the nick must equal the account name (ASCII case-insensitive).
-- **One connection per account.** A new login replaces the older connection (`QUIT :Session replaced by a new connection`). This is why a scheduled-send delivery briefly replaces the author's own connection.
+- **Several connections per account.** In org mode a second sign-in of the same account stays up beside the earlier ones. A scheduled-send delivery is one more connection of that account. Another account still cannot take the nick.
 - **Persistent channels.** Membership is by account and survives disconnects and restarts. `QUIT` does not end membership; `PART` and `KICK` do.
 - **Offline direct messages.** With the event log on, a `PRIVMSG` or `TAGMSG` to an offline account is accepted and logged with `target_account` set. The sidecar serves it later.
 - **Edits stay out of channel history.** A `PRIVMSG` tagged `+dsc/edit` is relayed and logged but not stored in `CHATHISTORY`. Without org mode an edit replays as a separate message after a reload.

@@ -17,11 +17,11 @@ Toight has one set of accounts: the `[[accounts]]` entries in the dsc-ircd confi
 
 ## Accounts
 
-- Accounts live in the dsc-ircd config as `[[accounts]]` with `name` and a plaintext `password`. dsc-ircd does not hash them; protect the file accordingly (`0600`, owned by the daemon's user).
+- Accounts live in the dsc-ircd config as `[[accounts]]` with `name` and `password`. The `password` is either an Argon2id PHC string (`$argon2id$...`) or a legacy plaintext password. Protect the file either way (`0600`, owned by the daemon's user): a hash can still be guessed offline.
 - The sidecar reads the same entries from `accounts_file`. It may point at the dsc-ircd config itself: every other key in that file is ignored. The sidecar warns at startup if the file is readable by group or others.
 - Both read the list only at startup. After adding, removing, or changing an account, restart dsc-ircd and then the sidecar.
 - Names compare ASCII case-insensitively in both services. In org mode dsc-ircd requires every account name to be a valid nick, and the signed-in nick must equal the account name.
-- The sidecar compares the password against every entry in constant time, so the time taken does not reveal which account matched.
+- The sidecar compares the password against every plaintext entry in constant time, so the time taken does not reveal which account matched. Argon2id runs only for the entry whose name matches; when no hashed entry matches, the sidecar still runs one Argon2id check so an unknown name takes about as long as a known one.
 
 There is no self-service sign-up, password change, or password reset. An operator edits the config. See [operations.md](operations.md#accounts).
 

@@ -58,7 +58,7 @@ All modules live in `sidecar/src/`. Most feature modules own their schema (`migr
 | `lib.rs` | `start()` and `Running::stop()`: wiring of every task |
 | `config.rs` | TOML config, defaults, validation |
 | `api.rs` | Router, CORS, bearer auth, error type, login/logout/ticket routes, DMs, channel tags, thread route, shared helpers (`caller`, `with_db`, `parse_conv`, limits) |
-| `auth.rs` | Accounts, constant-time password check, bearer sessions, rate limits, ticket minting |
+| `auth.rs` | Accounts, Argon2id or legacy password check, bearer sessions, rate limits, ticket minting |
 | `store.rs` | Base schema, file permissions, migrations runner, message storage and core queries, conversation keys, visibility SQL |
 | `ingest.rs` | Event log tailer and record dispatch |
 | `clock.rs` | UTC date helpers without a date crate |

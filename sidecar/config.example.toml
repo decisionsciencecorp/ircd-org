@@ -14,7 +14,9 @@ event_log = "/var/lib/dsc-ircd/data/events.ndjson"
 db = "/var/lib/toight-sidecar/history.sqlite3"
 
 # TOML file with [[accounts]] name/password entries. Any other keys are
-# ignored, so this may point at the dsc-ircd config itself.
+# ignored, so this may point at the dsc-ircd config itself. A password that
+# starts with $argon2id$ is an Argon2id PHC string; anything else is a legacy
+# plaintext password.
 accounts_file = "/etc/dsc-ircd/config.toml"
 
 # How often to check the event log for new lines, in milliseconds (min 10).
@@ -51,8 +53,8 @@ session_ttl_secs = 3600
 # an ordinary IRC client: it signs in as the author with a freshly minted
 # session ticket (so session_secret_file above is required), joins the
 # channel, sends PRIVMSG, and quits. No account password is stored. The
-# daemon allows one connection per account, so a delivery briefly replaces
-# the author's live connection; the web client reconnects on its own.
+# The delivery signs in as the author on its own connection, beside any
+# other devices that account already has open. Nobody is disconnected.
 # Unset: scheduled send is off and /v1/scheduled answers 404.
 # irc_upstream = "wss://127.0.0.1:7668/"
 #

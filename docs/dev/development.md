@@ -144,7 +144,7 @@ python3 ../toight/web/gateway/gateway.py \
   --workspace "Lab" --default-channel '#general'
 ```
 
-Open `https://localhost:8443/`, accept the self-signed certificate warning, and sign in as `alice`. Open a private window and sign in as `bob` to test two people. Do not sign in to one account in two windows at once: dsc-ircd keeps one connection per account.
+Open `https://localhost:8443/`, accept the self-signed certificate warning, and sign in as `alice`. Open a private window and sign in as `bob` to test two people. The same account may also stay signed in in two windows at once.
 
 Browsers refuse to register a service worker for a page with an untrusted certificate, so Web Push and offline caching do not work with this lab certificate. The browser end-to-end scripts start Chromium with `--ignore-certificate-errors` for that reason.
 
