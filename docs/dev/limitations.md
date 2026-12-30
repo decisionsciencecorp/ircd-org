@@ -14,7 +14,8 @@ Current limits of Toight, as of this version. Each one follows from the code or 
 ## History and storage
 
 - **Channel scrollback is bounded by dsc-ircd.** Scrolling up in a channel pages through dsc-ircd's `CHATHISTORY`, which keeps `[history] max_per_channel` rows (default 1000). The sidecar keeps every channel message, so search, message links, and jumps can still open older messages with their surrounding context.
-- **Nothing is pruned from the sidecar.** Messages, uploads, and the event log grow without limit. There are no retention policies, and no export tool.
+- **Retention covers messages only, and does not erase.** `[retention] messages_days` removes old messages from the sidecar (and dsc-ircd's `[history] max_age_days` from channel history). Uploads are never expired, and the event log is never rewritten: it keeps every expired line until the operator archives it. Freed database pages keep old bytes until reused or vacuumed. There are no per-channel windows, exemptions, or legal hold, and no export tool. Without `[retention]`, nothing is pruned.
+- **A thread whose root expired shows as missing.** Its surviving replies stay replies and are found by search, links, and Activity, but the thread view answers `404` until they expire too.
 - **Deletes are soft at the source.** Deleting a message clears it in the sidecar, but the original stays in the event log and in dsc-ircd's channel history.
 - **Messages from before the event log was enabled** are not in the sidecar.
 - **Only messages between two signed-in accounts are stored as DMs.** A nick message where either side has no SASL account is not stored.

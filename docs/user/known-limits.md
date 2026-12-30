@@ -8,6 +8,7 @@ What Toight does not do, and the fixed limits you may run into. Limits marked "s
 - [Accounts and devices](#accounts-and-devices)
 - [Phones and the Android app](#phones-and-the-android-app)
 - [Search](#search)
+- [Old messages](#old-messages)
 - [Size and count limits](#size-and-count-limits)
 
 ## Things Toight does not do
@@ -42,6 +43,17 @@ What Toight does not do, and the fixed limits you may run into. Limits marked "s
 - Words match whole words only; there is no matching on the start of a word (`plan` does not find "planning").
 - `on:`, `before:`, and `after:` use UTC days, not your local time zone.
 - Searches are limited to 1,024 bytes.
+
+## Old messages
+
+Your administrator can set the workspace to keep messages for a number of days (server). When that is set:
+
+- Messages older than that disappear from scrollback, direct messages, search, message links, and threads. Nothing takes their place: the conversation just starts later. They are removed, not marked "This message was deleted."
+- It happens about once an hour, so a message can stay visible a little past the limit. A tab that is already open keeps showing what it loaded until you reload.
+- Pins, saves, and reactions go with the message. A reminder keeps your own note and shows its message as no longer available.
+- If a thread's first message is removed, the replies that are still new enough can still be found in search, in Activity, and by their links, but the thread itself no longer opens.
+- Files you shared stay in the conversation's Files list until you delete them.
+- Removed from the server's view is not the same as erased. Copies may remain in the server's own records and backups for a while, and anyone who already received a message may have kept it.
 
 ## Size and count limits
 

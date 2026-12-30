@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use crate::activity::{self, Event};
 use crate::edits::{self, DELETE_TAG, EDIT_TAG};
 use crate::store::{self, Conv, NewMessage};
-use crate::{changes, channel_meta, files, ops, push, quotes, renames, threads, unread};
+use crate::{changes, channel_meta, files, ops, push, quotes, renames, retention, threads, unread};
 
 /// Most bytes read from the log per poll. A record is far smaller.
 pub const MAX_CHUNK: usize = 4 * 1024 * 1024;
@@ -82,6 +82,10 @@ pub enum Applied {
     Archived,
     /// `RENAME` moved a channel to its new name (`renames`).
     Renamed,
+    /// A `PRIVMSG` or `NOTICE` older than `[retention] messages_days`:
+    /// marked seen and kept only as a threading hint (`retention`), never
+    /// stored. Not a delete.
+    Expired,
     Duplicate,
     /// Valid record the sidecar does not keep (typing, unauthenticated DM,
     /// orphan or cross-conversation reaction, reaction over the limits,
@@ -112,6 +116,20 @@ fn conversation(target: &str, account: Option<&str>, target_account: Option<&str
         return Some(Conv::channel(target));
     }
     Some(Conv::dm(account?, target_account?))
+}
+
+/// The thread root a reply naming `parent` joins in conversation key
+/// `conv_key`, if any. Threads are one level deep: a reply to a reply joins
+/// the root's thread. A parent that expired under retention still counts
+/// (threading only, `retention::expired_parent`), so a surviving reply to
+/// an expired root stays a reply after a rebuild.
+fn thread_root(conn: &Connection, parent: &str, conv_key: &str) -> Result<Option<String>> {
+    if let Some(p) = store::message_ref(conn, parent)? {
+        return Ok((p.conv == conv_key).then(|| p.reply_to.unwrap_or_else(|| parent.to_string())));
+    }
+    Ok(retention::expired_parent(conn, parent)?
+        .filter(|(conv, _)| conv == conv_key)
+        .map(|(_, root)| root))
 }
 
 /// Apply one log line (without its trailing newline) inside the caller's
@@ -248,15 +266,19 @@ fn apply_message(
     if !store::mark_seen(conn, &rec.msgid)? {
         return Ok(Applied::Duplicate);
     }
-    // Threads are one level deep: a reply to a reply joins the root's thread.
     let mut reply_to = None;
     if command == "PRIVMSG" {
         if let Some(parent) = tag(&rec.tags, REPLY_TAGS) {
-            if let Some(p) = store::message_ref(conn, parent)? {
-                if p.conv == conv_key {
-                    reply_to = Some(p.reply_to.unwrap_or_else(|| parent.to_string()));
-                }
-            }
+            reply_to = thread_root(conn, parent, &conv_key)?;
+        }
+    }
+    // Retention: content older than the window is never stored, so a
+    // rebuild or a replay cannot bring back what the sweep removed. Only a
+    // threading hint is kept, in case a later reply names it.
+    if let Some(cutoff) = retention::cutoff_ms(conn, push::now_ms())? {
+        if retention::is_expired(&rec.ts, cutoff) {
+            retention::on_expired(conn, &rec.msgid, &conv_key, reply_to.as_deref())?;
+            return Ok(Applied::Expired);
         }
     }
     let mut tags = rec.tags.clone();
@@ -869,7 +891,10 @@ mod tests {
         assert_eq!(apply(&conn, &b), Applied::Reply);
         apply(
             &conn,
-            &with_tags(rec("c3", "PRIVMSG", Some("bob"), "#lab"), json!({"+draft/reply": "c1"})),
+            &with_tags(
+                rec("c3", "PRIVMSG", Some("bob"), "#lab"),
+                json!({"+draft/reply": "c1"}),
+            ),
         );
         // On a top-level message the tag means nothing and is not kept.
         let top = with_tags(
@@ -892,7 +917,8 @@ mod tests {
             .unwrap();
         let ids: Vec<&str> = page.messages.iter().map(|m| m.msgid.as_str()).collect();
         assert_eq!(ids, ["c1", "c2", "c4"]);
-        let tags = store::channel_tags(&conn, "#lab", &["c2".into(), "c3".into()], "alice").unwrap();
+        let tags =
+            store::channel_tags(&conn, "#lab", &["c2".into(), "c3".into()], "alice").unwrap();
         assert!(tags[0].broadcast);
         assert!(!tags[1].broadcast);
 
@@ -904,7 +930,10 @@ mod tests {
         edit["text"] = Value::from("fixed");
         assert_eq!(apply(&conn, &edit), Applied::Edited);
         let got = store::get_message(&conn, "c2").unwrap().unwrap();
-        assert_eq!((got.text.as_str(), got.edited, got.broadcast), ("fixed", true, true));
+        assert_eq!(
+            (got.text.as_str(), got.edited, got.broadcast),
+            ("fixed", true, true)
+        );
     }
 
     #[test]
@@ -1184,9 +1213,14 @@ mod tests {
             .unwrap();
         assert_eq!(jobs, ["m1"], "fresh, with a link, once");
         // The worker was woken (a stored permit).
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(1), wake.notified()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), wake.notified())
+                .await
+                .unwrap();
         });
     }
 
@@ -1227,7 +1261,10 @@ mod tests {
         assert!(change_hints(Applied::Joined, b"not json").is_empty());
         assert!(change_hints(Applied::Joined, br#"{"target":"bob"}"#).is_empty());
         // Without a hub nothing is collected.
-        let mut quiet = Tailer::new(log.clone(), store::open(&dir.path().join("q").join("h.sqlite3")).unwrap());
+        let mut quiet = Tailer::new(
+            log.clone(),
+            store::open(&dir.path().join("q").join("h.sqlite3")).unwrap(),
+        );
         assert_eq!(quiet.poll_once().unwrap().lines, 6);
     }
 

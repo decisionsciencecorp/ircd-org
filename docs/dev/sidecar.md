@@ -81,6 +81,7 @@ All modules live in `sidecar/src/`. Most feature modules own their schema (`migr
 | `ops.rs` | Channel operator status from the log |
 | `channel_meta.rs` | Channel descriptions and archived state |
 | `renames.rs` | Channel renames and aliases |
+| `retention.rs` | `[retention] messages_days`: startup and hourly sweep, ingest cutoff, `expired_roots` threading hints |
 | `profiles.rs` | Profiles, avatars, custom status |
 | `emoji.rs` | Custom emoji |
 | `previews.rs` | Link preview queue, fetcher, cache, image serving, per-account setting |
@@ -152,6 +153,10 @@ Downgrades are not supported. An older binary may fail on, or ignore, newer colu
 
 "Fresh" means the record's time is within 10 minutes of now (`push::FRESH_MS`). Replaying an old log after a database reset therefore rebuilds history without sending pushes or fetching previews for old messages.
 
+With `[retention] messages_days`, a `PRIVMSG` or `NOTICE` older than the window is marked seen, recorded in `expired_roots` (msgid, conversation, thread root; no content), and not stored (`Applied::Expired`). Thread rooting falls back to `expired_roots`, so a reply to an expired root stays a reply. State records are applied whatever their age. The window is stored in the database (`retention_policy`) at startup so the ingest thread reads the same value as the sweep.
+
+Deleting and expiring share one cascade, `store::forget_derived` (search entry, reactions, pin, saves, Activity, previews and preview job). A new feature that copies message text or hangs rows off a message must clean them up there.
+
 The ingest thread logs and survives errors; it retries on the next poll.
 
 ## Background workers
@@ -161,6 +166,7 @@ The ingest thread logs and survives errors; it retries on the next poll.
 | Push delivery (`push.rs`) | Every `poll_ms`, clamped to 50–1000 ms | Sends up to 32 outbox rows at a time: encrypts, signs with VAPID, posts with a 15 s timeout. Holds a push back when the recipient muted the conversation (unless the mute keeps mentions and this one is mention-like), is in do-not-disturb or quiet hours, or set `desktop_mode = "none"`. | Up to 5 attempts with growing delays from 5 s; rows older than 1 hour are dropped. A `404` or `410` from the push service deletes the subscription. Push messages carry a TTL of 24 hours. |
 | Scheduled send (`scheduled.rs`) | Every second, and when a row is added or changed | Claims up to 10 due rows. For each: mints a 2-minute ticket for the author, connects to `irc_upstream` (10 s connect timeout, 30 s for the whole delivery), signs in with SASL PLAIN, joins the channel only if the author is still a member, sends the message (one `draft/multiline` batch when offered, otherwise one `PRIVMSG` per line), waits for `PONG`, and quits. | Marks the row `sent` or `failed` with a readable reason. Rows in progress when the sidecar stopped are marked `failed` at the next start ("may or may not have been delivered"), never sent twice. |
 | Reminders (`reminders.rs`) | Every second | Fires up to 50 due reminders: `pending` becomes `due` in one guarded update, together with a `reminder` push row. Waits while the owner is in do-not-disturb or quiet hours. Publishes a `reminders` change. | The guarded update means a restart neither loses nor repeats a reminder. |
+| Retention (`retention.rs`) | Once at startup, before the listener binds, then every hour. Only with `[retention] messages_days` above 0. | Removes messages older than the window in batches of 500 (one `IMMEDIATE` transaction each): the shared cascade, the row, and, when the last message of a thread goes, its follows, read markers, mentions, and `expired_roots` rows. Then drops unused link-preview cache rows and images, and, once ingest has caught up with the log, `expired_roots` rows with no stored reply. | A startup failure stops the sidecar. An hourly failure is logged and retried at the next hour. |
 | Link previews (`previews.rs`) | Every 2 s, and when ingest queues a job | Runs up to 4 jobs at once. Picks up to 3 links outside code from the message's current text, fetches uncached ones, links them to the message, and publishes a `previews` change. | Failed fetches are cached for 1 hour, successful ones for 24 hours. The queue holds at most 256 jobs. |
 
 The preview fetcher is the only part of the sidecar that connects to arbitrary hosts. Its guard: `http`/`https` on ports 80 and 443 only, no userinfo, every resolved address checked to be public and pinned for the connection, at most 3 redirects (each rechecked), no proxy, no cookies, no compression, a 5 s timeout, at most 512 KiB of HTML and 2 MiB per image (PNG, JPEG, GIF, or WebP by magic bytes). `[link_previews] allow_private = true` lifts the address and port rules and exists for tests only.

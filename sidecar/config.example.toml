@@ -113,6 +113,15 @@ max_upload_bytes = 20971520
 # Testing only: also fetch loopback/private addresses on any port.
 # allow_private = false
 
+# Retention (optional). Messages older than this many days are removed from
+# the sidecar (startup and hourly) and not stored again by ingest. 0 or
+# absent keeps everything forever. Set the same number as dsc-ircd's
+# [history] max_age_days. The event log is not rewritten: it still holds
+# expired lines until you archive it (docs/dev/operations.md, "Retention").
+#
+# [retention]
+# messages_days = 90
+
 # User groups (optional, repeatable). "@oncall" in a message notifies each
 # member who can see the conversation. Handles use A-Z a-z 0-9 _ - (1-32)
 # and may not be channel, everyone, or here. Config groups are read-only

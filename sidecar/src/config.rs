@@ -96,6 +96,21 @@ pub struct Config {
     /// Link previews (`[link_previews]`). On by default.
     #[serde(default)]
     pub link_previews: LinkPreviewsConfig,
+    /// Retention (`[retention]`). Off (keep forever) by default.
+    #[serde(default)]
+    pub retention: RetentionConfig,
+}
+
+/// `[retention]`: how long stored messages are served. See `retention`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionConfig {
+    /// Messages (channels and DMs) older than this many days are removed
+    /// from the sidecar and never ingested again. 0 (the default) keeps
+    /// them forever. Set the same number as dsc-ircd's
+    /// `[history] max_age_days`.
+    #[serde(default)]
+    pub messages_days: u32,
 }
 
 /// `[link_previews]`: server-side link previews. See `config.example.toml`.
@@ -297,7 +312,11 @@ impl Config {
             }
             handles.push(handle);
         }
-        if self.irc_ca_file.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+        if self
+            .irc_ca_file
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
             bail!("irc_ca_file must not be empty");
         }
         if self
@@ -347,21 +366,50 @@ mod tests {
         assert_eq!(cfg.emoji_dir(), PathBuf::from("emoji"));
         assert_eq!(cfg.avatars_dir(), PathBuf::from("avatars"));
         assert!(cfg.push.is_none(), "push is off unless configured");
-        assert!(cfg.session_secret_file.is_none(), "tickets are off unless configured");
+        assert!(
+            cfg.session_secret_file.is_none(),
+            "tickets are off unless configured"
+        );
         assert!(!cfg.persist_sessions, "sessions are memory-only by default");
         assert_eq!(cfg.remember_ttl_secs, DEFAULT_REMEMBER_TTL);
         assert_eq!(cfg.irc_ticket_ttl_secs, DEFAULT_IRC_TICKET_TTL);
-        assert!(cfg.irc_upstream.is_none(), "scheduled send is off unless configured");
+        assert!(
+            cfg.irc_upstream.is_none(),
+            "scheduled send is off unless configured"
+        );
         assert!(!cfg.irc_upstream_insecure);
         assert!(cfg.link_previews.enabled, "link previews are on by default");
         assert!(!cfg.link_previews.allow_private);
+        assert_eq!(
+            cfg.retention.messages_days, 0,
+            "retention is off by default"
+        );
+    }
+
+    #[test]
+    fn retention_settings() {
+        let cfg = Config::from_toml(&format!("{MIN}[retention]\nmessages_days = 90\n")).unwrap();
+        assert_eq!(cfg.retention.messages_days, 90);
+        let cfg = Config::from_toml(&format!("{MIN}[retention]\nmessages_days = 0\n")).unwrap();
+        assert_eq!(cfg.retention.messages_days, 0);
+        let cfg = Config::from_toml(&format!("{MIN}[retention]\n")).unwrap();
+        assert_eq!(cfg.retention.messages_days, 0);
+        for bad in [
+            // Not in this release: refused rather than silently ignored.
+            "[retention]\nfiles_days = 30\n",
+            "[retention]\nmessages_days = -1\n",
+            "[retention]\nmessages_days = \"90\"\n",
+        ] {
+            assert!(Config::from_toml(&format!("{MIN}{bad}")).is_err(), "{bad}");
+        }
     }
 
     #[test]
     fn link_preview_settings() {
         let cfg = Config::from_toml(&format!("{MIN}[link_previews]\nenabled = false\n")).unwrap();
         assert!(!cfg.link_previews.enabled);
-        let cfg = Config::from_toml(&format!("{MIN}[link_previews]\nallow_private = true\n")).unwrap();
+        let cfg =
+            Config::from_toml(&format!("{MIN}[link_previews]\nallow_private = true\n")).unwrap();
         assert!(cfg.link_previews.enabled && cfg.link_previews.allow_private);
         assert!(Config::from_toml(&format!("{MIN}[link_previews]\nproxy = \"x\"\n")).is_err());
     }
@@ -380,8 +428,10 @@ mod tests {
             Some(Path::new("/etc/dsc-ircd/certs/cert.pem"))
         );
         assert_eq!(cfg.irc_tls_name.as_deref(), Some("localhost"));
-        Config::from_toml(&format!("{MIN}{secret}irc_upstream = \"ircs://irc.example.com:6697\"\n"))
-            .unwrap();
+        Config::from_toml(&format!(
+            "{MIN}{secret}irc_upstream = \"ircs://irc.example.com:6697\"\n"
+        ))
+        .unwrap();
         Config::from_toml(&format!(
             "{MIN}{secret}irc_upstream = \"irc://127.0.0.1:6667\"\nirc_upstream_insecure = true\n"
         ))
@@ -390,7 +440,9 @@ mod tests {
             // Tickets are required: the worker never holds a password.
             "irc_upstream = \"ircs://irc.example.com\"\n".to_string(),
             format!("{secret}irc_upstream = \"irc://127.0.0.1:6667\"\n"),
-            format!("{secret}irc_upstream = \"irc://irc.example.com\"\nirc_upstream_insecure = true\n"),
+            format!(
+                "{secret}irc_upstream = \"irc://irc.example.com\"\nirc_upstream_insecure = true\n"
+            ),
             format!("{secret}irc_upstream = \"https://irc.example.com\"\n"),
             format!("{secret}irc_upstream = \"ircs://user:pw@irc.example.com\"\n"),
             format!("{secret}irc_upstream = \"\"\n"),

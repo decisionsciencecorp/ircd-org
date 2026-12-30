@@ -16,8 +16,8 @@ use anyhow::Result;
 use rusqlite::{params, Connection};
 
 use crate::ingest::Applied;
+use crate::search;
 use crate::store::{self, MsgRef};
-use crate::{activity, pins, saves, search};
 
 pub const EDIT_TAG: &str = "+dsc/edit";
 pub const DELETE_TAG: &str = "+dsc/delete";
@@ -59,12 +59,8 @@ pub fn delete(conn: &Connection, target: &str, conv: &str, sender: &str) -> Resu
           WHERE msgid = ?1",
         params![target],
     )?;
-    search::unindex(conn, r.seq)?;
-    conn.execute("DELETE FROM reactions WHERE msgid = ?1", params![target])?;
-    pins::unpin(conn, target)?;
-    saves::remove_for_message(conn, target)?;
-    activity::remove_for_message(conn, target)?;
-    crate::previews::forget_message(conn, target)?;
+    // The same cascade retention uses; the row stays as a tombstone here.
+    store::forget_derived(conn, target, r.seq)?;
     Ok(true)
 }
 
@@ -115,6 +111,7 @@ pub fn apply_delete(
 mod tests {
     use super::*;
     use crate::testutil::{rec, Fx};
+    use crate::{activity, pins, saves};
     use axum::http::StatusCode;
     use serde_json::json;
 

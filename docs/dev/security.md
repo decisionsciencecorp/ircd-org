@@ -85,7 +85,7 @@ Details per resource: [sidecar.md](sidecar.md#authorization).
 
 Nothing is encrypted at rest by Toight. Use disk encryption if the threat model needs it, and encrypt backups.
 
-The sidecar keeps every message it has read for as long as the database exists. A delete (`+dsc/delete`) clears the text in the sidecar and removes the message's search entry, reactions, pins, saves, Activity items, file link, quote, and previews. It does not remove the original record from the event log, or channel history from dsc-ircd's own history store.
+Without `[retention]`, the sidecar keeps every message it has read for as long as the database exists. With `[retention] messages_days`, it removes older messages and everything derived from them (search entry, reactions, pins, saves, Activity, quote and file links, previews) at startup and hourly, and never stores them again at ingest. That stops serving them; it is not erasure. The event log still holds them, SQLite free pages and search-index segments keep old bytes until reused, and backups and archived logs keep them until they are deleted ([operations.md](operations.md#retention)). A delete (`+dsc/delete`) clears the text in the sidecar and removes the message's search entry, reactions, pins, saves, Activity items, file link, quote, and previews. It does not remove the original record from the event log, or channel history from dsc-ircd's own history store.
 
 ## Browser client
 
@@ -146,3 +146,4 @@ Payloads are encrypted end to end to the browser (`aes128gcm`), but they pass th
 - [ ] No secrets in version control: configs with passwords, `session.key`, `vapid.pem`, `google-services.json`, keystores.
 - [ ] `link_previews.allow_private`, `irc_upstream_insecure`, and `push.allow_insecure_endpoints` are not set in production.
 - [ ] Backups are encrypted and access-controlled.
+- [ ] If you promise users a retention period: `[retention] messages_days` and dsc-ircd `[history] max_age_days` match, and backups and archived event logs are kept no longer than that period.

@@ -23,6 +23,9 @@
 //! to the new name and keep the old names as aliases.
 //! Link previews are fetched by another background worker behind an SSRF
 //! guard and served from the sidecar, so browsers never contact linked sites.
+//! With `[retention] messages_days`, messages older than the window are
+//! removed at startup (before the API serves) and hourly, and never stored
+//! by ingest; the event log itself is not rewritten.
 //! It never writes to the event log and never reads dsc-ircd's own history
 //! database.
 
@@ -51,6 +54,7 @@ pub mod push;
 pub mod quotes;
 pub mod reminders;
 pub mod renames;
+pub mod retention;
 pub mod saves;
 pub mod scheduled;
 pub mod search;
@@ -84,6 +88,7 @@ pub struct Running {
     scheduled: Option<scheduled::Worker>,
     reminders: reminders::Worker,
     previews: Option<previews::Worker>,
+    retention: Option<retention::Worker>,
     changes: Arc<changes::Hub>,
 }
 
@@ -111,6 +116,9 @@ impl Running {
         if let Some(worker) = self.previews {
             worker.stop().await;
         }
+        if let Some(worker) = self.retention {
+            worker.stop().await;
+        }
         let ingest = self.ingest;
         tokio::task::spawn_blocking(move || ingest.stop())
             .await
@@ -128,6 +136,20 @@ pub async fn start(cfg: &Config) -> Result<Running> {
     }
     let api_conn = store::open(&cfg.db)?;
     groups::sync_config(&api_conn, &cfg.groups)?;
+    // Retention: store the window before ingest starts (ingest applies the
+    // cutoff too), and sweep before anything is bound or served, so a
+    // restored or older database is trimmed before the first request.
+    let messages_days = cfg.retention.messages_days;
+    retention::configure(&api_conn, messages_days)?;
+    retention::warn_on_mismatch(&cfg.accounts_file, messages_days);
+    let retention_conn = if messages_days > 0 {
+        let conn = retention::startup_sweep(store::open(&cfg.db)?, cfg.event_log.clone())
+            .await
+            .context("retention startup sweep")?;
+        Some(conn)
+    } else {
+        None
+    };
     let ingest_conn = store::open(&cfg.db)?;
     let files_dir = cfg.files_dir();
     files::prepare_dir(&files_dir)?;
@@ -228,6 +250,8 @@ pub async fn start(cfg: &Config) -> Result<Running> {
     };
     let reminders_worker =
         reminders::spawn_worker(reminders_conn, Arc::clone(&changes), push.is_some());
+    let retention_worker =
+        retention_conn.map(|conn| retention::spawn_worker(conn, cfg.event_log.clone()));
     let (scheduler, scheduled_worker) = match scheduled_parts {
         Some((sched, ctx)) => {
             let ctx = ctx.with_changes(Arc::clone(&changes));
@@ -271,6 +295,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         scheduled = scheduled_worker.is_some(),
         persist_sessions = cfg.persist_sessions,
         link_previews = previews_worker.is_some(),
+        retention_messages_days = messages_days,
         "toight-sidecar listening"
     );
     Ok(Running {
@@ -282,6 +307,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         scheduled: scheduled_worker,
         reminders: reminders_worker,
         previews: previews_worker,
+        retention: retention_worker,
         changes,
     })
 }
@@ -448,6 +474,80 @@ mod tests {
         cfg.irc_upstream = Some("ircs://127.0.0.1:9".into());
         cfg.irc_ca_file = Some(dir.path().join("missing.pem"));
         assert!(start(&cfg).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retention_sweeps_before_the_api_serves() {
+        use serde_json::Value;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg(dir.path());
+        // A database restored with an old message and a fresh one; the event
+        // log holds nothing yet.
+        let old = clock::format_ts(push::now_ms() - 100 * retention::DAY_MS);
+        let new = clock::format_ts(push::now_ms());
+        {
+            let conn = store::open(&cfg.db).unwrap();
+            for (id, ts) in [("j1", &old), ("c1", &old), ("c2", &new)] {
+                let command = if id == "j1" { "JOIN" } else { "PRIVMSG" };
+                let line = serde_json::json!({
+                    "v": 1, "ts": ts, "msgid": id, "command": command,
+                    "prefix": "alice!u@h", "account": "alice", "target": "#lab",
+                    "text": "hello", "tags": {},
+                });
+                ingest::apply_line(&conn, line.to_string().as_bytes()).unwrap();
+            }
+            assert!(store::get_message(&conn, "c1").unwrap().is_some());
+        }
+        cfg.retention.messages_days = 30;
+        let running = start(&cfg).await.unwrap();
+        // start() returns after the startup sweep and before any request.
+        {
+            let conn = store::open(&cfg.db).unwrap();
+            assert!(store::get_message(&conn, "c1").unwrap().is_none());
+            assert!(store::get_message(&conn, "c2").unwrap().is_some());
+            assert!(
+                store::is_member(&conn, "#lab", "alice").unwrap(),
+                "state kept"
+            );
+        }
+        let base = format!("http://{}", running.addr());
+        let http = reqwest::Client::new();
+        let text = http
+            .post(format!("{base}/v1/session"))
+            .header("content-type", "application/json")
+            .body(r#"{"account":"alice","password":"pw"}"#)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let login: Value = serde_json::from_str(&text).unwrap();
+        let auth = format!("Bearer {}", login["token"].as_str().unwrap());
+        let status = http
+            .get(format!("{base}/v1/messages/c1/context"))
+            .header("authorization", auth.clone())
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+        let status = http
+            .get(format!("{base}/v1/messages/c2/context"))
+            .header("authorization", auth)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, reqwest::StatusCode::OK);
+        running.stop().await.unwrap();
+
+        // Turning retention off keeps everything that is left.
+        cfg.retention.messages_days = 0;
+        start(&cfg).await.unwrap().stop().await.unwrap();
+        let conn = store::open(&cfg.db).unwrap();
+        assert!(store::get_message(&conn, "c2").unwrap().is_some());
+        assert_eq!(retention::messages_days(&conn).unwrap(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]

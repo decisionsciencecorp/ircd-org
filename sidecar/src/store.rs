@@ -368,6 +368,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     crate::profiles::migrate(conn)?;
     crate::previews::migrate(conn)?;
     crate::renames::migrate(conn)?;
+    crate::retention::migrate(conn)?;
     sessions_migrate(conn)?;
     Ok(())
 }
@@ -595,6 +596,22 @@ pub fn insert_message(conn: &Connection, m: &NewMessage<'_>) -> Result<Option<i6
     let seq = conn.last_insert_rowid();
     crate::search::index(conn, seq, m.text)?;
     Ok(Some(seq))
+}
+
+/// The one cascade for "this message is gone": remove every derived copy of
+/// message `msgid` (row `seq`): its search entry, reactions, pin, saves,
+/// Activity items, link previews, and queued preview job. Used by a delete
+/// (`edits::delete`, which keeps a blanked row) and by retention
+/// (`retention`, which then removes the row). A new feature that copies
+/// message text or hangs data off a message must clean it up here.
+pub fn forget_derived(conn: &Connection, msgid: &str, seq: i64) -> Result<()> {
+    crate::search::unindex(conn, seq)?;
+    conn.execute("DELETE FROM reactions WHERE msgid = ?1", params![msgid])?;
+    crate::pins::unpin(conn, msgid)?;
+    crate::saves::remove_for_message(conn, msgid)?;
+    crate::activity::remove_for_message(conn, msgid)?;
+    crate::previews::forget_message(conn, msgid)?;
+    Ok(())
 }
 
 /// Ingest-side facts about a stored message.

@@ -8,6 +8,7 @@ Every setting Toight reads, taken from the code that reads it. dsc-ircd's own se
 - [Sidecar config file](#sidecar-config-file)
   - [Top-level keys](#top-level-keys)
   - [`[link_previews]`](#link_previews)
+  - [`[retention]`](#retention)
   - [`[[groups]]`](#groups)
   - [`[push]`](#push)
   - [Accounts file](#accounts-file)
@@ -70,6 +71,27 @@ Unknown keys in this table are an error.
 | `enabled` | boolean | `true` | Fetch previews for links in new messages. When `false`, nothing is fetched, the job queue is cleared at startup, and `GET /v1/preferences/link-previews` reports `available: false`. |
 | `allow_private` | boolean | `false` | Testing only: also fetch loopback and private addresses on any port. Logs a warning at startup. Never use in production. |
 
+### `[retention]`
+
+How long the sidecar serves stored messages. Unknown keys in this table are an error (`files_days` is not available yet). Source: `sidecar/src/retention.rs`.
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `messages_days` | integer | `0` | Messages (channels and DMs) whose `ts` is more than this many days old are removed from the sidecar database and are not stored again by ingest. `0` or an absent table keeps everything forever. Negative values are an error. |
+
+```toml
+[retention]
+messages_days = 90
+```
+
+- **What happens.** At startup, before the API serves, and then hourly, a sweep removes each expired message row with its search entry, reactions, pin, saves, Activity items, quote link, file link, and link previews. Thread follows and read markers go when the last message of a thread goes. Link-preview cache rows that no message uses any more are dropped. An expired message disappears; it is not marked deleted and nothing takes its place. A message can be served for up to about an hour past the window, so say "about N days".
+- **Ingest.** A `PRIVMSG` or `NOTICE` older than the window is marked seen and not stored, so a rebuild or a restore does not bring it back. Membership, operator, archive, and rename records are always applied, whatever their age. Edits, deletes, and reactions that name an expired message are dropped.
+- **Threads.** A reply that is still inside the window stays a reply when its thread root expires, live and after a rebuild. The thread view of an expired root answers `404`; the surviving replies are still found by search, message links, and Activity.
+- **Uploads** are not expired. An expired message loses its file link, and the file stays in the conversation's Files list until its uploader deletes it.
+- **Not erased.** The event log still holds every expired line, and SQLite keeps freed pages until they are reused or the file is vacuumed. See [operations.md](operations.md#retention).
+- **Set the same number in dsc-ircd** as `[history] max_age_days`, so channel scrollback (`CHATHISTORY`, JOIN replay) expires too. When `accounts_file` is the dsc-ircd config and it has a `[history]` table, the sidecar logs a warning at startup if the two numbers differ (a missing `max_age_days` counts as `0`). With a separate accounts file nothing can be compared. dsc-ircd versions without `max_age_days` keep channel history until `max_per_channel` removes it.
+- Raising the window does not bring removed messages back unless the sidecar is rebuilt from an event log that still holds them. Lowering it takes effect at the next startup or hourly sweep.
+
 ### `[[groups]]`
 
 User groups for `@handle` mentions, repeatable. Synced into the database at startup and read-only over the API. Unknown keys are an error.
@@ -109,7 +131,7 @@ The sidecar warns at startup when the file is readable by group or others, and w
 
 - The sidecar refuses to start on a parse error or a failed check above, and prints the reason.
 - Unknown **top-level** keys are ignored without a warning. Check spelling: a misspelled key silently keeps its default.
-- In TOML, every key after a `[table]` header belongs to that table. Put plain keys first, then `[link_previews]`, `[[groups]]`, and `[push]`, as in the example file.
+- In TOML, every key after a `[table]` header belongs to that table. Put plain keys first, then `[link_previews]`, `[retention]`, `[[groups]]`, and `[push]`, as in the example file.
 - `irc_upstream` is checked at startup: scheme, host, and (unless `irc_upstream_insecure`) TLS.
 
 ## Web client `/config.json`

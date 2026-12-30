@@ -16,6 +16,7 @@ Running Toight in production: service units, TLS and reverse proxies, accounts, 
 - [Restore](#restore)
 - [Upgrades](#upgrades)
 - [Event log growth](#event-log-growth)
+- [Retention](#retention)
 - [Monitoring](#monitoring)
 - [Routine tasks](#routine-tasks)
 
@@ -236,6 +237,8 @@ Take the database backup and the upload directories close together. A file row w
 
 Every backup contains direct messages and secrets. Encrypt it and restrict access.
 
+With [retention](#retention) on, a backup keeps every message it holds for as long as the backup exists. If you promise users "N days", keep backups (and archived event logs) for N days or less.
+
 ## Restore
 
 1. Stop the sidecar (and dsc-ircd, if you restore its files too).
@@ -243,6 +246,8 @@ Every backup contains direct messages and secrets. Encrypt it and restrict acces
 3. Start dsc-ircd, then the sidecar.
 
 What the sidecar does next: it resumes reading the event log from the offset stored in the restored database and skips records it already has by `msgid`. If the event log was replaced or truncated after the backup (new inode or shorter file), it reads the current log from the start; records that were only in the old log are not recovered.
+
+With `[retention] messages_days` set, the sidecar sweeps a restored database at startup, before it serves anything, so expired messages are back on disk but not back in front of users. A rebuild from the event log stores no message older than the window.
 
 **If the sidecar database is lost** but the event log is intact, start the sidecar with an empty database. It replays the whole log and rebuilds messages, DMs, threads, reactions, edits, deletes, memberships, operator and archive state, renames, unread markers, Activity, and the search index. It does not rebuild what never went through the log: uploads, pins, saves, bookmarks, drafts, scheduled messages, reminders, profiles, custom emoji, API-made user groups, preferences, mutes, sidebar sections, group-DM names, channel descriptions, push subscriptions, and link previews. Replayed messages older than 10 minutes do not trigger pushes or preview fetches.
 
@@ -275,6 +280,49 @@ dsc-ircd appends to the event log forever. It has no rotation, size cap, or relo
 
 The sidecar notices the new inode and reads the new file from the start. Do not truncate or replace the log while dsc-ircd runs, and do not replace it before the sidecar has caught up: unread records in the old file are never ingested.
 
+A sidecar rebuilt from the new file alone does not know the memberships, operators, archive state, and renames recorded only in moved-away files. Keep them for a rebuild ([Retention](#rebuilding-from-archived-logs)).
+
+## Retention
+
+`[retention] messages_days` in the sidecar and `[history] max_age_days` in dsc-ircd set how long messages are served. Set the same number in both. `0` (the default) keeps everything. Details: [configuration.md](configuration.md#retention).
+
+What an operator should know:
+
+- **Expired means no longer served, not erased.** Each process deletes old rows from its own database at startup and hourly. Until you also archive the event log and older backups age out, the server's disks still hold the messages. Use this wording with users:
+
+  > Messages older than the retention period are removed from everything the server hands out: scrollback, search, links, and IRC history. Until the operator also archives or compacts the event log, and until older backups age out, the server's disks still hold them. Anyone who already received a message may have kept a copy. Retention is not secure erasure.
+
+- **The event log is never rewritten.** Every expired message is still in `events.ndjson`. To get old lines off the live disk, archive the log on a schedule (below).
+- **Freed database pages keep old bytes.** Neither process sets `secure_delete`. The sidecar's search index keeps removed words in its segments until they merge. The database files do not shrink until you run `VACUUM` with the service stopped.
+- **Uploads do not expire.** An expired message loses its file link; the file stays in the Files list until its uploader deletes it.
+- **Pinned, saved, and reminded messages expire like any other.** A reminder keeps its own note and shows its message as no longer available.
+- **Channel scrollback can be shorter than N days.** dsc-ircd's `max_per_channel` (default 1000) still applies; whichever limit removes a row first wins. The sidecar has no row cap.
+- **A mismatch warning** (`[retention] messages_days differs from dsc-ircd [history] max_age_days`) at sidecar startup means the two numbers differ in the dsc-ircd config used as `accounts_file`.
+
+### Archiving the event log
+
+Run this on a schedule you choose, for example monthly, in a maintenance window. It is the [Event log growth](#event-log-growth) procedure:
+
+1. Stop dsc-ircd.
+2. Confirm the sidecar has read the whole file (`byte_offset` in `ingest_state` equals the file size, same inode).
+3. Move the file into an archive directory (`0700`, owned by the dsc-ircd user, encrypted at rest if it leaves the host).
+4. Start dsc-ircd.
+5. Delete an archived file once its newest record is more than N days old.
+
+Neither dsc-ircd nor the sidecar does this for you.
+
+### Rebuilding from archived logs
+
+A sidecar rebuilt from the live log alone loses the state recorded only in archived files. To rebuild with it:
+
+1. Stop the sidecar. Move its database (and `-wal`, `-shm`) aside.
+2. Concatenate the archives that still exist and the live log, oldest first, into a temporary file with mode `0600`, owned by the dsc-ircd user.
+3. Point `event_log` at the temporary file and start the sidecar on the empty database. Wait until `byte_offset` equals the temporary file's size.
+4. Stop the sidecar, point `event_log` back at the live log, and start it. It sees a new inode, reads the live log from the start, and skips every record it already has.
+5. Delete the temporary file.
+
+With retention on, the rebuild stores no message older than the window, and a reply whose thread root expired stays a reply.
+
 ## Monitoring
 
 | Signal | How |
@@ -296,6 +344,8 @@ There is no metrics endpoint. Log lines worth alerting on:
 | `scheduled send pass failed`, `scheduled message failed` | Scheduled send problems. Failed rows also show their reason to the author. |
 | `scheduled messages interrupted by a restart` | Deliveries in progress at shutdown were marked failed. |
 | `reminder pass failed`, `link preview job failed` | Worker errors. |
+| `retention sweep failed`, `retention sweep panicked` | The hourly retention sweep failed; it retries at the next hour. A failure at startup stops the sidecar (`retention startup sweep`). |
+| `[retention] messages_days differs from dsc-ircd [history] max_age_days` | The sidecar and dsc-ircd windows differ. See [Retention](#retention). |
 | `session store write failed` | Persistent sessions could not be written; the in-memory table stays authoritative until restart. |
 | `query failed` | An API query failed; the client got `500`. |
 | `login rate limited` | Repeated failed logins. |
@@ -309,4 +359,4 @@ There is no metrics endpoint. Log lines worth alerting on:
 | Sign everyone out of the sidecar | Restart the sidecar with `persist_sessions = false`, or stop it and run `DELETE FROM sessions` on its database. |
 | Rotate the VAPID key | Stop the sidecar, move the key file away, start it (a new key is generated). Existing subscriptions stop working. A web client that already has notification permission replaces its subscription with one for the new key the next time it syncs push, for example at the next sign-in. |
 | Turn link previews off | `[link_previews] enabled = false`, restart. Stored previews stay. |
-| Check disk use | The database grows with history (nothing is pruned), uploads grow until deleted, and the event log grows until rotated. |
+| Check disk use | Without `[retention]`, the database grows with history. With it, old messages are deleted, but the file only shrinks after `VACUUM` (service stopped). Uploads grow until deleted, and the event log grows until rotated. |

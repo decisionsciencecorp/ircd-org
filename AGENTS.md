@@ -41,6 +41,7 @@ Ask in one or two short rounds. Offer the default each time, and skip questions 
 | Scheduled messages? | Yes if staying signed in | `irc_upstream`. |
 | Notifications while the app is closed? Which contact address? | Yes on a real install | `[push]`. |
 | May the server fetch previews of posted links? | Yes | `[link_previews]`. |
+| Should old messages be removed after some number of days? | No, keep everything | Sidecar `[retention] messages_days` and dsc-ircd `[history] max_age_days`, the same number. |
 | Any mention groups such as `@oncall`? | None | `[[groups]]`. |
 | Largest file upload? | 20 MiB | `max_upload_bytes` and the proxy limits. |
 | Android app, installed web app, or browser only? Google push acceptable? | Installed web app | [Section 8](#8-android-app-optional). |
@@ -54,7 +55,7 @@ If the user asks for any of these, say it is unavailable and ask whether to cont
 - Single sign-on, LDAP, self sign-up, password reset, or an admin screen. Accounts are entries in a config file with unhashed passwords, and changes need a restart.
 - One account connected on two devices at once. The newer connection replaces the older one.
 - Voice, video, screen sharing, or end-to-end encryption. The server operator can read messages.
-- Retention policies or automatic deletion. Deleted messages remain in the event log and dsc-ircd's history.
+- Secure erasure. Retention (`messages_days`) stops serving old messages, but the event log keeps them until the operator archives it, and backups keep them until they age out. Uploads do not expire. Deleted messages remain in the event log and dsc-ircd's history.
 - A native iOS or desktop app. Those users install the web app.
 - Importing history from another chat tool, or running several servers together.
 
@@ -74,6 +75,7 @@ Full list: https://github.com/decisionsciencecorp/ircd-org/blob/main/docs/dev/li
 | Larger uploads | Raise `max_upload_bytes`, the gateway's `--max-body`, and the proxy's body limit together. |
 | More than about 30 people | Size `[limits]` as in section 5. |
 | Longer scrollback in channels | Raise `[history] max_per_channel` (default 1000). Search already covers everything. |
+| Keep messages for N days | Sidecar `[retention] messages_days = N` and dsc-ircd `[history] max_age_days = N`. Raise `max_per_channel` too if channels need a full N days of scrollback. Archive the event log on a schedule and keep backups no longer than N days (operations.md, "Retention"). |
 | Uploads on another disk | Set `files_dir` and add it to the sidecar unit's `ReadWritePaths`. |
 
 ## 3. Get and build the code
@@ -222,6 +224,9 @@ broadcast_confirm_threshold = 20    # ask before @channel in channels this big; 
 [link_previews]
 enabled = true
 
+[retention]                         # optional; 0 or absent = keep forever
+messages_days = 90                  # same number as dsc-ircd [history] max_age_days
+
 [[groups]]
 handle = "oncall"
 members = ["alice", "bob"]
@@ -236,6 +241,7 @@ push_preview = false
 - The sidecar must run on the same host and as the same user as dsc-ircd. Keep `bind` on loopback.
 - Push needs outbound HTTPS to the browser vendors' push services. Use the user's real contact address. The key file is created on first start; back it up.
 - Define groups in `[[groups]]`. `group_admins` only grants access to the HTTP API for groups.
+- With `[retention]`, set dsc-ircd's `[history] max_age_days` to the same number. The sidecar warns at startup when they differ. Old messages are removed from what is served, not erased: say so to the user.
 - Each scheduled delivery briefly replaces the author's connection. The web client reconnects.
 
 Every key: https://github.com/decisionsciencecorp/ircd-org/blob/main/docs/dev/configuration.md
