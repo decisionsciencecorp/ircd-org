@@ -11,6 +11,7 @@ Symptoms, likely causes, and checks. Start with the browser's developer console 
 - [History and ingest](#history-and-ingest)
 - [Notifications](#notifications)
 - [Scheduled send](#scheduled-send)
+- [Incoming webhooks](#incoming-webhooks)
 - [Link previews](#link-previews)
 - [Gateway](#gateway)
 - [Android app](#android-app)
@@ -105,6 +106,19 @@ A misspelled top-level key is not an error: it is ignored and the default applie
 | Rows fail with an origin error | The worker sends no `Origin`. dsc-ircd must keep `allow_missing_origin = true` (the default). |
 | Rows fail with a sign-in error | The ticket was refused: the sidecar and dsc-ircd do not share the same secret and nonce. |
 | A row says it may or may not have been delivered | The sidecar stopped during delivery. Check the conversation before retrying. |
+
+## Incoming webhooks
+
+| Symptom | Cause and fix |
+|---------|---------------|
+| Every request gets `401` | The answer is the same for a wrong or missing token, an unknown name, and `enabled = false`. Check the URL name, that the header is `Authorization: Bearer <token>`, and that `token_sha256` is the SHA-256 of the token without a trailing newline. A token in the URL is never accepted. |
+| `429` | Too many refused requests (5 per name, 100 overall per minute; even a correct token waits), more than 10 messages in a burst or 1 per second, or 100 messages already waiting. Wait for `Retry-After`. |
+| `403 destination not allowed` | `to` is not in the integration's `destinations`. Names are compared without case. A request without `to` and an integration without `default_destination` gets `400`. |
+| `409 the integration was removed from #channel` | Someone kicked the bot or it left. See [Turn an integration off](operations.md#turn-an-integration-off) to let it back. |
+| `409 duplicate message` | The same text was accepted from this integration in the last 10 seconds. |
+| `202`, but nothing appears | Read `journalctl -u toight-sidecar` for `webhook message failed`. The reason names the step: the ticket sign-in (secret or nonce mismatch, as for scheduled send), the TLS connection to `irc_upstream`, or the channel (for example `+i` or a ban). |
+| Sidecar does not start, error mentions `[[integrations]]` | A startup check failed: missing `session_secret_file` or `irc_upstream`, a bad or duplicate `token_sha256`, an account not in the accounts file, a destination not listed, or a key misspelled (unknown keys inside an entry are refused). See [configuration.md](configuration.md#integrations). |
+| The bot keeps signing in and out, or a program logs "Session replaced" | Every delivery signs the bot in, and that replaces any other connection of the same account. Give the integration its own account. |
 
 ## Link previews
 

@@ -989,6 +989,16 @@ button.msg-author:hover, button.msg-author:focus-visible { text-decoration: unde
 .side-item .name:has(+ .status-badge), .member .member-name:has(+ .status-badge) { flex: 0 1 auto; }
 .side-item .status-badge, .member .status-badge { margin-right: auto; margin-left: -2px; }
 .msg-meta .status-badge { align-self: center; }
+/* An integration's bot account (incoming webhook). */
+.app-badge {
+  display: inline-flex; align-items: center; flex: 0 0 auto; align-self: center;
+  padding: 0 4px; border-radius: 3px; font-size: 10px; font-weight: 700; line-height: 16px;
+  text-transform: uppercase; letter-spacing: 0.02em;
+  background: var(--border); color: var(--muted); cursor: default;
+}
+.side-item .app-badge { background: transparent; border: 1px solid currentColor; color: var(--sidebar-text); line-height: 14px; }
+.profile-card-name .app-badge { vertical-align: middle; }
+.profile-card-app-note { margin: 4px 0 0; font-size: 13px; }
 .self-status-slot { display: inline-flex; flex: 0 0 auto; }
 .self-status-slot:empty { display: none; }
 .user-menu-profile-items { display: flex; flex-direction: column; border-bottom: 1px solid var(--border); padding-bottom: 6px; }

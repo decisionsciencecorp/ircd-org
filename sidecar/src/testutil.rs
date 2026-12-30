@@ -58,29 +58,36 @@ pub struct Fx {
 
 impl Fx {
     pub fn new() -> Self {
-        Self::build(ACCOUNTS, None, false, Default::default())
+        Self::build(ACCOUNTS, None, false, Default::default(), None)
     }
 
     /// Like [`Fx::new`], with Web Push configured.
     pub fn with_push(push: Arc<crate::push::Push>) -> Self {
-        Self::build(ACCOUNTS, Some(push), false, Default::default())
+        Self::build(ACCOUNTS, Some(push), false, Default::default(), None)
     }
 
     /// Like [`Fx::new`], with a different accounts file (passwords must be
     /// `<name>-pw` for [`Fx::login`]).
     pub fn with_accounts(accounts: &str) -> Self {
-        Self::build(accounts, None, false, Default::default())
+        Self::build(accounts, None, false, Default::default(), None)
     }
 
     /// Like [`Fx::new`], with scheduled send turned on (the routes answer;
     /// tests drive the worker themselves).
     pub fn with_scheduled() -> Self {
-        Self::build(ACCOUNTS, None, true, Default::default())
+        Self::build(ACCOUNTS, None, true, Default::default(), None)
     }
 
     /// Like [`Fx::new`], with user group settings (admins, threshold).
     pub fn with_groups(groups: crate::groups::Settings) -> Self {
-        Self::build(ACCOUNTS, None, false, groups)
+        Self::build(ACCOUNTS, None, false, groups, None)
+    }
+
+    /// Like [`Fx::with_accounts`], with incoming webhooks configured (their
+    /// bot accounts refused at sign-in, as at startup). Tests drive the
+    /// delivery worker themselves.
+    pub fn with_hooks(accounts: &str, hooks: crate::hooks::Hooks) -> Self {
+        Self::build(accounts, None, false, Default::default(), Some(hooks))
     }
 
     /// The database file, for a second connection (a worker's).
@@ -93,7 +100,11 @@ impl Fx {
         push: Option<Arc<crate::push::Push>>,
         scheduled: bool,
         groups: crate::groups::Settings,
+        hooks: Option<crate::hooks::Hooks>,
     ) -> Self {
+        let hooks = Arc::new(hooks.unwrap_or_else(crate::hooks::Hooks::none));
+        let mut accounts = Accounts::from_toml(accounts).unwrap();
+        accounts.refuse_sign_in(&hooks.accounts());
         let dir = tempfile::tempdir().unwrap();
         let conn = store::open(&dir.path().join("db").join("h.sqlite3")).unwrap();
         let files_dir = dir.path().join("db").join("files");
@@ -105,7 +116,7 @@ impl Fx {
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             sessions: Sessions::new(Duration::from_secs(60)),
-            accounts: Accounts::from_toml(accounts).unwrap(),
+            accounts,
             cors_origin: None,
             files_dir,
             emoji_dir,
@@ -118,6 +129,7 @@ impl Fx {
             groups,
             changes: Arc::new(crate::changes::Hub::new()),
             link_previews: true,
+            hooks,
         });
         Self {
             _dir: dir,

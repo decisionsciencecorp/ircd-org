@@ -9,6 +9,7 @@ Every setting Toight reads, taken from the code that reads it. dsc-ircd's own se
   - [Top-level keys](#top-level-keys)
   - [`[link_previews]`](#link_previews)
   - [`[[groups]]`](#groups)
+  - [`[[integrations]]`](#integrations)
   - [`[push]`](#push)
   - [Accounts file](#accounts-file)
   - [Validation and TOML layout](#validation-and-toml-layout)
@@ -82,6 +83,37 @@ User groups for `@handle` mentions, repeatable. Synced into the database at star
 
 A group mention notifies each member who can see the conversation. Group membership grants no access.
 
+### `[[integrations]]`
+
+Incoming webhooks, repeatable. Each entry lets an outside tool post text as one bot account through `POST /v1/hooks/{name}` ([API.md § Incoming webhooks](../../sidecar/docs/API.md#incoming-webhooks)). Unknown keys are an error. Changes need a sidecar restart.
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `name` | string | **required** | URL segment: `/api/v1/hooks/<name>`. 1 to 30 ASCII letters, digits, `_`, `-`. Compared case-insensitively; unique. |
+| `account` | string | **required** | The bot account. Must be in `accounts_file`, same alphabet and length as `name` (so it can carry a session ticket). Unique across integrations. |
+| `display_name` | string | `""` | Shown instead of the account name. Trimmed, at most 64 characters, no control or bidi control characters. |
+| `token_sha256` | string | **required** | Lowercase or uppercase hex SHA-256 of the token: exactly 64 hex characters. Unique across integrations. The hash of an empty token is refused. The token itself is never in the config. |
+| `destinations` | list of strings | **required** | 1 to 20 entries, each `#channel` or `@account`. No duplicates (case-insensitive). An `@account` must be in `accounts_file` and must not be the bot itself. |
+| `default_destination` | string | unset | Used when a request has no `to`. Must be one of `destinations`. Unset: requests without `to` get `400`. |
+| `allow_broadcast` | boolean | `false` | Allow `@channel`, `@here`, and `@everyone` in the text. |
+| `enabled` | boolean | `true` | `false` refuses every request with the same `401` as a wrong token. |
+
+Startup checks. Each stops the sidecar with an error that names the integration and the key, never a hash:
+
+- Any `[[integrations]]` needs both `session_secret_file` and `irc_upstream`. Delivery uses session tickets only.
+- At most 50 integrations.
+- `name` and `account` follow the account-name rule above. No two integrations share a `name`, an `account`, or a `token_sha256`.
+- `account` is not listed in `group_admins` (it never signs in).
+- `account` and every `@account` destination exist in `accounts_file`.
+- `default_destination`, when set, is one of `destinations`.
+
+Rules for the bot account:
+
+- One bot account per integration. Never use a person's account.
+- Never share it with an IRC bot program or anything else that signs in. dsc-ircd keeps one connection per account, so each delivery would disconnect the other user. The sidecar cannot detect this.
+- It cannot sign in to the web client or the API: `POST /v1/session` refuses it like a wrong password.
+- Its `[[accounts]] password` is never read. Set a random value nobody is given.
+
 ### `[push]`
 
 Web Push. Without this table push is off and the `/v1/push` routes answer `404`.
@@ -109,7 +141,7 @@ The sidecar warns at startup when the file is readable by group or others, and w
 
 - The sidecar refuses to start on a parse error or a failed check above, and prints the reason.
 - Unknown **top-level** keys are ignored without a warning. Check spelling: a misspelled key silently keeps its default.
-- In TOML, every key after a `[table]` header belongs to that table. Put plain keys first, then `[link_previews]`, `[[groups]]`, and `[push]`, as in the example file.
+- In TOML, every key after a `[table]` header belongs to that table. Put plain keys first, then `[link_previews]`, `[[groups]]`, `[[integrations]]`, and `[push]`, as in the example file.
 - `irc_upstream` is checked at startup: scheme, host, and (unless `irc_upstream_insecure`) TLS.
 
 ## Web client `/config.json`

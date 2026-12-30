@@ -152,6 +152,9 @@ pub fn apply_line(conn: &Connection, line: &[u8]) -> Result<Applied> {
             if !rec.msgid.is_empty() && !store::mark_seen(conn, &rec.msgid)? {
                 return Ok(Applied::Duplicate);
             }
+            // The latest membership record and its time: a webhook bot that
+            // was kicked or left is never silently joined again (`hooks`).
+            crate::hooks::on_membership(conn, &rec.target, &account, &command, &rec.ts)?;
             if command == "JOIN" {
                 store::join(conn, &rec.target, &account)?;
                 unread::on_join(conn, &rec.target, &account)?;
@@ -869,7 +872,10 @@ mod tests {
         assert_eq!(apply(&conn, &b), Applied::Reply);
         apply(
             &conn,
-            &with_tags(rec("c3", "PRIVMSG", Some("bob"), "#lab"), json!({"+draft/reply": "c1"})),
+            &with_tags(
+                rec("c3", "PRIVMSG", Some("bob"), "#lab"),
+                json!({"+draft/reply": "c1"}),
+            ),
         );
         // On a top-level message the tag means nothing and is not kept.
         let top = with_tags(
@@ -892,7 +898,8 @@ mod tests {
             .unwrap();
         let ids: Vec<&str> = page.messages.iter().map(|m| m.msgid.as_str()).collect();
         assert_eq!(ids, ["c1", "c2", "c4"]);
-        let tags = store::channel_tags(&conn, "#lab", &["c2".into(), "c3".into()], "alice").unwrap();
+        let tags =
+            store::channel_tags(&conn, "#lab", &["c2".into(), "c3".into()], "alice").unwrap();
         assert!(tags[0].broadcast);
         assert!(!tags[1].broadcast);
 
@@ -904,7 +911,10 @@ mod tests {
         edit["text"] = Value::from("fixed");
         assert_eq!(apply(&conn, &edit), Applied::Edited);
         let got = store::get_message(&conn, "c2").unwrap().unwrap();
-        assert_eq!((got.text.as_str(), got.edited, got.broadcast), ("fixed", true, true));
+        assert_eq!(
+            (got.text.as_str(), got.edited, got.broadcast),
+            ("fixed", true, true)
+        );
     }
 
     #[test]
@@ -1184,9 +1194,14 @@ mod tests {
             .unwrap();
         assert_eq!(jobs, ["m1"], "fresh, with a link, once");
         // The worker was woken (a stored permit).
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(1), wake.notified()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), wake.notified())
+                .await
+                .unwrap();
         });
     }
 
@@ -1227,7 +1242,10 @@ mod tests {
         assert!(change_hints(Applied::Joined, b"not json").is_empty());
         assert!(change_hints(Applied::Joined, br#"{"target":"bob"}"#).is_empty());
         // Without a hub nothing is collected.
-        let mut quiet = Tailer::new(log.clone(), store::open(&dir.path().join("q").join("h.sqlite3")).unwrap());
+        let mut quiet = Tailer::new(
+            log.clone(),
+            store::open(&dir.path().join("q").join("h.sqlite3")).unwrap(),
+        );
         assert_eq!(quiet.poll_once().unwrap().lines, 6);
     }
 

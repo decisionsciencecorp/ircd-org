@@ -38,6 +38,7 @@ plain-text `413` when a body is over a route's size limit. Errors look like:
 - [Saves](#saves)
 - [Drafts and sent](#drafts-and-sent)
 - [Scheduled send](#scheduled-send)
+- [Incoming webhooks](#incoming-webhooks)
 - [Reminders](#reminders)
 - [Group DMs](#group-dms)
 - [Mutes and do-not-disturb](#mutes-and-do-not-disturb)
@@ -49,8 +50,9 @@ plain-text `413` when a body is over a route's size limit. Errors look like:
 ## Route index
 
 Every route the sidecar serves, in the order documented below. All routes
-are always registered. Every route except `GET /health` and
-`POST /v1/session` needs a bearer token. Scheduled send routes answer `404`
+are always registered. Every route except `GET /health`,
+`POST /v1/session`, and `POST /v1/hooks/{name}` (which takes a webhook
+token instead) needs a bearer token. Scheduled send routes answer `404`
 unless `irc_upstream` (with `session_secret_file`) is configured, push
 routes unless `[push]` is configured, and `POST /v1/session/irc-ticket`
 unless `session_secret_file` is configured.
@@ -126,6 +128,7 @@ unless `session_secret_file` is configured.
 | `POST` | [`/v1/scheduled`](#post-v1scheduled) | Schedule a message |
 | `PATCH` | [`/v1/scheduled/{id}`](#patch-v1scheduledid) | Edit, reschedule, or send now |
 | `DELETE` | [`/v1/scheduled/{id}`](#delete-v1scheduledid) | Cancel or remove a scheduled message |
+| `POST` | [`/v1/hooks/{name}`](#post-v1hooksname) | Post as an integration's bot account (webhook token) |
 | `GET` | [`/v1/reminders`](#get-v1remindersstatestate) | Your reminders |
 | `POST` | [`/v1/reminders`](#post-v1reminders) | Create a reminder |
 | `PATCH` | [`/v1/reminders/{id}`](#patch-v1remindersid) | Complete, reschedule, or edit a reminder |
@@ -223,11 +226,15 @@ Without `session_secret_file`, login is password-only, exactly as before:
 no `irc_ticket` in the login response, and `POST /v1/session/irc-ticket`
 answers `404`.
 
-Every route except `GET /health` and `POST /v1/session` needs:
+Every route except `GET /health`, `POST /v1/session`, and
+[`POST /v1/hooks/{name}`](#post-v1hooksname) needs:
 
 ```
 Authorization: Bearer <token>
 ```
+
+A webhook token is not a session: every other route answers it with
+`401`, and a session token is refused by `POST /v1/hooks/{name}`.
 
 The `Bearer` scheme name is case-insensitive. A missing, malformed,
 expired, or revoked token gets `401` with `WWW-Authenticate: Bearer`.
@@ -238,6 +245,14 @@ Failed logins are counted per account name (5 per 60 s) and globally
 (100 per 60 s). Over either limit, `POST /v1/session` returns `429` until the
 window passes, even for correct credentials. A success clears that name's
 counter.
+
+### Integration accounts
+
+An account named in `[[integrations]]` (see
+[Incoming webhooks](#incoming-webhooks)) never signs in here:
+`POST /v1/session` answers it exactly like a wrong password
+(`401 invalid credentials`, counted as a failed login), whatever password
+is given. It is still an ordinary account everywhere else.
 
 ## Conversations and visibility
 
@@ -648,6 +663,14 @@ quiet hours.
 
 ```json
 {"people": ["alice", "bob", "carol"], "dnd_active": false, "paused": ["carol"]}
+```
+
+With `[[integrations]]` configured, the answer also has `integrations`: the
+bot accounts (spelled as in `people`, where they are listed too) and their
+configured display names (`""` when unset). Without any, the key is absent.
+
+```json
+{"integrations": [{"account": "deploy-bot", "display_name": "Deploys"}]}
 ```
 
 ### `GET /v1/channels`
@@ -1343,6 +1366,12 @@ changes on every upload, so clients can use it as a cache key.
 Unset strings are `""`; `avatar_id` and `status_expires_at` are `null`
 when unset. An account that never saved a profile reads as all empty.
 
+An [integration's](#incoming-webhooks) bot account also has
+`"integration": true`, and its `display_name` is the configured one when
+set. Both come from the sidecar config at read time and are never stored.
+People's profiles have no `integration` key at all, so a client treats a
+missing key as `false`.
+
 | Field | Rule |
 |---|---|
 | `display_name` | trimmed, at most 64 characters, no control or bidi control characters |
@@ -1975,6 +2004,104 @@ On a `pending` row: cancels it (it is never sent) and answers `200` with
 the scheduled object, `status` `canceled`. On a sent, failed, or canceled
 row: removes it from the list and answers `204`. `404` for an unknown or
 non-numeric id or another account's row; `409` while it is being sent.
+
+## Incoming webhooks
+
+An outside tool (CI, monitoring, a deploy script) posts text that appears
+in a channel or DM from a **bot account**. Each integration is one
+`[[integrations]]` entry in the sidecar config, posting as one ordinary
+`[[accounts]]` entry; see `docs/dev/configuration.md` in the repository
+root for the keys and the startup checks. Off unless configured: with no
+integrations, every name answers `401`.
+
+What it is and is not:
+
+- The bot account is an ordinary account. Its nick is its account name;
+  its messages go through dsc-ircd and the event log like anyone else's,
+  and reach clients through ingest. Nothing in the request (no `username`,
+  no icon, no per-message name) changes who the author is.
+- The bot account never signs in to this API
+  ([Integration accounts](#integration-accounts)).
+- The token can post text to the integration's own destinations as its
+  own bot account, and nothing else. It cannot read messages, list
+  channels, upload files, or call any other route.
+- Replies to the bot go nowhere outside Toight, and there is no delivery
+  status for the sender in this version: `202` means queued.
+
+### `POST /v1/hooks/{name}`
+
+```http
+POST /v1/hooks/deploys
+Authorization: Bearer <webhook token>
+Content-Type: application/json
+
+{"text": "Deployed api 4.2.1 to production", "to": "#deploys"}
+```
+
+| Field | Rule |
+|---|---|
+| `text` | Required. At most 16 KiB, and either at most 20 IRC lines or one multiline batch, as for [scheduled send](#scheduled-send). Line breaks are kept; it renders like any message. |
+| `to` | Optional. `#channel` or `@account`, one of the integration's `destinations` (any case). Without it, `default_destination`. |
+| `reply_to` | Optional. A msgid in the same conversation (not deleted), to post into its thread. |
+
+Any other field is `400`. The token goes only in the `Authorization`
+header, never in the URL. The sidecar keeps only the token's SHA-256
+(`token_sha256`) and compares hashes in constant time. A body over 36 KiB
+gets a plain-text `413`.
+
+Every check that needs no IRC connection runs before the answer. Then the
+delivery is stored and the sidecar answers:
+
+```json
+{"id": 913, "status": "queued"}
+```
+
+with `202 Accepted`. Refusals:
+
+| Status | When |
+|---|---|
+| 400 | Bad JSON or an unknown field; blank `text`; no `to` and no `default_destination`; `@channel`, `@here`, or `@everyone` in the text while `allow_broadcast = false`; malformed `reply_to` |
+| 401 | Missing or wrong token, unknown name, or `enabled = false`: the same body and `WWW-Authenticate: Bearer` for each, so the route does not reveal which names exist |
+| 403 | `to` is not one of the integration's destinations (`destination not allowed`); the channel is archived (`channel is archived`) |
+| 404 | `reply_to` is unknown, deleted, or in another conversation (`unknown thread root`) |
+| 409 | The bot was kicked from, or left, the channel (`the integration was removed from #deploys`); the same text as this integration's previous message within 10 seconds (`duplicate message`) |
+| 413 | Text over 16 KiB, or neither within 20 lines nor one multiline batch |
+| 429 | Over 5 refused requests for this name, or 100 for all names, in 60 s (then even a correct token is refused until the window passes); over the rate (bursts of 10, then 1 per second, per integration); or 100 deliveries already waiting for this bot account. Each has `Retry-After` in seconds. |
+
+Requests that fail the token check count towards the `429` limit; other
+refusals do not, and do not use up the rate.
+
+### Delivery
+
+A worker delivers queued rows **one at a time** (dsc-ircd keeps one
+connection per account, so two deliveries for one bot would replace each
+other), usually within a second. For each row it checks again that the
+integration is still enabled and still lists the destination, that the
+channel is not archived and has not removed the bot, and that the thread
+root is still there; otherwise the row fails without contacting IRC. Then
+it signs in as the bot account with a two-minute
+[session ticket](#irc-session-tickets), exactly like
+[scheduled send](#scheduled-send) (steps 3 to 6), and posts the message.
+The bot account's password is never read or used.
+
+- **Joining.** For a channel, the delivery sends `JOIN`. A channel the bot
+  has never been in is joined by its first delivery, and the bot is a
+  member from then on. If the bot's latest membership record there is a
+  `KICK` or `PART` newer than the moment the sidecar first saw that
+  destination in its config, requests are refused with `409` and nothing
+  rejoins it: a kick is a lasting off switch for that channel. To let it
+  back in, the operator removes the channel from `destinations`, restarts
+  the sidecar, adds it back, and restarts again.
+- **Renames** are followed: the configured name keeps working and posts to
+  the channel's current name.
+- **Never resent.** A row is delivered at most once. A failure is recorded
+  and logged with the integration, destination, and reason, never the
+  text, and is not retried. A row in flight when the sidecar stopped is
+  marked failed at the next start. The text is cleared once a row is
+  finished; finished rows are deleted after 30 days.
+- **Connection noise.** Each delivery is a short connection, so IRC
+  clients see the bot join and quit around each message, and it flickers
+  online in the member list.
 
 ## Reminders
 
@@ -2615,15 +2742,16 @@ On shutdown every waiting poll answers at once with `"changes": []`.
 |---|---|
 | 200 | OK (also: an existing unnamed group DM reused; profile, status, and avatar writes and deletes) |
 | 201 | File or custom emoji uploaded, push subscription saved, group DM created, message scheduled, reminder created, user group created, bookmark added |
+| 202 | Webhook message queued (`POST /v1/hooks/{name}`) |
 | 204 | Logout, CORS preflight, activity read, unpin, unsave, unmute, notify level cleared, draft deleted (also `PUT /v1/drafts` with blank text), file delete, custom emoji delete, push unsubscribe, finished scheduled message removed, reminder deleted, user group deleted, bookmark removed, link previews removed |
 | 400 | Bad body, bad `limit`/`offset`/`before`, bad change-feed `wait` or `client`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name, bad emoji form or name, bad or reserved user group handle, bad group members, bad sidebar sections, bad bookmark title or URL, unknown `has:` search modifier, bad profile field or status, unknown field in a profile or status body, bad avatar form |
-| 401 | Missing or invalid token, wrong login |
-| 403 | Channel tags for a non-member; writes in an [archived channel](#archived-channels) (`channel is archived`); editing a channel description without being a channel operator; deleting someone else's file or custom emoji; changing user groups without `group_admins`; removing someone else's bookmark without being a channel operator (in a DM, without being the adder); removing link previews from someone else's message |
+| 401 | Missing or invalid token, wrong login (also: an integration account's login); a webhook request with a missing or wrong token, an unknown name, or a disabled integration |
+| 403 | Channel tags for a non-member; writes in an [archived channel](#archived-channels) (`channel is archived`); editing a channel description without being a channel operator; deleting someone else's file or custom emoji; changing user groups without `group_admins`; removing someone else's bookmark without being a channel operator (in a DM, without being the adder); removing link previews from someone else's message; a webhook `to` that is not one of the integration's destinations |
 | 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message or reminder; unknown user group; unknown bookmark; unknown account or no avatar for `GET /v1/profiles/{account}/avatar`; a link preview image the caller cannot see |
 | 405 | Known route, wrong method (empty body) |
-| 409 | Too many push subscriptions (10), drafts (500), mutes (1000), notify-level overrides (1000), or open reminders (200); custom emoji name taken; account name cannot carry an IRC ticket; 50 pending scheduled messages (also when retrying a failed one); scheduled message already sent, canceled, or being sent; user group handle is an account name, a config group, or over 200 groups; 50 bookmarks in one conversation |
+| 409 | Too many push subscriptions (10), drafts (500), mutes (1000), notify-level overrides (1000), or open reminders (200); custom emoji name taken; account name cannot carry an IRC ticket; 50 pending scheduled messages (also when retrying a failed one); scheduled message already sent, canceled, or being sent; user group handle is an account name, a config group, or over 200 groups; 50 bookmarks in one conversation; a webhook bot that was kicked from or left the channel; a duplicate webhook message |
 | 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB; scheduled text over 16 KiB or too many lines; draft text over 16 KiB; bookmark, channel meta, profile, status, or push subscription body over 8 KiB; avatar over 2 MiB. Any body over a route's own limit also gets a plain-text `413` (for example login over 4 KiB, reminders over 16 KiB, user groups over 64 KiB, the link preview setting over 1 KiB) |
 | 415 | Custom emoji or avatar upload not multipart, or the image is not PNG/JPEG/GIF/WebP (avatars: PNG/JPEG/WebP) |
-| 429 | Login rate limit |
+| 429 | Login rate limit; webhook failure limit, rate, or queue cap (with `Retry-After`) |
 | 500 | Database error (details only in the service log) |
 | 503 | Session table full |

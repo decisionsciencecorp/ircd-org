@@ -13,6 +13,9 @@
 //   but a list can be up to one poll old).
 // - An older sidecar without profiles (404) leaves everything as it was:
 //   nicks, initials, no statuses.
+// - Integration bot accounts (`[[integrations]]`, incoming webhooks) come
+//   with `integration: true`; the UI labels them **App**. A profile without
+//   the field (people, or an older sidecar) is not an app.
 //
 // Profiles are keyed by the casefolded account; nicks and accounts are the
 // same names here, so a nick looks up its own profile.
@@ -235,7 +238,16 @@ export function normalizeProfile(p) {
     statusEmoji: str(p.status_emoji),
     statusText: str(p.status_text),
     statusExpiresAt: Number.isFinite(exp) ? exp : null,
+    integration: p.integration === true,
   };
+}
+
+/** Shown on the profile card of an integration's bot account. */
+export const APP_NOTE = 'Posts from an outside tool. Replies are not sent back.';
+
+/** Whether a normalized profile belongs to an integration's bot account. */
+export function isIntegration(profile) {
+  return Boolean(profile && profile.integration === true);
 }
 
 /** The status of a profile as {emoji, text, expiresAt}, or null when none or expired at `nowMs`. */
@@ -352,6 +364,7 @@ export function localTimeIn(tz, nowMs, intl = globalThis.Intl) {
  *   available                       true once listed; false after a 404 (older sidecar); null before
  *   get(name) / status(name)        normalized profile / live status, or null
  *   name(nick)                      display name or the nick
+ *   isApp(name)                     true for an integration's bot account
  *   avatarUrl(name)                 blob URL or null (starts loading)
  *   save(fields)                    PUT /v1/profile (validated), -> {ok, profile?, error?}
  *   setStatus({emoji, text, expiry, away}) / clearStatus()
@@ -533,6 +546,10 @@ export function createProfiles({
     },
     name(nick) {
       return shownName(api_.get(nick), nick);
+    },
+    /** Whether `name` is an integration's bot account (an outside tool). */
+    isApp(name) {
+      return isIntegration(api_.get(name));
     },
     avatarUrl(name) {
       const p = api_.get(name);

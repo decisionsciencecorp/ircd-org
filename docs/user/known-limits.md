@@ -20,6 +20,7 @@ What Toight does not do, and the fixed limits you may run into. Limits marked "s
 - Channels cannot be deleted (only archived), and cannot be switched between private and public after they are created.
 - There is no control to let everyone change a channel's topic.
 - You can edit and delete only your own messages.
+- Apps (names with an **App** label) only post. They do not see replies, and you cannot mute one person-by-person; ask a channel operator to remove it.
 - Typed emoji names such as `:thumbsup:` stay as text unless you pick them from the suggestions; only custom emoji names turn into pictures by themselves.
 - Without the history service, most features are hidden. See [Features that depend on your server](README.md#features-that-depend-on-your-server).
 

@@ -16,6 +16,7 @@ import {
   localTimeIn,
   MAX_AVATAR_BYTES,
   normalizeProfile,
+  isIntegration,
   parseStatusArgs,
   presenceOf,
   PROFILE_ERRORS,
@@ -163,8 +164,17 @@ test('normalizeProfile, liveStatus, shownName', () => {
     statusEmoji: ':party_parrot:',
     statusText: 'Launch day',
     statusExpiresAt: Date.parse('2026-12-29T23:00:00.000Z'),
+    integration: false,
   });
   for (const bad of [null, 'x', {}, { account: '' }, { account: 7 }]) assert.equal(normalizeProfile(bad), null);
+  // Integration bot accounts: only a literal `true` counts.
+  assert.equal(normalizeProfile({ account: 'deploy-bot', integration: true }).integration, true);
+  for (const v of [undefined, false, 'true', 1, null]) {
+    assert.equal(normalizeProfile({ account: 'deploy-bot', integration: v }).integration, false, String(v));
+  }
+  assert.equal(isIntegration(normalizeProfile({ account: 'deploy-bot', integration: true })), true);
+  assert.equal(isIntegration(p), false);
+  assert.equal(isIntegration(null), false);
   const odd = normalizeProfile({ account: 'bob', display_name: 5, timezone: 'nope', avatar_id: '../x', status_expires_at: 'soon' });
   assert.deepEqual(
     [odd.displayName, odd.timezone, odd.avatarId, odd.statusExpiresAt, odd.bio],

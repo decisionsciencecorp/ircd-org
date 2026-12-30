@@ -7,6 +7,7 @@
 
 import { formatTime, initials, nickHue } from '../core/format.js';
 import {
+  APP_NOTE,
   avatarFileError,
   customStatusName,
   localTimeIn,
@@ -92,6 +93,24 @@ export function statusBadge(view, nick, { where, customEmoji = null, now = Date.
 }
 
 /**
+ * The **App** label next to an integration's bot account (an outside tool
+ * posting through a webhook), or null for people and without the sidecar.
+ * The flag comes from the sidecar config, never from a message.
+ */
+export function appBadge(view, nick, { where } = {}) {
+  if (!view || typeof view.isApp !== 'function' || !view.isApp(nick)) return null;
+  return h(
+    'span',
+    {
+      class: 'app-badge',
+      title: APP_NOTE,
+      dataset: { testid: 'app-badge', where, account: String(nick || '') },
+    },
+    'App',
+  );
+}
+
+/**
  * The profile card. `presence` is core/profiles.js presenceOf(); actions:
  * onMessage() (others), onEdit() and onStatus() (yourself).
  */
@@ -102,6 +121,7 @@ export function profileCard({ view, nick, isSelf, presence, paused = false, cust
   const tz = p && p.timezone;
   const local = tz ? localTimeIn(tz, now) : '';
   const until = st ? untilText(st.expiresAt, now, formatTime) : '';
+  const app = appBadge(view, nick, { where: 'card' });
   return h(
     'div',
     { class: 'profile-card', role: 'dialog', 'aria-label': `Profile of ${shown}`, dataset: { testid: 'profile-card', account: nick } },
@@ -112,7 +132,7 @@ export function profileCard({ view, nick, isSelf, presence, paused = false, cust
       h(
         'div',
         { class: 'profile-card-names' },
-        h('h3', { class: 'profile-card-name', dataset: { testid: 'profile-card-name' } }, shown),
+        h('h3', { class: 'profile-card-name', dataset: { testid: 'profile-card-name' } }, shown, app ? [' ', app] : null),
         h('div', { class: 'profile-card-account muted', dataset: { testid: 'profile-card-account' } }, `@${nick}`),
         p && p.title ? h('div', { class: 'profile-card-title', dataset: { testid: 'profile-card-title' } }, p.title) : null,
       ),
@@ -151,6 +171,10 @@ export function profileCard({ view, nick, isSelf, presence, paused = false, cust
         )
       : null,
     p && p.bio ? h('p', { class: 'profile-card-bio', dataset: { testid: 'profile-card-bio' } }, p.bio) : null,
+    // An integration's bot account: what it is, and that replies stay here.
+    app
+      ? h('p', { class: 'profile-card-app-note muted', dataset: { testid: 'profile-card-app-note' } }, APP_NOTE)
+      : null,
     h(
       'div',
       { class: 'profile-card-actions' },

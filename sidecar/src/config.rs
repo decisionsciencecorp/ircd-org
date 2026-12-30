@@ -96,6 +96,53 @@ pub struct Config {
     /// Link previews (`[link_previews]`). On by default.
     #[serde(default)]
     pub link_previews: LinkPreviewsConfig,
+    /// Incoming webhooks (`[[integrations]]`): an outside tool posts text
+    /// as a bot account. Needs `session_secret_file` and `irc_upstream`.
+    #[serde(default)]
+    pub integrations: Vec<IntegrationConfig>,
+}
+
+/// `[[integrations]]`: one incoming webhook, posting as one bot account.
+/// See `config.example.toml` and `crate::hooks`.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationConfig {
+    /// The URL segment: `POST /v1/hooks/<name>`. Account-name alphabet.
+    pub name: String,
+    /// The bot account in `accounts_file`. Never a person's account.
+    pub account: String,
+    /// Shown instead of the account name. Empty: the account name.
+    #[serde(default)]
+    pub display_name: String,
+    /// Hex SHA-256 of the webhook token. The token itself is never stored.
+    pub token_sha256: String,
+    /// Where it may post: `#channel` or `@account`.
+    #[serde(default)]
+    pub destinations: Vec<String>,
+    /// Used when a request names no destination; must be in `destinations`.
+    #[serde(default)]
+    pub default_destination: Option<String>,
+    /// Allow `@channel`, `@here`, and `@everyone` in the text.
+    #[serde(default)]
+    pub allow_broadcast: bool,
+    /// `false` refuses every request with the same `401` as a wrong token.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// No token hash in debug output: errors and logs name keys, never values.
+impl std::fmt::Debug for IntegrationConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IntegrationConfig")
+            .field("name", &self.name)
+            .field("account", &self.account)
+            .field("display_name", &self.display_name)
+            .field("destinations", &self.destinations)
+            .field("default_destination", &self.default_destination)
+            .field("allow_broadcast", &self.allow_broadcast)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `[link_previews]`: server-side link previews. See `config.example.toml`.
@@ -297,7 +344,11 @@ impl Config {
             }
             handles.push(handle);
         }
-        if self.irc_ca_file.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+        if self
+            .irc_ca_file
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
             bail!("irc_ca_file must not be empty");
         }
         if self
@@ -307,6 +358,7 @@ impl Config {
         {
             bail!("irc_tls_name must not be empty");
         }
+        crate::hooks::check_config(self)?;
         Ok(())
     }
 }
@@ -347,11 +399,17 @@ mod tests {
         assert_eq!(cfg.emoji_dir(), PathBuf::from("emoji"));
         assert_eq!(cfg.avatars_dir(), PathBuf::from("avatars"));
         assert!(cfg.push.is_none(), "push is off unless configured");
-        assert!(cfg.session_secret_file.is_none(), "tickets are off unless configured");
+        assert!(
+            cfg.session_secret_file.is_none(),
+            "tickets are off unless configured"
+        );
         assert!(!cfg.persist_sessions, "sessions are memory-only by default");
         assert_eq!(cfg.remember_ttl_secs, DEFAULT_REMEMBER_TTL);
         assert_eq!(cfg.irc_ticket_ttl_secs, DEFAULT_IRC_TICKET_TTL);
-        assert!(cfg.irc_upstream.is_none(), "scheduled send is off unless configured");
+        assert!(
+            cfg.irc_upstream.is_none(),
+            "scheduled send is off unless configured"
+        );
         assert!(!cfg.irc_upstream_insecure);
         assert!(cfg.link_previews.enabled, "link previews are on by default");
         assert!(!cfg.link_previews.allow_private);
@@ -361,7 +419,8 @@ mod tests {
     fn link_preview_settings() {
         let cfg = Config::from_toml(&format!("{MIN}[link_previews]\nenabled = false\n")).unwrap();
         assert!(!cfg.link_previews.enabled);
-        let cfg = Config::from_toml(&format!("{MIN}[link_previews]\nallow_private = true\n")).unwrap();
+        let cfg =
+            Config::from_toml(&format!("{MIN}[link_previews]\nallow_private = true\n")).unwrap();
         assert!(cfg.link_previews.enabled && cfg.link_previews.allow_private);
         assert!(Config::from_toml(&format!("{MIN}[link_previews]\nproxy = \"x\"\n")).is_err());
     }
@@ -380,8 +439,10 @@ mod tests {
             Some(Path::new("/etc/dsc-ircd/certs/cert.pem"))
         );
         assert_eq!(cfg.irc_tls_name.as_deref(), Some("localhost"));
-        Config::from_toml(&format!("{MIN}{secret}irc_upstream = \"ircs://irc.example.com:6697\"\n"))
-            .unwrap();
+        Config::from_toml(&format!(
+            "{MIN}{secret}irc_upstream = \"ircs://irc.example.com:6697\"\n"
+        ))
+        .unwrap();
         Config::from_toml(&format!(
             "{MIN}{secret}irc_upstream = \"irc://127.0.0.1:6667\"\nirc_upstream_insecure = true\n"
         ))
@@ -390,7 +451,9 @@ mod tests {
             // Tickets are required: the worker never holds a password.
             "irc_upstream = \"ircs://irc.example.com\"\n".to_string(),
             format!("{secret}irc_upstream = \"irc://127.0.0.1:6667\"\n"),
-            format!("{secret}irc_upstream = \"irc://irc.example.com\"\nirc_upstream_insecure = true\n"),
+            format!(
+                "{secret}irc_upstream = \"irc://irc.example.com\"\nirc_upstream_insecure = true\n"
+            ),
             format!("{secret}irc_upstream = \"https://irc.example.com\"\n"),
             format!("{secret}irc_upstream = \"ircs://user:pw@irc.example.com\"\n"),
             format!("{secret}irc_upstream = \"\"\n"),

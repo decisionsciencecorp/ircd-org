@@ -257,6 +257,10 @@ pub struct Profile {
     pub status_emoji: String,
     pub status_text: String,
     pub status_expires_at: Option<String>,
+    /// The account posts for an outside tool (`[[integrations]]`). From the
+    /// sidecar config at read time, never stored; absent for people.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub integration: bool,
 }
 
 impl Profile {
@@ -272,6 +276,7 @@ impl Profile {
             status_emoji: String::new(),
             status_text: String::new(),
             status_expires_at: None,
+            integration: false,
         }
     }
 }
@@ -292,6 +297,7 @@ fn row_to_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Profile, Option<i6
             status_emoji: r.get(6)?,
             status_text: r.get(7)?,
             status_expires_at: r.get(8)?,
+            integration: false,
         },
         r.get(9)?,
     ))
@@ -403,7 +409,12 @@ pub fn update(conn: &Connection, account: &str, edits: &Edits, now_ms: i64) -> R
 }
 
 /// Set `account`'s status and return the profile.
-pub fn set_status(conn: &Connection, account: &str, status: &Status, now_ms: i64) -> Result<Profile> {
+pub fn set_status(
+    conn: &Connection,
+    account: &str,
+    status: &Status,
+    now_ms: i64,
+) -> Result<Profile> {
     let key = account.to_ascii_lowercase();
     ensure_row(conn, &key)?;
     conn.execute(
@@ -618,7 +629,11 @@ async fn list_route(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<J
     caller(&st, &headers)?;
     let names = st.accounts.names();
     let now = now_ms();
-    let all = with_db(&st, move |c| list(c, &names, now)).await?;
+    let mut all = with_db(&st, move |c| list(c, &names, now)).await?;
+    // Integration bot accounts: the flag and the configured display name.
+    for p in &mut all {
+        st.hooks.overlay(p);
+    }
     Ok(Json(json!({ "profiles": all })))
 }
 
@@ -633,7 +648,11 @@ struct ProfileBody {
 
 fn check_edits(req: &ProfileBody) -> Result<Edits, &'static str> {
     Ok(Edits {
-        display_name: req.display_name.as_deref().map(check_display_name).transpose()?,
+        display_name: req
+            .display_name
+            .as_deref()
+            .map(check_display_name)
+            .transpose()?,
         title: req.title.as_deref().map(check_title).transpose()?,
         bio: req.bio.as_deref().map(check_bio).transpose()?,
         timezone: req.timezone.as_deref().map(check_timezone).transpose()?,
@@ -707,7 +726,9 @@ async fn put_avatar(
         .await
         .map_err(|_| Refused::TooLarge.api_error())?;
     let parts = parse_form(&boundary, &bytes).map_err(ApiError::bad_request)?;
-    let image = avatar_field(&parts).map_err(ApiError::bad_request)?.to_vec();
+    let image = avatar_field(&parts)
+        .map_err(ApiError::bad_request)?
+        .to_vec();
     let dir = st.avatars_dir.clone();
     let now = now_ms();
     let p = with_db(&st, move |c| set_avatar(c, &dir, &me, &image, now))
@@ -834,14 +855,27 @@ mod tests {
     fn text_fields() {
         assert_eq!(check_display_name("  Alice L.  ").unwrap(), "Alice L.");
         assert_eq!(check_display_name("").unwrap(), "");
-        assert!(check_display_name(&"é".repeat(MAX_DISPLAY_NAME)).is_ok(), "chars, not bytes");
+        assert!(
+            check_display_name(&"é".repeat(MAX_DISPLAY_NAME)).is_ok(),
+            "chars, not bytes"
+        );
         assert!(check_display_name(&"x".repeat(MAX_DISPLAY_NAME + 1)).is_err());
         assert!(check_title(&"x".repeat(MAX_TITLE)).is_ok());
         assert!(check_title(&"x".repeat(MAX_TITLE + 1)).is_err());
-        assert_eq!(check_bio(" line one\nline two ").unwrap(), "line one\nline two");
+        assert_eq!(
+            check_bio(" line one\nline two ").unwrap(),
+            "line one\nline two"
+        );
         assert!(check_bio(&"x".repeat(MAX_BIO)).is_ok());
         assert!(check_bio(&"x".repeat(MAX_BIO + 1)).is_err());
-        for bad in ["a\nb", "a\tb", "a\u{0}b", "a\u{1b}[31m", "a\u{7f}", "evil\u{202e}gnp"] {
+        for bad in [
+            "a\nb",
+            "a\tb",
+            "a\u{0}b",
+            "a\u{1b}[31m",
+            "a\u{7f}",
+            "evil\u{202e}gnp",
+        ] {
             assert!(check_display_name(bad).is_err(), "{bad:?}");
             assert!(check_title(bad).is_err(), "{bad:?}");
         }
@@ -893,17 +927,17 @@ mod tests {
     #[test]
     fn status_emoji_shapes() {
         for ok in [
-            "\u{1F389}",                                 // party popper
-            "\u{1F334}",                                 // palm tree
-            "\u{1F44D}\u{1F3FD}",                        // thumbs up, skin tone
-            "\u{1F469}\u{200D}\u{1F4BB}",                // ZWJ sequence
-            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",        // rainbow flag
-            "\u{1F1FA}\u{1F1F8}",                        // regional indicators
-            "\u{2764}\u{FE0F}",                          // heart + VS16
-            "\u{2615}",                                  // hot beverage
-            "\u{2B50}",                                  // star
-            "1\u{FE0F}\u{20E3}",                         // keycap one
-            "#\u{FE0F}\u{20E3}",                         // keycap hash
+            "\u{1F389}",                          // party popper
+            "\u{1F334}",                          // palm tree
+            "\u{1F44D}\u{1F3FD}",                 // thumbs up, skin tone
+            "\u{1F469}\u{200D}\u{1F4BB}",         // ZWJ sequence
+            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}", // rainbow flag
+            "\u{1F1FA}\u{1F1F8}",                 // regional indicators
+            "\u{2764}\u{FE0F}",                   // heart + VS16
+            "\u{2615}",                           // hot beverage
+            "\u{2B50}",                           // star
+            "1\u{FE0F}\u{20E3}",                  // keycap one
+            "#\u{FE0F}\u{20E3}",                  // keycap hash
             "\u{1F389}\u{1F389}",
             ":party_parrot:",
             ":ok:",
@@ -954,18 +988,46 @@ mod tests {
         assert_eq!(s.expires_ms, None);
         // An offset is accepted and normalized.
         let s = check_status(None, Some("x"), Some("2026-12-28T10:00:00-06:00"), NOW).unwrap();
-        assert_eq!(clock::format_ts(s.expires_ms.unwrap()), "2026-12-28T16:00:00.000Z");
+        assert_eq!(
+            clock::format_ts(s.expires_ms.unwrap()),
+            "2026-12-28T16:00:00.000Z"
+        );
 
         let past = clock::format_ts(NOW - 1);
         let now_exact = clock::format_ts(NOW);
         for (emoji, text, exp, want) in [
             (None, None, None, "status needs an emoji or text"),
             (Some(" "), Some(""), None, "status needs an emoji or text"),
-            (Some("hi"), None, None, "emoji must be Unicode emoji or :custom: of at most 32 bytes"),
-            (None, Some("a\u{7}"), None, "text must be at most 120 characters with no control characters"),
-            (Some("🎉"), None, Some(past.as_str()), "expires_at must be in the future"),
-            (Some("🎉"), None, Some(now_exact.as_str()), "expires_at must be in the future"),
-            (Some("🎉"), None, Some("tomorrow"), "expires_at must be an RFC 3339 time such as 2026-12-29T17:00:00Z"),
+            (
+                Some("hi"),
+                None,
+                None,
+                "emoji must be Unicode emoji or :custom: of at most 32 bytes",
+            ),
+            (
+                None,
+                Some("a\u{7}"),
+                None,
+                "text must be at most 120 characters with no control characters",
+            ),
+            (
+                Some("🎉"),
+                None,
+                Some(past.as_str()),
+                "expires_at must be in the future",
+            ),
+            (
+                Some("🎉"),
+                None,
+                Some(now_exact.as_str()),
+                "expires_at must be in the future",
+            ),
+            (
+                Some("🎉"),
+                None,
+                Some("tomorrow"),
+                "expires_at must be an RFC 3339 time such as 2026-12-29T17:00:00Z",
+            ),
         ] {
             assert_eq!(check_status(emoji, text, exp, NOW), Err(want));
         }
@@ -991,9 +1053,20 @@ mod tests {
         assert_eq!(p.display_name, "Alice");
         assert_eq!(p.title, "");
         // Omitted fields stay; given ones change (case-insensitive key).
-        let p = update(&conn, "alice", &Edits { title: Some("SRE".into()), ..Default::default() }, NOW)
-            .unwrap();
-        assert_eq!((p.display_name.as_str(), p.title.as_str()), ("Alice", "SRE"));
+        let p = update(
+            &conn,
+            "alice",
+            &Edits {
+                title: Some("SRE".into()),
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(
+            (p.display_name.as_str(), p.title.as_str()),
+            ("Alice", "SRE")
+        );
         assert_eq!(p.timezone, "America/Chicago");
 
         let st = Status {
@@ -1002,7 +1075,10 @@ mod tests {
             expires_ms: Some(NOW + 1000),
         };
         let p = set_status(&conn, "alice", &st, NOW).unwrap();
-        assert_eq!(p.status_expires_at.as_deref(), Some("2026-12-28T15:04:10.870Z"));
+        assert_eq!(
+            p.status_expires_at.as_deref(),
+            Some("2026-12-28T15:04:10.870Z")
+        );
         assert_eq!(p.status_text, "Away");
         let never = Status {
             emoji: String::new(),
@@ -1048,7 +1124,10 @@ mod tests {
         let p = clear_status(&conn, "bob", NOW).unwrap();
         assert_eq!(p.status_text, "");
         // Clearing for an account with no row is harmless.
-        assert_eq!(clear_status(&conn, "carol", NOW).unwrap(), Profile::empty("carol"));
+        assert_eq!(
+            clear_status(&conn, "carol", NOW).unwrap(),
+            Profile::empty("carol")
+        );
         // Rows for names not asked for are left out.
         assert_eq!(list(&conn, &["carol".to_string()], NOW).unwrap().len(), 1);
     }
@@ -1068,7 +1147,9 @@ mod tests {
         assert_eq!(read_avatar(&conn, &dir, "ALICE").unwrap().unwrap(), PNG);
 
         // Replacing removes the old file.
-        let p = set_avatar(&conn, &dir, "alice", JPEG, NOW).unwrap().unwrap();
+        let p = set_avatar(&conn, &dir, "alice", JPEG, NOW)
+            .unwrap()
+            .unwrap();
         let second = p.avatar_id.clone().unwrap();
         assert_ne!(first, second, "a new id busts caches");
         assert_eq!(files_in(&dir), [second.clone()]);
@@ -1078,7 +1159,11 @@ mod tests {
         assert_eq!(files_in(&dir).len(), 2);
 
         // Refusals leave nothing new on disk and keep the current avatar.
-        let r = |bytes: &[u8]| set_avatar(&conn, &dir, "alice", bytes, NOW).unwrap().unwrap_err();
+        let r = |bytes: &[u8]| {
+            set_avatar(&conn, &dir, "alice", bytes, NOW)
+                .unwrap()
+                .unwrap_err()
+        };
         assert_eq!(r(b""), Refused::Empty);
         assert_eq!(r(GIF), Refused::NotImage, "GIF is not an avatar type");
         assert_eq!(r(b"<svg onload=alert(1)>"), Refused::NotImage);
@@ -1087,17 +1172,25 @@ mod tests {
         big.resize(MAX_AVATAR_BYTES + 1, 0);
         assert_eq!(r(&big), Refused::TooLarge);
         assert_eq!(files_in(&dir).len(), 2);
-        assert_eq!(get(&conn, "alice", NOW).unwrap().avatar_id, Some(second.clone()));
+        assert_eq!(
+            get(&conn, "alice", NOW).unwrap().avatar_id,
+            Some(second.clone())
+        );
         // Exactly the cap is fine.
         big.truncate(MAX_AVATAR_BYTES);
-        let p = set_avatar(&conn, &dir, "carol", &big, NOW).unwrap().unwrap();
+        let p = set_avatar(&conn, &dir, "carol", &big, NOW)
+            .unwrap()
+            .unwrap();
         assert!(p.avatar_id.is_some());
 
         // Clearing removes the row's id and the file; again is a no-op.
         let p = clear_avatar(&conn, &dir, "alice", NOW).unwrap();
         assert_eq!(p.avatar_id, None);
         assert!(!dir.join(&second).exists());
-        assert_eq!(clear_avatar(&conn, &dir, "alice", NOW).unwrap().avatar_id, None);
+        assert_eq!(
+            clear_avatar(&conn, &dir, "alice", NOW).unwrap().avatar_id,
+            None
+        );
         assert!(read_avatar(&conn, &dir, "alice").unwrap().is_none());
         assert!(read_avatar(&conn, &dir, "nobody").unwrap().is_none());
 
@@ -1105,8 +1198,11 @@ mod tests {
         let bob_id = get(&conn, "bob", NOW).unwrap().avatar_id.unwrap();
         std::fs::remove_file(dir.join(&bob_id)).unwrap();
         assert!(read_avatar(&conn, &dir, "bob").unwrap().is_none());
-        conn.execute("UPDATE profiles SET avatar_id = '../x' WHERE account = 'bob'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE profiles SET avatar_id = '../x' WHERE account = 'bob'",
+            [],
+        )
+        .unwrap();
         assert!(read_avatar(&conn, &dir, "bob").unwrap().is_none());
         // Replacing over a missing or bogus old file still works.
         assert!(set_avatar(&conn, &dir, "bob", PNG, NOW).unwrap().is_ok());
@@ -1119,14 +1215,26 @@ mod tests {
         assert_eq!(avatar_field(&parts).unwrap(), PNG);
         let cases: Vec<(Vec<u8>, &str)> = vec![
             (form(&[]), "missing avatar field"),
-            (form(&[("avatar", None, PNG)]), "the form needs one file field named avatar"),
-            (form(&[("image", Some("a.png"), PNG)]), "the form needs one file field named avatar"),
             (
-                form(&[("avatar", Some("a.png"), PNG), ("avatar", Some("b.png"), PNG)]),
+                form(&[("avatar", None, PNG)]),
+                "the form needs one file field named avatar",
+            ),
+            (
+                form(&[("image", Some("a.png"), PNG)]),
+                "the form needs one file field named avatar",
+            ),
+            (
+                form(&[
+                    ("avatar", Some("a.png"), PNG),
+                    ("avatar", Some("b.png"), PNG),
+                ]),
                 "the form must hold exactly one file",
             ),
             (
-                form(&[("avatar", Some("a.png"), PNG), ("account", None, &b"bob"[..])]),
+                form(&[
+                    ("avatar", Some("a.png"), PNG),
+                    ("account", None, &b"bob"[..]),
+                ]),
                 "the form must hold exactly one file",
             ),
         ];
@@ -1198,13 +1306,23 @@ mod tests {
         );
         // Omitted (or null) fields stay; "" clears.
         let (_, p) = fx
-            .send("PUT", "/v1/profile", Some(&alice), Some(json!({"title": "", "bio": null})))
+            .send(
+                "PUT",
+                "/v1/profile",
+                Some(&alice),
+                Some(json!({"title": "", "bio": null})),
+            )
             .await;
         assert_eq!(p["title"], "");
         assert_eq!(p["bio"], "Pager\nfriend");
         assert_eq!(p["display_name"], "Alice L");
-        let (s, p) = fx.request("PUT", "/v1/profile", Some(&alice), Body::empty()).await;
-        assert_eq!((s, p["display_name"].as_str()), (StatusCode::OK, Some("Alice L")));
+        let (s, p) = fx
+            .request("PUT", "/v1/profile", Some(&alice), Body::empty())
+            .await;
+        assert_eq!(
+            (s, p["display_name"].as_str()),
+            (StatusCode::OK, Some("Alice L"))
+        );
 
         for body in [
             json!({"display_name": "x".repeat(65)}),
@@ -1217,7 +1335,9 @@ mod tests {
             json!({"status_text": "sneaky"}),
             json!({"nickname": "x"}),
         ] {
-            let (s, _) = fx.send("PUT", "/v1/profile", Some(&alice), Some(body.clone())).await;
+            let (s, _) = fx
+                .send("PUT", "/v1/profile", Some(&alice), Some(body.clone()))
+                .await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
         }
         let (s, _) = fx
@@ -1252,14 +1372,30 @@ mod tests {
             json!({"text": "hi", "expires_at": "soon"}),
             json!({"text": "hi", "until": later}),
         ] {
-            let (s, _) = fx.send("PUT", "/v1/profile/status", Some(&alice), Some(body.clone())).await;
+            let (s, _) = fx
+                .send(
+                    "PUT",
+                    "/v1/profile/status",
+                    Some(&alice),
+                    Some(body.clone()),
+                )
+                .await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
         }
         let (_, b) = fx.get("/v1/profiles", Some(&bob)).await;
-        assert_eq!(profile_of(&b, "alice")["status_text"], "Launch day", "refusals kept it");
-        let (s, p) = fx.send("DELETE", "/v1/profile/status", Some(&alice), None).await;
+        assert_eq!(
+            profile_of(&b, "alice")["status_text"],
+            "Launch day",
+            "refusals kept it"
+        );
+        let (s, p) = fx
+            .send("DELETE", "/v1/profile/status", Some(&alice), None)
+            .await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!((p["status_emoji"].as_str(), p["status_text"].as_str()), (Some(""), Some("")));
+        assert_eq!(
+            (p["status_emoji"].as_str(), p["status_text"].as_str()),
+            (Some(""), Some(""))
+        );
         assert_eq!(p["status_expires_at"], Value::Null);
         assert_eq!(p["display_name"], "Alice L");
     }
@@ -1280,7 +1416,11 @@ mod tests {
                 fx.raw(b.body(Body::empty()).unwrap()).await
             }
         };
-        assert_eq!(fetch(Some(bob.clone()), "alice").await.0, StatusCode::NOT_FOUND, "none yet");
+        assert_eq!(
+            fetch(Some(bob.clone()), "alice").await.0,
+            StatusCode::NOT_FOUND,
+            "none yet"
+        );
 
         let (s, p) = upload(&fx, Some(&alice), &ct(), avatar_form(PNG)).await;
         assert_eq!(s, StatusCode::OK, "{p}");
@@ -1296,8 +1436,14 @@ mod tests {
         assert_eq!(h[CONTENT_SECURITY_POLICY], "sandbox");
         assert_eq!(h[CACHE_CONTROL], "private, no-store");
         assert_eq!(fetch(None, "alice").await.0, StatusCode::UNAUTHORIZED);
-        assert_eq!(fetch(Some(bob.clone()), "nobody").await.0, StatusCode::NOT_FOUND);
-        assert_eq!(fetch(Some(bob.clone()), "bob").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            fetch(Some(bob.clone()), "nobody").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            fetch(Some(bob.clone()), "bob").await.0,
+            StatusCode::NOT_FOUND
+        );
         let (_, b) = fx.get("/v1/profiles", Some(&bob)).await;
         assert_eq!(profile_of(&b, "alice")["avatar_id"], first.as_str());
 
@@ -1311,37 +1457,78 @@ mod tests {
         assert_ne!(second, first);
         assert_eq!(files_in(&dir), [second.clone()]);
         let (_, h, bytes) = fetch(Some(bob.clone()), "alice").await;
-        assert_eq!((h[CONTENT_TYPE].to_str().unwrap(), bytes.len()), ("image/webp", MAX_AVATAR_BYTES));
+        assert_eq!(
+            (h[CONTENT_TYPE].to_str().unwrap(), bytes.len()),
+            ("image/webp", MAX_AVATAR_BYTES)
+        );
 
         // Refusals.
         let mut over = PNG.to_vec();
         over.resize(MAX_AVATAR_BYTES + 1, 0);
         let cases: Vec<(String, Vec<u8>, StatusCode)> = vec![
             (ct(), avatar_form(&over), StatusCode::PAYLOAD_TOO_LARGE),
-            (ct(), vec![0u8; MAX_AVATAR_BYTES + FORM_OVERHEAD + 1], StatusCode::PAYLOAD_TOO_LARGE),
+            (
+                ct(),
+                vec![0u8; MAX_AVATAR_BYTES + FORM_OVERHEAD + 1],
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
             (ct(), avatar_form(GIF), StatusCode::UNSUPPORTED_MEDIA_TYPE),
-            (ct(), avatar_form(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"), StatusCode::UNSUPPORTED_MEDIA_TYPE),
-            (ct(), avatar_form(b"<!doctype html><script>x</script>"), StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            (
+                ct(),
+                avatar_form(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                ct(),
+                avatar_form(b"<!doctype html><script>x</script>"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
             (ct(), avatar_form(b""), StatusCode::BAD_REQUEST),
-            (ct(), form(&[("image", Some("a.png"), PNG)]), StatusCode::BAD_REQUEST),
+            (
+                ct(),
+                form(&[("image", Some("a.png"), PNG)]),
+                StatusCode::BAD_REQUEST,
+            ),
             (ct(), b"not multipart".to_vec(), StatusCode::BAD_REQUEST),
-            ("image/png".to_string(), PNG.to_vec(), StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            (
+                "image/png".to_string(),
+                PNG.to_vec(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
         ];
         for (ctype, body, want) in cases {
-            assert_eq!(upload(&fx, Some(&alice), &ctype, body).await.0, want, "{ctype}");
+            assert_eq!(
+                upload(&fx, Some(&alice), &ctype, body).await.0,
+                want,
+                "{ctype}"
+            );
         }
-        assert_eq!(files_in(&dir), [second.clone()], "refusals left nothing behind");
+        assert_eq!(
+            files_in(&dir),
+            [second.clone()],
+            "refusals left nothing behind"
+        );
 
         // A tampered file on disk is not served.
         std::fs::write(dir.join(&second), b"<html>").unwrap();
-        assert_eq!(fetch(Some(bob.clone()), "alice").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            fetch(Some(bob.clone()), "alice").await.0,
+            StatusCode::NOT_FOUND
+        );
 
-        let (s, p) = fx.send("DELETE", "/v1/profile/avatar", Some(&alice), None).await;
+        let (s, p) = fx
+            .send("DELETE", "/v1/profile/avatar", Some(&alice), None)
+            .await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(p["avatar_id"], Value::Null);
         assert!(files_in(&dir).is_empty());
-        assert_eq!(fetch(Some(bob.clone()), "alice").await.0, StatusCode::NOT_FOUND);
-        let (s, _) = fx.send("DELETE", "/v1/profile/avatar", Some(&alice), None).await;
+        assert_eq!(
+            fetch(Some(bob.clone()), "alice").await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (s, _) = fx
+            .send("DELETE", "/v1/profile/avatar", Some(&alice), None)
+            .await;
         assert_eq!(s, StatusCode::OK, "idempotent");
     }
 
@@ -1350,10 +1537,20 @@ mod tests {
         let fx = Fx::new();
         let alice = fx.login("alice").await;
         let bob = fx.login("bob").await;
-        fx.send("PUT", "/v1/profile", Some(&bob), Some(json!({"display_name": "Bob"})))
-            .await;
-        fx.send("PUT", "/v1/profile/status", Some(&bob), Some(json!({"text": "Here"})))
-            .await;
+        fx.send(
+            "PUT",
+            "/v1/profile",
+            Some(&bob),
+            Some(json!({"display_name": "Bob"})),
+        )
+        .await;
+        fx.send(
+            "PUT",
+            "/v1/profile/status",
+            Some(&bob),
+            Some(json!({"text": "Here"})),
+        )
+        .await;
         let (s, _) = upload(&fx, Some(&bob), &ct(), avatar_form(PNG)).await;
         assert_eq!(s, StatusCode::OK);
         let (_, before) = fx.get("/v1/profiles", Some(&bob)).await;
@@ -1361,8 +1558,14 @@ mod tests {
 
         // An account in the body is an unknown field: 400.
         for (uri, body) in [
-            ("/v1/profile", json!({"account": "bob", "display_name": "Mallory"})),
-            ("/v1/profile/status", json!({"account": "bob", "text": "pwned"})),
+            (
+                "/v1/profile",
+                json!({"account": "bob", "display_name": "Mallory"}),
+            ),
+            (
+                "/v1/profile/status",
+                json!({"account": "bob", "text": "pwned"}),
+            ),
         ] {
             let (s, _) = fx.send("PUT", uri, Some(&alice), Some(body)).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{uri}");
@@ -1380,7 +1583,12 @@ mod tests {
             ("PUT", "/v1/profile/bob/status"),
         ] {
             let (s, _) = fx
-                .send(method, uri, Some(&alice), Some(json!({"display_name": "Mallory", "text": "x"})))
+                .send(
+                    method,
+                    uri,
+                    Some(&alice),
+                    Some(json!({"display_name": "Mallory", "text": "x"})),
+                )
                 .await;
             assert!(
                 s == StatusCode::NOT_FOUND || s == StatusCode::METHOD_NOT_ALLOWED,
@@ -1393,17 +1601,31 @@ mod tests {
             .header(CONTENT_TYPE, ct());
         b = b.header(AUTHORIZATION, format!("Bearer {alice}"));
         let (s, _, _) = fx.raw(b.body(Body::from(avatar_form(JPEG))).unwrap()).await;
-        assert!(s == StatusCode::NOT_FOUND || s == StatusCode::METHOD_NOT_ALLOWED, "{s}");
+        assert!(
+            s == StatusCode::NOT_FOUND || s == StatusCode::METHOD_NOT_ALLOWED,
+            "{s}"
+        );
 
         // alice's own writes and deletes touch only alice.
-        fx.send("PUT", "/v1/profile", Some(&alice), Some(json!({"display_name": "Alice"})))
+        fx.send(
+            "PUT",
+            "/v1/profile",
+            Some(&alice),
+            Some(json!({"display_name": "Alice"})),
+        )
+        .await;
+        fx.send("DELETE", "/v1/profile/status", Some(&alice), None)
             .await;
-        fx.send("DELETE", "/v1/profile/status", Some(&alice), None).await;
-        fx.send("DELETE", "/v1/profile/avatar", Some(&alice), None).await;
+        fx.send("DELETE", "/v1/profile/avatar", Some(&alice), None)
+            .await;
         let (_, after) = fx.get("/v1/profiles", Some(&alice)).await;
         assert_eq!(profile_of(&after, "bob"), &bob_before, "bob untouched");
         assert_eq!(profile_of(&after, "alice")["display_name"], "Alice");
-        assert_eq!(files_in(&fx.state.avatars_dir).len(), 1, "bob's avatar file kept");
+        assert_eq!(
+            files_in(&fx.state.avatars_dir).len(),
+            1,
+            "bob's avatar file kept"
+        );
         let req = Request::builder()
             .uri("/v1/profiles/bob/avatar")
             .header(AUTHORIZATION, format!("Bearer {alice}"))
@@ -1425,7 +1647,10 @@ mod tests {
             .unwrap();
         let (s, _) = upload(&fx, Some(&alice), &ct(), avatar_form(PNG)).await;
         assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(files_in(&fx.state.avatars_dir).is_empty(), "the new file is removed");
+        assert!(
+            files_in(&fx.state.avatars_dir).is_empty(),
+            "the new file is removed"
+        );
         let (s, _) = fx.get("/v1/profiles", Some(&alice)).await;
         assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
     }

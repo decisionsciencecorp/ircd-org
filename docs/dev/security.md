@@ -37,6 +37,7 @@ There is no end-to-end encryption between users. Messages are readable on the se
 | Session ticket secret | `session_secret_file` (+ `.nonce`) | Both services refuse a file with group or other permission bits. Never commit it or copy it into a config. |
 | Bearer tokens | Browser memory, plus Web Storage in ticket mode | 256-bit random. Only their SHA-256 is kept server side. Revocable. |
 | IRC tickets | In flight only | Short lifetime (default 5 min), never stored. |
+| Webhook tokens | The outside tool's secret store; only `token_sha256` in the sidecar config | 256-bit random, generated on the host. The sidecar keeps only the SHA-256 and compares hashes in constant time. Sent only in the `Authorization` header, never in a URL. Never logged. |
 | VAPID private key | `[push] vapid_key_file` | Created `0600`; a looser existing file is refused. |
 | TLS keys | dsc-ircd and the TLS terminator | dsc-ircd refuses key files readable by group or others. |
 
@@ -60,13 +61,25 @@ Covered in [auth.md](auth.md). Summary:
 - Bearer tokens are sent only in the `Authorization` header, never in URLs or cookies, so there is no cookie-based CSRF surface.
 - Tickets are HMAC-signed, short-lived, and bound to one account. Revocation of all tickets is a nonce change and a restart.
 
+### Incoming webhooks
+
+- A webhook token is not a session, and a session token is not a webhook token. Every other route answers a webhook token with `401`.
+- A missing or wrong token, an unknown integration name, and a disabled integration all get the same `401`, so the route does not reveal which names exist. The hash comparison runs even when the name is unknown.
+- Refused webhook requests are rate limited like logins: 5 per name and 100 overall per minute. Over the limit even a correct token gets `429` until the window passes.
+- A token can only post text, as its own bot account, to its own `destinations`. It cannot read, list, upload, or call any other route. Nothing in the request changes the author.
+- Bot accounts never sign in to the sidecar: `POST /v1/session` refuses them like a wrong password. Delivery signs in to dsc-ircd with a two-minute session ticket; the bot's password is never read.
+- The integration label comes from the sidecar config and the server-set `account` in the event log, never from a client tag.
+- Message text is never logged, also not on a failed delivery, and is cleared from the database once a row is finished.
+- Webhooks make no outbound connections beyond the delivery to `irc_upstream`. To restrict who can reach `/api/v1/hooks/`, use a proxy rule; the sidecar sees every request as coming from the gateway.
+
 ## Authorization
 
-Every sidecar route except `/health` and login needs a bearer token. Access is decided per account at request time, never per nick:
+Every sidecar route except `/health`, login, and `POST /v1/hooks/{name}` (which takes a webhook token) needs a bearer token. Access is decided per account at request time, never per nick:
 
 - A DM is visible only to its two accounts.
 - Channel content (messages, threads, reactions, files, pins, bookmarks, search hits, Activity items, forwarded quotes) is visible only to current members, as recorded from dsc-ircd's `JOIN`, `PART`, and `KICK` records. Leaving a channel ends access to its history at once.
 - Personal data (drafts, saves, scheduled messages, reminders, preferences, mutes, sections, push subscriptions) is visible only to its owner.
+- `POST /v1/hooks/{name}` takes a webhook token instead of a bearer session and can only post to the integration's configured destinations.
 - A resource the caller may not see answers `404`, the same as a missing one.
 - Edits and deletes apply only to the author's own messages; channel descriptions and removing someone else's bookmark need channel operator status from org-mode records; user group management needs `group_admins`.
 - A forwarded message carries only the source `msgid` on the wire. Each reader gets the quoted content only if they can see the source conversation at that moment. Search, Activity, and push read only the forwarding message's own text.
@@ -112,7 +125,7 @@ The sidecar connects out for three reasons:
 |---------|-------------|-------|
 | Web Push | The push endpoint a browser registered | Only `https://` endpoints on public hosts. Redirects are not followed. Endpoint URLs are not logged. |
 | Link previews | Hosts named in links in new messages | Only `http`/`https` on ports 80 and 443, no userinfo; every resolved address must be public and the connection is pinned to the checked addresses; at most 3 redirects, each rechecked; no proxy, no cookies; 5 s timeout; 512 KiB of HTML and 2 MiB images. The sidecar serves the image itself, so browsers never contact the linked site. |
-| Scheduled send | `irc_upstream` | Operator-configured; TLS required unless the explicit loopback test flag is set. |
+| Scheduled send and webhook delivery | `irc_upstream` | Operator-configured; TLS required unless the explicit loopback test flag is set. |
 
 Link previews are on by default. A linked site sees the sidecar host's address and a request shortly after someone posts the link. Turn them off with `[link_previews] enabled = false` if that matters.
 
@@ -146,3 +159,4 @@ Payloads are encrypted end to end to the browser (`aes128gcm`), but they pass th
 - [ ] No secrets in version control: configs with passwords, `session.key`, `vapid.pem`, `google-services.json`, keystores.
 - [ ] `link_previews.allow_private`, `irc_upstream_insecure`, and `push.allow_insecure_endpoints` are not set in production.
 - [ ] Backups are encrypted and access-controlled.
+- [ ] Each `[[integrations]]` entry has its own bot account, not a person's, and token files were deleted after hashing.

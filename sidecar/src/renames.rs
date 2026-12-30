@@ -97,16 +97,30 @@ pub const MOVED: &[(&str, &str, Kind)] = &[
     ("push_outbox", "conv", Kind::Key),
     ("reminders", "conv", Kind::Key),
     ("scheduled_messages", "conv", Kind::Key),
+    ("hook_deliveries", "conv", Kind::Key),
+    ("member_events", "channel", Kind::Name),
     ("read_markers", "conv", Kind::KeyMax),
     ("sidebar_sections", "convs", Kind::KeyList),
 ];
 
 /// Channel or conversation columns a rename leaves alone, and why.
 pub const EXEMPT: &[(&str, &str, &str)] = &[
-    ("group_dms", "conv", "group DM channels (#gdm-) cannot be renamed"),
+    (
+        "group_dms",
+        "conv",
+        "group DM channels (#gdm-) cannot be renamed",
+    ),
     ("channel_aliases", "old", "the alias table itself"),
-    ("channel_aliases", "channel", "the alias table itself (updated by on_rename)"),
-    ("channel_names", "channel", "the spelling table itself (updated by on_rename)"),
+    (
+        "channel_aliases",
+        "channel",
+        "the alias table itself (updated by on_rename)",
+    ),
+    (
+        "channel_names",
+        "channel",
+        "the spelling table itself (updated by on_rename)",
+    ),
 ];
 
 /// Whether a column name looks like it holds a channel or conversation.
@@ -191,10 +205,7 @@ pub fn on_rename(
     if old_k != new_k {
         move_rows(conn, &old_k, &new_k, new)?;
         // Renaming back to an earlier name releases that alias.
-        conn.execute(
-            "DELETE FROM channel_aliases WHERE old = ?1",
-            params![new_k],
-        )?;
+        conn.execute("DELETE FROM channel_aliases WHERE old = ?1", params![new_k])?;
         // Chains: everything that pointed at the old name points at the new.
         conn.execute(
             "UPDATE channel_aliases SET channel = ?2 WHERE channel = ?1",
@@ -233,7 +244,10 @@ pub fn move_rows(conn: &Connection, old: &str, new: &str, spelled: &str) -> Resu
             Kind::Name => {
                 // Rows a channel that used to be called `new` left behind
                 // are never inherited, even when the renamed one has none.
-                conn.execute(&format!("DELETE FROM {table} WHERE {col} = ?1"), params![new])?;
+                conn.execute(
+                    &format!("DELETE FROM {table} WHERE {col} = ?1"),
+                    params![new],
+                )?;
                 move_column(conn, table, col, old, new)?;
             }
             Kind::Key => move_column(conn, table, col, &old_key, &new_key)?,
@@ -270,7 +284,10 @@ fn move_column(conn: &Connection, table: &str, col: &str, old: &str, new: &str) 
         &format!("UPDATE OR IGNORE {table} SET {col} = ?2 WHERE {col} = ?1"),
         params![old, new],
     )?;
-    conn.execute(&format!("DELETE FROM {table} WHERE {col} = ?1"), params![old])?;
+    conn.execute(
+        &format!("DELETE FROM {table} WHERE {col} = ?1"),
+        params![old],
+    )?;
     Ok(())
 }
 
@@ -434,18 +451,29 @@ mod tests {
                 }
                 let listed = MOVED.iter().any(|(t, c, _)| *t == table && *c == col)
                     || EXEMPT.iter().any(|(t, c, _)| *t == table && *c == col);
-                assert!(listed, "{table}.{col} names a channel: add it to renames::MOVED or EXEMPT");
+                assert!(
+                    listed,
+                    "{table}.{col} names a channel: add it to renames::MOVED or EXEMPT"
+                );
             }
         }
         // And nothing listed is stale.
         for (t, c, _) in MOVED {
-            assert!(seen.iter().any(|(a, b)| a == t && b == c), "MOVED lists missing {t}.{c}");
+            assert!(
+                seen.iter().any(|(a, b)| a == t && b == c),
+                "MOVED lists missing {t}.{c}"
+            );
         }
         for (t, c, why) in EXEMPT {
             assert!(!why.is_empty());
-            assert!(seen.iter().any(|(a, b)| a == t && b == c), "EXEMPT lists missing {t}.{c}");
+            assert!(
+                seen.iter().any(|(a, b)| a == t && b == c),
+                "EXEMPT lists missing {t}.{c}"
+            );
         }
-        assert!(names_a_channel("Conv") && names_a_channel("channel_id") && names_a_channel("target"));
+        assert!(
+            names_a_channel("Conv") && names_a_channel("channel_id") && names_a_channel("target")
+        );
         assert!(!names_a_channel("target_account") && !names_a_channel("msgid"));
     }
 
@@ -476,7 +504,12 @@ mod tests {
                     None if name == "updated_at" || name == "ts" || name == "created_at" => {
                         "2026-12-29T00:00:00.000Z".to_string().into()
                     }
-                    None if !*notnull || *has_default || (*pk > 0 && ty.eq_ignore_ascii_case("INTEGER")) => continue,
+                    None if !*notnull
+                        || *has_default
+                        || (*pk > 0 && ty.eq_ignore_ascii_case("INTEGER")) =>
+                    {
+                        continue
+                    }
                     None if ty.eq_ignore_ascii_case("INTEGER") => 1i64.into(),
                     None => format!("x-{name}").into(),
                 };
@@ -485,16 +518,28 @@ mod tests {
             }
             let marks = vec!["?"; names.len()].join(", ");
             conn.execute(
-                &format!("INSERT INTO {table} ({}) VALUES ({marks})", names.join(", ")),
+                &format!(
+                    "INSERT INTO {table} ({}) VALUES ({marks})",
+                    names.join(", ")
+                ),
                 rusqlite::params_from_iter(values),
             )
             .unwrap_or_else(|e| panic!("insert into {table} ({col}): {e}"));
         }
-        assert!(on_rename(&conn, "#Old", "#New", Some("Alice"), "2026-12-29T11:00:00.000Z").unwrap());
+        assert!(on_rename(
+            &conn,
+            "#Old",
+            "#New",
+            Some("Alice"),
+            "2026-12-29T11:00:00.000Z"
+        )
+        .unwrap());
 
         for (table, cols) in tables(&conn) {
             for (col, ty, ..) in cols {
-                if !ty.eq_ignore_ascii_case("TEXT") || EXEMPT.iter().any(|(t, c, _)| *t == table && *c == col) {
+                if !ty.eq_ignore_ascii_case("TEXT")
+                    || EXEMPT.iter().any(|(t, c, _)| *t == table && *c == col)
+                {
                     continue;
                 }
                 let n = count(
@@ -514,7 +559,10 @@ mod tests {
                 Kind::KeyList => r#"'["@bob","c:#new"]'"#.to_string(),
                 _ => "'c:#new'".to_string(),
             };
-            let n = count(&conn, &format!("SELECT COUNT(*) FROM {table} WHERE {col} = {want}"));
+            let n = count(
+                &conn,
+                &format!("SELECT COUNT(*) FROM {table} WHERE {col} = {want}"),
+            );
             assert_eq!(n, 1, "{table}.{col} moved to the new name");
         }
         assert_eq!(current(&conn, "#OLD").unwrap().as_deref(), Some("#new"));
@@ -528,7 +576,11 @@ mod tests {
         let conn = store::open(&dir.path().join("h.sqlite3")).unwrap();
         on_rename(&conn, "#a", "#b", Some("alice"), "t1").unwrap();
         on_rename(&conn, "#b", "#c", None, "t2").unwrap();
-        assert_eq!(current(&conn, "#a").unwrap().as_deref(), Some("#c"), "chains are flattened");
+        assert_eq!(
+            current(&conn, "#a").unwrap().as_deref(),
+            Some("#c"),
+            "chains are flattened"
+        );
         assert_eq!(current(&conn, "#b").unwrap().as_deref(), Some("#c"));
         assert_eq!(current(&conn, "#c").unwrap(), None);
         // Back to an earlier name: that alias is released, the one left is added.
@@ -537,7 +589,11 @@ mod tests {
         assert_eq!(current(&conn, "#b").unwrap().as_deref(), Some("#a"));
         assert_eq!(current(&conn, "#c").unwrap().as_deref(), Some("#a"));
         assert_eq!(spelling(&conn, "#a").unwrap(), "#A");
-        assert_eq!(spelling(&conn, "#c").unwrap(), "#c", "an old name's spelling is dropped");
+        assert_eq!(
+            spelling(&conn, "#c").unwrap(),
+            "#c",
+            "an old name's spelling is dropped"
+        );
         // Case only: no alias, no move, just the spelling.
         on_rename(&conn, "#A", "#a", None, "").unwrap();
         assert_eq!(current(&conn, "#a").unwrap(), None);
@@ -546,12 +602,21 @@ mod tests {
         assert_eq!(route_target(&conn, "#B").unwrap().as_deref(), Some("#a"));
         assert_eq!(route_target(&conn, "#a").unwrap(), None);
         // Records the daemon never writes change nothing.
-        for (o, n) in [("lab", "#x"), ("#x", "y"), ("#", "#x"), ("#gdm-abc", "#x"), ("#x", "#GDM-x")] {
+        for (o, n) in [
+            ("lab", "#x"),
+            ("#x", "y"),
+            ("#", "#x"),
+            ("#gdm-abc", "#x"),
+            ("#x", "#GDM-x"),
+        ] {
             assert!(!on_rename(&conn, o, n, None, "t").unwrap(), "{o} -> {n}");
         }
         let dm = Conv::dm("alice", "bob");
         assert_eq!(resolve(&conn, dm.clone()).unwrap(), dm);
-        assert_eq!(resolve(&conn, Conv::channel("#C")).unwrap(), Conv::channel("#a"));
+        assert_eq!(
+            resolve(&conn, Conv::channel("#C")).unwrap(),
+            Conv::channel("#a")
+        );
     }
 
     #[test]
@@ -576,9 +641,17 @@ mod tests {
         .unwrap();
         on_rename(&conn, "#old", "#new", Some("alice"), "t").unwrap();
         let members = store::members_of(&conn, "#new").unwrap();
-        assert_eq!(members, ["alice"], "a stale member of an earlier #new gains nothing");
+        assert_eq!(
+            members,
+            ["alice"],
+            "a stale member of an earlier #new gains nothing"
+        );
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM channel_ops"), 0);
-        assert_eq!(count(&conn, "SELECT COUNT(*) FROM channel_meta"), 0, "stale metadata dropped");
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM channel_meta"),
+            0,
+            "stale metadata dropped"
+        );
         let draft = |who: &str| -> String {
             conn.query_row(
                 "SELECT text FROM drafts WHERE account = ?1 AND conv = 'c:#new'",
@@ -593,7 +666,11 @@ mod tests {
         assert_eq!(crate::unread::marker(&conn, "bob", "c:#new").unwrap(), 7);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM mutes"), 1);
         let convs: String = conn
-            .query_row("SELECT convs FROM sidebar_sections WHERE id = 's1'", [], |r| r.get(0))
+            .query_row(
+                "SELECT convs FROM sidebar_sections WHERE id = 's1'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(convs, r#"["c:#new","@bob"]"#, "kept once");
         assert_eq!(renamed_list("[1]", "a", "b"), None);
@@ -603,11 +680,39 @@ mod tests {
     /// alice (op) and bob in #boaring with history, a thread, a pin, a
     /// bookmark, bob's mute and draft; carol elsewhere.
     fn seed(fx: &Fx) {
-        fx.feed(rec("j1", "JOIN", "alice", "#boaring", "", json!({"dsc/op": "1"})));
-        fx.feed(rec("j2", "JOIN", "bob", "#boaring", "", json!({"dsc/op": "0"})));
+        fx.feed(rec(
+            "j1",
+            "JOIN",
+            "alice",
+            "#boaring",
+            "",
+            json!({"dsc/op": "1"}),
+        ));
+        fx.feed(rec(
+            "j2",
+            "JOIN",
+            "bob",
+            "#boaring",
+            "",
+            json!({"dsc/op": "0"}),
+        ));
         fx.feed(rec("j3", "JOIN", "carol", "#side", "", json!({})));
-        fx.feed(rec("c1", "PRIVMSG", "alice", "#boaring", "deploy notes", json!({})));
-        fx.feed(rec("c2", "PRIVMSG", "bob", "#boaring", "reply", json!({"+draft/reply": "c1"})));
+        fx.feed(rec(
+            "c1",
+            "PRIVMSG",
+            "alice",
+            "#boaring",
+            "deploy notes",
+            json!({}),
+        ));
+        fx.feed(rec(
+            "c2",
+            "PRIVMSG",
+            "bob",
+            "#boaring",
+            "reply",
+            json!({"+draft/reply": "c1"}),
+        ));
     }
 
     #[tokio::test]
@@ -619,30 +724,63 @@ mod tests {
         let carol = fx.login("carol").await;
         let (s, _) = fx.send("PUT", "/v1/pins/c1", Some(&alice), None).await;
         assert!(s.is_success());
-        let (s, _) = fx.send("PUT", "/v1/mutes/%23boaring", Some(&bob), Some(json!({}))).await;
+        let (s, _) = fx
+            .send("PUT", "/v1/mutes/%23boaring", Some(&bob), Some(json!({})))
+            .await;
         assert!(s.is_success(), "{s}");
         let (s, _) = fx
-            .send("PUT", "/v1/drafts", Some(&bob), Some(json!({"conv": "#boaring", "text": "half"})))
+            .send(
+                "PUT",
+                "/v1/drafts",
+                Some(&bob),
+                Some(json!({"conv": "#boaring", "text": "half"})),
+            )
             .await;
         assert!(s.is_success());
 
-        assert_eq!(fx.feed(rename("r1", "alice", "#boaring", "#Boring")), Applied::Renamed);
-        assert_eq!(fx.feed(rename("r1", "alice", "#boaring", "#Boring")), Applied::Duplicate, "replay");
+        assert_eq!(
+            fx.feed(rename("r1", "alice", "#boaring", "#Boring")),
+            Applied::Renamed
+        );
+        assert_eq!(
+            fx.feed(rename("r1", "alice", "#boaring", "#Boring")),
+            Applied::Duplicate,
+            "replay"
+        );
         // A message accepted just before the rename, logged after it.
         assert_eq!(
             fx.feed(rec("c3", "PRIVMSG", "bob", "#boaring", "late", json!({}))),
             Applied::Message
         );
         // Edits and reactions name the old channel too.
-        let edit = rec("e1", "PRIVMSG", "alice", "#BOARING", "deploy notes v2", json!({"+dsc/edit": "c1"}));
+        let edit = rec(
+            "e1",
+            "PRIVMSG",
+            "alice",
+            "#BOARING",
+            "deploy notes v2",
+            json!({"+dsc/edit": "c1"}),
+        );
         assert_eq!(fx.feed(edit), Applied::Edited);
-        let react = rec("t1", "TAGMSG", "bob", "#boaring", "", json!({"+draft/react": "👍", "+draft/reply": "c1"}));
+        let react = rec(
+            "t1",
+            "TAGMSG",
+            "bob",
+            "#boaring",
+            "",
+            json!({"+draft/react": "👍", "+draft/reply": "c1"}),
+        );
         assert_eq!(fx.feed(react), Applied::Reaction);
 
         let (s, b) = fx.get("/v1/messages?conv=%23boring", Some(&bob)).await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert_eq!(b["conv"], "#boring");
-        let ids: Vec<&str> = b["messages"].as_array().unwrap().iter().map(|m| m["msgid"].as_str().unwrap()).collect();
+        let ids: Vec<&str> = b["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["msgid"].as_str().unwrap())
+            .collect();
         assert_eq!(ids, ["c1", "c2", "c3"]);
         assert_eq!(b["messages"][0]["target"], "#Boring");
         assert_eq!(b["messages"][0]["text"], "deploy notes v2");
@@ -652,11 +790,23 @@ mod tests {
         let (s, b) = fx.get("/v1/messages?conv=%23boaring", Some(&bob)).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["conv"], "#boring");
-        assert_eq!(fx.get("/v1/messages?conv=%23boaring", Some(&carol)).await.0, StatusCode::NOT_FOUND);
-        let (_, b) = fx.get("/v1/search?q=deploy%20in:%23boaring", Some(&bob)).await;
+        assert_eq!(
+            fx.get("/v1/messages?conv=%23boaring", Some(&carol)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (_, b) = fx
+            .get("/v1/search?q=deploy%20in:%23boaring", Some(&bob))
+            .await;
         assert_eq!(b["results"][0]["conv"], "#boring", "{b}");
-        assert_eq!(fx.get("/v1/search?q=deploy%20in:%23boaring", Some(&carol)).await.0, StatusCode::NOT_FOUND);
-        let (s, b) = fx.get("/v1/channels/%23boaring/tags?msgids=c1", Some(&bob)).await;
+        assert_eq!(
+            fx.get("/v1/search?q=deploy%20in:%23boaring", Some(&carol))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let (s, b) = fx
+            .get("/v1/channels/%23boaring/tags?msgids=c1", Some(&bob))
+            .await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert_eq!(b["messages"][0]["msgid"], "c1");
         let (_, b) = fx.get("/v1/messages/c2/context", Some(&bob)).await;
@@ -671,7 +821,10 @@ mod tests {
         assert_eq!(b["drafts"][0]["conv"], "#boring", "{b}");
         let (_, b) = fx.get("/v1/channels/details", Some(&alice)).await;
         assert_eq!(b["channels"][0]["name"], "#boring");
-        assert_eq!(b["channels"][0]["is_op"], true, "operators follow the channel");
+        assert_eq!(
+            b["channels"][0]["is_op"], true,
+            "operators follow the channel"
+        );
 
         // Aliases: members only.
         let (s, b) = fx.get("/v1/channels/renames", Some(&bob)).await;
@@ -682,16 +835,23 @@ mod tests {
         );
         let (_, b) = fx.get("/v1/channels/renames", Some(&carol)).await;
         assert_eq!(b["renames"], json!([]));
-        assert_eq!(fx.get("/v1/channels/renames", None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            fx.get("/v1/channels/renames", None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
 
         // Membership changes after the rename, under the old name, follow it.
         fx.feed(rec("p1", "PART", "bob", "#boaring", "", json!({})));
         assert!(!store::is_member(&fx.state.db.lock().unwrap(), "#boring", "bob").unwrap());
 
         // Change feed: one rename hint for the new name.
-        assert!(ingest::change_hints(Applied::Renamed, br##"{"target":"#a","text":"#b"}"##)
-            .contains(&("channel-rename", Conv::channel("#b"))));
-        assert!(ingest::change_hints(Applied::Renamed, br##"{"target":"#a","text":"b"}"##).is_empty());
+        assert!(
+            ingest::change_hints(Applied::Renamed, br##"{"target":"#a","text":"#b"}"##)
+                .contains(&("channel-rename", Conv::channel("#b")))
+        );
+        assert!(
+            ingest::change_hints(Applied::Renamed, br##"{"target":"#a","text":"b"}"##).is_empty()
+        );
     }
 
     #[test]
@@ -699,10 +859,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = store::open(&dir.path().join("h.sqlite3")).unwrap();
         let line = |v: Value| ingest::apply_line(&conn, v.to_string().as_bytes()).unwrap();
-        assert_eq!(line(rename("g1", "alice", "#gdm-abc", "#x")), Applied::Dropped);
-        assert_eq!(line(rename("g1", "alice", "#gdm-abc", "#x")), Applied::Duplicate);
+        assert_eq!(
+            line(rename("g1", "alice", "#gdm-abc", "#x")),
+            Applied::Dropped
+        );
+        assert_eq!(
+            line(rename("g1", "alice", "#gdm-abc", "#x")),
+            Applied::Duplicate
+        );
         assert_eq!(line(rename("g2", "alice", "#a", "nick")), Applied::Dropped);
-        assert_eq!(line(rename("", "alice", "#a", "#b")), Applied::Renamed, "no msgid: applied, not deduplicated");
+        assert_eq!(
+            line(rename("", "alice", "#a", "#b")),
+            Applied::Renamed,
+            "no msgid: applied, not deduplicated"
+        );
         assert_eq!(current(&conn, "#a").unwrap().as_deref(), Some("#b"));
     }
 }

@@ -29,7 +29,8 @@ pub fn routes() -> Router<Shared> {
 /// Account names, plus `dnd_active` for the caller (do-not-disturb or
 /// quiet hours right now; see `prefs`) and `paused`: the people currently
 /// in do-not-disturb or quiet hours. Nothing else about anyone's
-/// preferences is exposed.
+/// preferences is exposed. With `[[integrations]]`, `integrations` lists
+/// the bot accounts and their display names.
 async fn people(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let me = caller(&st, &headers)?;
     let (dnd, paused) = with_db(&st, move |c| {
@@ -45,7 +46,18 @@ async fn people(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<Json<
         .iter()
         .filter(|n| paused.contains(&n.to_ascii_lowercase()))
         .collect();
-    Ok(Json(json!({ "people": people, "dnd_active": dnd, "paused": paused })))
+    let mut body = json!({ "people": people, "dnd_active": dnd, "paused": paused });
+    // Accounts that post for an outside tool, only when any are configured.
+    if !st.hooks.is_empty() {
+        let list: Vec<Value> = st
+            .hooks
+            .list()
+            .iter()
+            .map(|i| json!({ "account": i.account, "display_name": i.display_name }))
+            .collect();
+        body["integrations"] = Value::from(list);
+    }
+    Ok(Json(body))
 }
 
 /// The caller's channels as a plain string list. Group-DM channels
@@ -94,7 +106,10 @@ async fn page(
             return Ok(None);
         }
         let label = conv.label(&me);
-        Ok(store::conv_page(c, &conv, &me, before.as_deref(), limit, top_level)?.map(|p| (label, p)))
+        Ok(
+            store::conv_page(c, &conv, &me, before.as_deref(), limit, top_level)?
+                .map(|p| (label, p)),
+        )
     })
     .await?
     .ok_or_else(ApiError::not_found)?;

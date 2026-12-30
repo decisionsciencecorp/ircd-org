@@ -14,7 +14,7 @@ import { previewsShown } from '../core/previews.js';
 import { tokenize } from '../core/text.js';
 import { h } from './dom.js';
 import { icon } from './icons.js';
-import { statusBadge } from './profile-ui.js';
+import { appBadge, statusBadge } from './profile-ui.js';
 
 /** `:name:` as an image, a sized placeholder while it loads, or text if it failed. */
 export function customEmojiNode(name, customEmoji, { testid = 'custom-emoji' } = {}) {
@@ -503,6 +503,7 @@ export function messageNode(msg, header, opts) {
           openProfile
             ? h('button', { type: 'button', class: 'msg-author', title: msg.author, dataset: { testid: 'message-author', nick: msg.author }, onclick: openProfile }, shown)
             : h('span', { class: 'msg-author', dataset: { testid: 'message-author' } }, shown),
+          prof && prof.view && msg.author ? appBadge(prof.view, who, { where: 'message' }) : null,
           prof && prof.view && msg.author ? statusBadge(prof.view, who, { where: 'message', customEmoji: opts.customEmoji || null, now: prof.now || Date.now() }) : null,
           time,
           state,

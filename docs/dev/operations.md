@@ -12,6 +12,7 @@ Running Toight in production: service units, TLS and reverse proxies, accounts, 
   - [Split layout: publishing the sidecar](#split-layout-publishing-the-sidecar)
   - [Content-Security-Policy on a static host](#content-security-policy-on-a-static-host)
 - [Accounts](#accounts)
+- [Integrations (incoming webhooks)](#integrations-incoming-webhooks)
 - [Backup](#backup)
 - [Restore](#restore)
 - [Upgrades](#upgrades)
@@ -209,6 +210,75 @@ Notes:
 - Changing a password does not end existing bearer sessions. See [auth.md](auth.md#sign-out-and-revocation).
 - An account's channel memberships live in dsc-ircd's org store and in the sidecar's `members` table. Kick the account from channels (offline kick works in org mode) before removing it if you want the member lists clean.
 - User groups (`[[groups]]`) and `group_admins` name accounts too. Update them when accounts change.
+- `[[integrations]]` names bot accounts and `@account` destinations. The sidecar refuses to start if one of them is no longer in the accounts file.
+
+## Integrations (incoming webhooks)
+
+An outside tool posts with `POST /api/v1/hooks/<name>` and a bearer token, and the message appears from a bot account. Keys and startup checks: [configuration.md](configuration.md#integrations). The route: [API.md § Incoming webhooks](../../sidecar/docs/API.md#incoming-webhooks). Integrations need scheduled send configured (`session_secret_file` and `irc_upstream`).
+
+### Add an integration
+
+1. Add a bot account to the dsc-ircd config with a random password that nobody is given (the sidecar never uses it):
+
+   ```bash
+   python3 - /etc/dsc-ircd/config.toml deploy-bot <<'PY2'
+   import os, secrets, sys
+   fd = os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND)
+   with os.fdopen(fd, "a") as f:
+       f.write(f'\n[[accounts]]\nname = "{sys.argv[2]}"\npassword = "{secrets.token_urlsafe(24)}"\n')
+   PY2
+   ```
+
+   Use a new account for each integration. Never a person's account, and never one an IRC bot program also signs in with.
+2. Restart dsc-ircd.
+3. Generate the token on the host into a `0600` file and print only its hash. Neither command prints the token:
+
+   ```bash
+   umask 077
+   head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /root/deploys.token
+   tr -d '\n' < /root/deploys.token | sha256sum | cut -d' ' -f1
+   ```
+
+4. Add an `[[integrations]]` entry to the sidecar config with that hash in `token_sha256`, after the plain keys.
+5. Restart the sidecar. Check `journalctl -u toight-sidecar` for `integrations=N` in the `toight-sidecar listening` line.
+6. Put the token in the tool's secret store (CI secret, monitoring credential), then delete the file: `shred -u /root/deploys.token` (or `rm`).
+
+Test from the host without putting the token on the command line, using a header file:
+
+```bash
+umask 077
+printf 'Authorization: Bearer %s\n' "$(cat /root/deploys.token)" > /root/deploys.hdr
+curl -sS -H @/root/deploys.hdr -H 'Content-Type: application/json' \
+  -d '{"text": "Hello from the deploy hook"}' https://chat.example.com/api/v1/hooks/deploys
+rm /root/deploys.hdr
+```
+
+`202 {"id": ..., "status": "queued"}` means queued, not delivered. The first message to a channel joins the bot to it.
+
+### Rotate a token
+
+Generate a new token as in step 3, replace `token_sha256`, restart the sidecar, and update the tool. The old token stops working at once. dsc-ircd needs no restart.
+
+### Turn an integration off
+
+| Scope | How |
+|-------|-----|
+| One channel | A channel operator kicks the bot (`/kick deploy-bot`). Requests for that channel then get `409` and the bot is never rejoined automatically. |
+| Everything | Set `enabled = false` (requests get `401`), or remove the entry. Restart the sidecar. Queued rows for a removed or disabled integration fail instead of posting. |
+
+To let a kicked bot back into a channel: remove the channel from `destinations`, restart the sidecar, add it back, and restart again. The next delivery joins once. An invitation alone does not bring it back, because the bot only joins during a delivery.
+
+To limit which networks can reach the hooks, add a proxy rule for `/api/v1/hooks/` (for example nginx `allow` / `deny`). The sidecar cannot do this itself: behind the gateway every request comes from `127.0.0.1`.
+
+### Failures
+
+The sender gets `202` before delivery and learns nothing more. A failed delivery is logged, never retried, and never resent:
+
+```text
+WARN webhook message failed id=913 integration=deploys destination=#deploys reason="..." failed_total=3
+```
+
+The line names the integration, the destination, and the reason (the step and the IRC server's answer), never the message text. Refused requests log `webhook request refused` (with the integration only when the name exists), and accepted ones `webhook message queued`. The text is cleared from the database once a row is finished, and finished rows are deleted after 30 days.
 
 ## Backup
 
@@ -295,6 +365,9 @@ There is no metrics endpoint. Log lines worth alerting on:
 | `push delivery pass failed`, `VAPID signing failed`, `push subscription keys unusable` | Web Push problems. |
 | `scheduled send pass failed`, `scheduled message failed` | Scheduled send problems. Failed rows also show their reason to the author. |
 | `scheduled messages interrupted by a restart` | Deliveries in progress at shutdown were marked failed. |
+| `webhook message failed`, `webhook delivery pass failed`, `webhook delivery: prepare failed` | Incoming webhook delivery problems. See [Integrations](#failures). |
+| `webhook request refused` | A webhook request with a wrong token, an unknown name, or a disabled integration. Many in a row may be someone guessing. |
+| `webhook deliveries interrupted by a restart` | Webhook deliveries in progress at shutdown were marked failed. |
 | `reminder pass failed`, `link preview job failed` | Worker errors. |
 | `session store write failed` | Persistent sessions could not be written; the in-memory table stays authoritative until restart. |
 | `query failed` | An API query failed; the client got `500`. |
@@ -308,5 +381,6 @@ There is no metrics endpoint. Log lines worth alerting on:
 | Revoke all IRC tickets | Write a new nonce to `<session_secret_file>.nonce` (`0600`), restart dsc-ircd and the sidecar. |
 | Sign everyone out of the sidecar | Restart the sidecar with `persist_sessions = false`, or stop it and run `DELETE FROM sessions` on its database. |
 | Rotate the VAPID key | Stop the sidecar, move the key file away, start it (a new key is generated). Existing subscriptions stop working. A web client that already has notification permission replaces its subscription with one for the new key the next time it syncs push, for example at the next sign-in. |
+| Rotate a webhook token | See [Rotate a token](#rotate-a-token). |
 | Turn link previews off | `[link_previews] enabled = false`, restart. Stored previews stay. |
 | Check disk use | The database grows with history (nothing is pruned), uploads grow until deleted, and the event log grows until rotated. |

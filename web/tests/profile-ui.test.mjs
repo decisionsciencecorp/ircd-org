@@ -5,7 +5,8 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createProfiles } from '../public/js/core/profiles.js';
 import { messageNode } from '../public/js/ui/messages-view.js';
-import { avatarNode, profileCard, statusBadge } from '../public/js/ui/profile-ui.js';
+import { appBadge, avatarNode, profileCard, statusBadge } from '../public/js/ui/profile-ui.js';
+import { APP_NOTE } from '../public/js/core/profiles.js';
 import { installMiniDom } from './helpers/mini-dom.mjs';
 
 let uninstall;
@@ -149,4 +150,52 @@ test('avatars, status badges (generic icon for text only), and the profile card'
   mine.byTestid('profile-card-edit')[0].click();
   mine.byTestid('profile-card-set-status')[0].click();
   assert.deepEqual(calls, ['message', 'edit', 'status']);
+});
+
+test('App label: integration bot accounts in the message header, lists, and the profile card', async () => {
+  const view = await store([
+    { account: 'deploy-bot', display_name: 'Deploys', integration: true },
+    { account: 'bob', display_name: 'Robert' },
+  ]);
+  const opts = { selfNick: 'alice', actions: {}, profiles: { view, now: T0, open: () => {} } };
+  const bot = messageNode(msg({ author: 'deploy-bot', account: 'deploy-bot', text: 'api 4.2.1 is live' }), true, opts);
+  assert.equal(bot.byTestid('message-author')[0].textContent, 'Deploys');
+  const label = bot.byTestid('app-badge')[0];
+  assert.equal(label.textContent, 'App');
+  assert.equal(label.dataset.where, 'message');
+  assert.equal(label.getAttribute('title'), APP_NOTE);
+  // The flag follows the server-set account, not a look-alike nick.
+  const person = messageNode(msg(), true, opts);
+  assert.equal(person.byTestid('app-badge').length, 0, 'people have no label');
+  const spoof = messageNode(msg({ author: 'deploy-bot', account: 'bob' }), true, opts);
+  assert.equal(spoof.byTestid('app-badge').length, 0, 'labelled by account, not nick');
+  // A continuation row has no header, so no label either.
+  assert.equal(messageNode(msg({ author: 'deploy-bot', account: 'deploy-bot' }), false, opts).byTestid('app-badge').length, 0);
+
+  // Member and DM lists use the same node.
+  assert.equal(appBadge(view, 'Deploy-Bot', { where: 'member' }).dataset.where, 'member');
+  assert.equal(appBadge(view, 'bob', { where: 'member' }), null);
+  assert.equal(appBadge(null, 'deploy-bot', { where: 'dm' }), null, 'no sidecar: no label');
+
+  const card = profileCard({ view, nick: 'deploy-bot', isSelf: false, presence: 'offline', now: T0, onMessage: () => {}, onEdit: () => {}, onStatus: () => {} });
+  assert.equal(card.byTestid('app-badge')[0].dataset.where, 'card');
+  assert.equal(card.byTestid('profile-card-account')[0].textContent, '@deploy-bot');
+  assert.equal(card.byTestid('profile-card-app-note')[0].textContent, 'Posts from an outside tool. Replies are not sent back.');
+  const bobCard = profileCard({ view, nick: 'bob', isSelf: false, presence: 'online', now: T0, onMessage: () => {}, onEdit: () => {}, onStatus: () => {} });
+  assert.equal(bobCard.byTestid('app-badge').length, 0);
+  assert.equal(bobCard.byTestid('profile-card-app-note').length, 0);
+  assert.equal(bobCard.byTestid('profile-card-name')[0].textContent, 'Robert', 'no trailing label text');
+});
+
+test('App label: an older sidecar without the field shows none', async () => {
+  // The same bot account, from a sidecar that predates integrations.
+  const view = await store([{ account: 'deploy-bot', display_name: 'Deploys' }]);
+  const opts = { selfNick: 'alice', actions: {}, profiles: { view, now: T0, open: () => {} } };
+  const el = messageNode(msg({ author: 'deploy-bot', account: 'deploy-bot' }), true, opts);
+  assert.equal(el.byTestid('app-badge').length, 0);
+  assert.equal(view.isApp('deploy-bot'), false);
+  const card = profileCard({ view, nick: 'deploy-bot', isSelf: false, presence: 'offline', now: T0, onMessage: () => {}, onEdit: () => {}, onStatus: () => {} });
+  assert.equal(card.byTestid('profile-card-app-note').length, 0);
+  // A view object without isApp (a stub) is treated the same way.
+  assert.equal(appBadge({ get: () => null }, 'deploy-bot', { where: 'member' }), null);
 });

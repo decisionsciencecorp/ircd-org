@@ -6,7 +6,9 @@
 //! do-not-disturb preferences, and the threads index, unread feed, and
 //! read-all markers, custom sidebar sections, forwarded-message
 //! quotes resolved per caller, channel descriptions with archived
-//! (read-only) channels, and user profiles with avatars and custom status.
+//! (read-only) channels, and user profiles with avatars and custom status,
+//! and incoming webhooks posted by a bot account through the same fake IRC
+//! server as scheduled send.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -15,11 +17,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use toight_sidecar::push::{b64url, b64url_decode, decrypt, now_ms};
-use toight_sidecar::{clock, start, Config};
 use ring::agreement::{EphemeralPrivateKey, ECDH_P256};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
+use toight_sidecar::push::{b64url, b64url_decode, decrypt, now_ms};
+use toight_sidecar::{clock, start, Config};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -770,7 +772,15 @@ async fn custom_emoji_over_http_survive_restart() {
     big.resize(256 * 1024 + 1, 0);
     let (s, _) = post_emoji(addr, &bob, "big", &big).await;
     assert_eq!(s, 413);
-    let r = request(addr, "POST", "/v1/emoji", Some(&bob), Some("image/png"), PNG).await;
+    let r = request(
+        addr,
+        "POST",
+        "/v1/emoji",
+        Some(&bob),
+        Some("image/png"),
+        PNG,
+    )
+    .await;
     assert_eq!(r.status, 415);
 
     let stored: Vec<_> = std::fs::read_dir(&emoji_dir)
@@ -797,13 +807,24 @@ async fn custom_emoji_over_http_survive_restart() {
     let img = request(addr, "GET", "/v1/emoji/shipit/image", Some(&bob), None, b"").await;
     assert_eq!(img.status, 200);
     assert_eq!(img.body, PNG);
-    assert_eq!(img.header("x-content-type-options").as_deref(), Some("nosniff"));
+    assert_eq!(
+        img.header("x-content-type-options").as_deref(),
+        Some("nosniff")
+    );
     assert_eq!(img.header("content-type").as_deref(), Some("image/png"));
     let anon = request(addr, "GET", "/v1/emoji/shipit/image", None, None, b"").await;
     assert_eq!(anon.status, 401);
 
-    assert_eq!(send(addr, "DELETE", "/v1/emoji/shipit", &bob, None).await.0, 403);
-    assert_eq!(send(addr, "DELETE", "/v1/emoji/shipit", &alice, None).await.0, 204);
+    assert_eq!(
+        send(addr, "DELETE", "/v1/emoji/shipit", &bob, None).await.0,
+        403
+    );
+    assert_eq!(
+        send(addr, "DELETE", "/v1/emoji/shipit", &alice, None)
+            .await
+            .0,
+        204
+    );
     assert_eq!(get(addr, "/v1/emoji/shipit/image", &bob).await.0, 404);
     assert_eq!(std::fs::read_dir(&emoji_dir).unwrap().count(), 0);
 
@@ -853,7 +874,10 @@ async fn drafts_and_sent_over_http_survive_restart() {
     let alice = login(addr, "alice").await;
     let bob = login(addr, "bob").await;
     let carol = login(addr, "carol").await;
-    eventually(addr, "/v1/sent", &carol, |b| b["sent"].as_array().map(Vec::len) == Some(1)).await;
+    eventually(addr, "/v1/sent", &carol, |b| {
+        b["sent"].as_array().map(Vec::len) == Some(1)
+    })
+    .await;
 
     let (s, d) = send(
         addr,
@@ -884,7 +908,18 @@ async fn drafts_and_sent_over_http_survive_restart() {
     )
     .await;
     assert_eq!(s, 200);
-    assert_eq!(send(addr, "PUT", "/v1/drafts", &carol, Some(json!({"text": "x"}))).await.0, 400);
+    assert_eq!(
+        send(
+            addr,
+            "PUT",
+            "/v1/drafts",
+            &carol,
+            Some(json!({"text": "x"}))
+        )
+        .await
+        .0,
+        400
+    );
     assert_eq!(get(addr, "/v1/drafts", "not-a-token").await.0, 401);
 
     running.stop().await.unwrap();
@@ -914,7 +949,15 @@ async fn drafts_and_sent_over_http_survive_restart() {
 
     // Empty text deletes; bob's DELETE never touches alice's draft.
     assert_eq!(
-        send(addr, "DELETE", "/v1/drafts?conv=%40alice&reply_to=d1", &bob, None).await.0,
+        send(
+            addr,
+            "DELETE",
+            "/v1/drafts?conv=%40alice&reply_to=d1",
+            &bob,
+            None
+        )
+        .await
+        .0,
         204
     );
     let (s, _) = send(
@@ -930,7 +973,15 @@ async fn drafts_and_sent_over_http_survive_restart() {
     assert_eq!(drafts["drafts"].as_array().unwrap().len(), 1);
     assert_eq!(drafts["drafts"][0]["reply_to"], "d1");
     assert_eq!(
-        send(addr, "DELETE", "/v1/drafts?conv=%40bob&reply_to=d1", &alice, None).await.0,
+        send(
+            addr,
+            "DELETE",
+            "/v1/drafts?conv=%40bob&reply_to=d1",
+            &alice,
+            None
+        )
+        .await
+        .0,
         204
     );
     let (_, drafts) = get(addr, "/v1/drafts", &alice).await;
@@ -945,7 +996,10 @@ async fn drafts_and_sent_over_http_survive_restart() {
     assert_eq!(msgids(&sent["sent"]), ["d2"]);
     let (_, sent) = get(addr, "/v1/sent", &bob).await;
     assert_eq!(msgids(&sent["sent"]), ["c2"]);
-    append(&log, &[record("p1", "PART", "alice", "#lab", "", json!({}))]);
+    append(
+        &log,
+        &[record("p1", "PART", "alice", "#lab", "", json!({}))],
+    );
     eventually(addr, "/v1/sent", &alice, |b| {
         b["sent"].as_array().map(Vec::len) == Some(1)
     })
@@ -1057,9 +1111,15 @@ async fn group_dms_over_http_survive_restart() {
     .await;
     assert_eq!(s, 400);
     assert_eq!(
-        send(addr, "PATCH", &path, &carol, Some(json!({"display_name": "mine"})))
-            .await
-            .0,
+        send(
+            addr,
+            "PATCH",
+            &path,
+            &carol,
+            Some(json!({"display_name": "mine"}))
+        )
+        .await
+        .0,
         404
     );
 
@@ -1070,15 +1130,19 @@ async fn group_dms_over_http_survive_restart() {
     let bob = login(addr, "bob").await;
     let (_, b) = get(addr, &path, &alice).await;
     assert_eq!(b["display_name"], "Launch crew", "kept across a restart");
-    let (s, b) = send(addr, "PATCH", &path, &alice, Some(json!({"display_name": ""}))).await;
+    let (s, b) = send(
+        addr,
+        "PATCH",
+        &path,
+        &alice,
+        Some(json!({"display_name": ""})),
+    )
+    .await;
     assert_eq!(s, 200);
     assert_eq!(b["display_name"], Value::Null);
 
     // PART revokes.
-    append(
-        &log,
-        &[record("gp1", "PART", "bob", &conv, "", json!({}))],
-    );
+    append(&log, &[record("gp1", "PART", "bob", &conv, "", json!({}))]);
     for _ in 0..250 {
         if get(addr, &path, &bob).await.0 == 404 {
             break;
@@ -1344,17 +1408,23 @@ async fn web_push_for_dms_and_mentions() {
     assert_eq!(dm["conv"], "@bob");
     assert_eq!(dm["from"], "bob");
     assert_eq!(dm["msgid"], "pd1");
-    assert!(dm.get("body").is_none(), "no message text without push_preview");
+    assert!(
+        dm.get("body").is_none(),
+        "no message text without push_preview"
+    );
 
     // The laptop's key pair is spent (the test decrypts once per key), so
     // alice swaps it for her phone.
-    let laptop_path = format!(
-        "/v1/push/subscribe/{}",
-        laptop_sub["id"].as_str().unwrap()
-    );
+    let laptop_path = format!("/v1/push/subscribe/{}", laptop_sub["id"].as_str().unwrap());
     assert_eq!(send(addr, "DELETE", &laptop_path, &bob, None).await.0, 404);
-    assert_eq!(send(addr, "DELETE", &laptop_path, &alice, None).await.0, 204);
-    assert_eq!(send(addr, "DELETE", &laptop_path, &alice, None).await.0, 404);
+    assert_eq!(
+        send(addr, "DELETE", &laptop_path, &alice, None).await.0,
+        204
+    );
+    assert_eq!(
+        send(addr, "DELETE", &laptop_path, &alice, None).await.0,
+        404
+    );
     let (phone, phone_key, phone_auth) = browser_keys();
     let (status, _) = send(
         addr,
@@ -1375,7 +1445,14 @@ async fn web_push_for_dms_and_mentions() {
     append(
         &log,
         &[
-            fresh(record("pm0", "PRIVMSG", "bob", "#lab", "nothing to see", json!({}))),
+            fresh(record(
+                "pm0",
+                "PRIVMSG",
+                "bob",
+                "#lab",
+                "nothing to see",
+                json!({}),
+            )),
             fresh(record(
                 "pm1",
                 "PRIVMSG",
@@ -1398,7 +1475,12 @@ async fn web_push_for_dms_and_mentions() {
     // Exactly three pushes: the DM to the laptop and the forgotten browser,
     // and the mention to the phone.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let paths: Vec<String> = inbox.lock().unwrap().iter().map(|p| p.path.clone()).collect();
+    let paths: Vec<String> = inbox
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| p.path.clone())
+        .collect();
     assert_eq!(paths.len(), 3, "{paths:?}");
     assert!(paths.contains(&"/gone/old".to_string()));
 
@@ -1433,7 +1515,12 @@ async fn browser_sub(
 
 /// How many pushes went to `path` so far.
 fn pushes_to(inbox: &Inbox, path: &str) -> usize {
-    inbox.lock().unwrap().iter().filter(|p| p.path == path).count()
+    inbox
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.path == path)
+        .count()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1466,8 +1553,22 @@ async fn alert_rules_for_group_dms_threads_and_keywords() {
     let gdm_path = "/v1/notify-levels/%23gdm-0000000000e2";
     let mut joins = Vec::new();
     for who in ["alice", "bob", "carol"] {
-        joins.push(record(&format!("jl-{who}"), "JOIN", who, "#lab", "", json!({})));
-        joins.push(record(&format!("jg-{who}"), "JOIN", who, gdm, "", json!({})));
+        joins.push(record(
+            &format!("jl-{who}"),
+            "JOIN",
+            who,
+            "#lab",
+            "",
+            json!({}),
+        ));
+        joins.push(record(
+            &format!("jg-{who}"),
+            "JOIN",
+            who,
+            gdm,
+            "",
+            json!({}),
+        ));
     }
     append(&log, &joins);
 
@@ -1482,7 +1583,11 @@ async fn alert_rules_for_group_dms_threads_and_keywords() {
     .await;
     assert_eq!(s, 200, "{p}");
     assert_eq!(
-        (p["notify_level"].as_str(), p["notify_threads"].as_bool(), p["keywords"].clone()),
+        (
+            p["notify_level"].as_str(),
+            p["notify_threads"].as_bool(),
+            p["keywords"].clone()
+        ),
         (Some("mentions"), Some(true), json!(["Release Train"]))
     );
 
@@ -1501,7 +1606,10 @@ async fn alert_rules_for_group_dms_threads_and_keywords() {
         let got = inbox.lock().unwrap();
         open_push(&got[at], &vapid_key, push_addr, b1, &b1_auth)
     };
-    assert_eq!((p["kind"].as_str(), p["conv"].as_str()), (Some("message"), Some(gdm)));
+    assert_eq!(
+        (p["kind"].as_str(), p["conv"].as_str()),
+        (Some("message"), Some(gdm))
+    );
     assert_eq!(p["msgid"], "g1");
     assert!(p.get("root").is_none());
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1524,7 +1632,14 @@ async fn alert_rules_for_group_dms_threads_and_keywords() {
                 "release train first",
                 json!({"+draft/reply": "t1"}),
             )),
-            fresh(record("k1", "PRIVMSG", "carol", "#lab", "The release  train is late", json!({}))),
+            fresh(record(
+                "k1",
+                "PRIVMSG",
+                "carol",
+                "#lab",
+                "The release  train is late",
+                json!({}),
+            )),
         ],
     );
     let at = pushed_to(&inbox, "/ok/b2").await;
@@ -1532,14 +1647,24 @@ async fn alert_rules_for_group_dms_threads_and_keywords() {
         let got = inbox.lock().unwrap();
         open_push(&got[at], &vapid_key, push_addr, b2, &b2_auth)
     };
-    assert_eq!((p["kind"].as_str(), p["msgid"].as_str()), (Some("mention"), Some("k1")));
+    assert_eq!(
+        (p["kind"].as_str(), p["msgid"].as_str()),
+        (Some("mention"), Some("k1"))
+    );
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(pushes_to(&inbox, "/ok/b2"), 1, "t1a stayed quiet");
     let (_, feed) = get(addr, "/v1/activity", &alice).await;
     let top = &feed["items"][0];
-    assert_eq!((top["kind"].as_str(), top["msgid"].as_str()), (Some("keyword"), Some("k1")));
+    assert_eq!(
+        (top["kind"].as_str(), top["msgid"].as_str()),
+        (Some("keyword"), Some("k1"))
+    );
     let (_, u) = get(addr, "/v1/unread", &alice).await;
-    assert_eq!(conv(&u, "#lab")["mentions"], 1, "keywords count as mentions");
+    assert_eq!(
+        conv(&u, "#lab")["mentions"],
+        1,
+        "keywords count as mentions"
+    );
     let path = format!("/v1/push/subscribe/{b2_id}");
     assert_eq!(send(addr, "DELETE", &path, &alice, None).await.0, 204);
 
@@ -1549,13 +1674,23 @@ async fn alert_rules_for_group_dms_threads_and_keywords() {
     assert_eq!(t["following"], false);
     let (s, t) = send(addr, "PUT", "/v1/threads/t1/follow", &alice, None).await;
     assert_eq!(s, 200, "{t}");
-    assert_eq!((t["following"].as_bool(), t["unread_count"].as_i64()), (Some(true), Some(0)));
+    assert_eq!(
+        (t["following"].as_bool(), t["unread_count"].as_i64()),
+        (Some(true), Some(0))
+    );
     let (_, f) = get(addr, "/v1/threads/following", &alice).await;
     assert!(f["roots"].as_array().unwrap().contains(&json!("t1")), "{f}");
     let (b3, b3_auth, _) = browser_sub(addr, &alice, push_addr, "b3").await;
     append(
         &log,
-        &[fresh(record("t1b", "PRIVMSG", "bob", "#lab", "step two", json!({"+draft/reply": "t1"})))],
+        &[fresh(record(
+            "t1b",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "step two",
+            json!({"+draft/reply": "t1"}),
+        ))],
     );
     let at = pushed_to(&inbox, "/ok/b3").await;
     let p = {
@@ -1571,13 +1706,27 @@ async fn alert_rules_for_group_dms_threads_and_keywords() {
     //    nor a group DM message alerts any more.
     let (s, t) = send(addr, "DELETE", "/v1/threads/t1/follow", &alice, None).await;
     assert_eq!((s, t["following"].as_bool()), (200, Some(false)));
-    let (s, l) = send(addr, "PUT", gdm_path, &alice, Some(json!({"level": "mentions"}))).await;
+    let (s, l) = send(
+        addr,
+        "PUT",
+        gdm_path,
+        &alice,
+        Some(json!({"level": "mentions"})),
+    )
+    .await;
     assert_eq!(s, 200, "{l}");
     assert_eq!(l, json!({"conv": gdm, "level": "mentions"}));
     append(
         &log,
         &[
-            fresh(record("t1c", "PRIVMSG", "bob", "#lab", "step three", json!({"+draft/reply": "t1"}))),
+            fresh(record(
+                "t1c",
+                "PRIVMSG",
+                "bob",
+                "#lab",
+                "step three",
+                json!({"+draft/reply": "t1"}),
+            )),
             fresh(record("g2", "PRIVMSG", "bob", gdm, "coffee?", json!({}))),
         ],
     );
@@ -1585,9 +1734,12 @@ async fn alert_rules_for_group_dms_threads_and_keywords() {
         b["replies"].as_array().is_some_and(|r| r.len() == 3)
     })
     .await;
-    eventually(addr, &format!("/v1/messages?conv={}", enc(gdm)), &bob, |b| {
-        b.to_string().contains("coffee?")
-    })
+    eventually(
+        addr,
+        &format!("/v1/messages?conv={}", enc(gdm)),
+        &bob,
+        |b| b.to_string().contains("coffee?"),
+    )
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
@@ -1653,9 +1805,9 @@ async fn fake_irc_server(log: std::path::PathBuf) -> (u16, IrcLog) {
             let mut nick = String::from("*");
             while let Ok(Some(line)) = r.next_line().await {
                 seen.lines.lock().unwrap().push(line.clone());
-                let body = line.strip_prefix('@').map_or(line.as_str(), |l| {
-                    l.split_once(' ').map_or("", |x| x.1)
-                });
+                let body = line
+                    .strip_prefix('@')
+                    .map_or(line.as_str(), |l| l.split_once(' ').map_or("", |x| x.1));
                 let (cmd, rest) = body.split_once(' ').unwrap_or((body, ""));
                 let replies: Vec<String> = match cmd {
                     "CAP" if rest.starts_with("LS") => {
@@ -1673,7 +1825,9 @@ async fn fake_irc_server(log: std::path::PathBuf) -> (u16, IrcLog) {
                         vec![]
                     }
                     "AUTHENTICATE" if rest == "PLAIN" => vec!["AUTHENTICATE +".into()],
-                    "AUTHENTICATE" => vec![format!(":srv 903 {nick} :SASL authentication successful")],
+                    "AUTHENTICATE" => {
+                        vec![format!(":srv 903 {nick} :SASL authentication successful")]
+                    }
                     "PING" => vec![format!(":srv PONG srv {rest}")],
                     "JOIN" => vec![format!(":{nick}!{nick}@dsc.local JOIN {rest}")],
                     "PRIVMSG" => {
@@ -1681,7 +1835,14 @@ async fn fake_irc_server(log: std::path::PathBuf) -> (u16, IrcLog) {
                         msg_seq += 1;
                         append(
                             &log,
-                            &[record(&format!("sch{msg_seq}"), "PRIVMSG", &nick, target, text, json!({}))],
+                            &[record(
+                                &format!("sch{msg_seq}"),
+                                "PRIVMSG",
+                                &nick,
+                                target,
+                                text,
+                                json!({}),
+                            )],
                         );
                         vec![]
                     }
@@ -1689,7 +1850,10 @@ async fn fake_irc_server(log: std::path::PathBuf) -> (u16, IrcLog) {
                     _ => vec![],
                 };
                 for reply in replies {
-                    if w.write_all(format!("{reply}\r\n").as_bytes()).await.is_err() {
+                    if w.write_all(format!("{reply}\r\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -1763,7 +1927,10 @@ async fn scheduled_send_over_http_and_irc() {
     let addr = running.addr();
     let alice = login(addr, "alice").await;
     let bob = login(addr, "bob").await;
-    eventually(addr, "/v1/sent", &bob, |b| b["sent"].as_array().map(Vec::len) == Some(1)).await;
+    eventually(addr, "/v1/sent", &bob, |b| {
+        b["sent"].as_array().map(Vec::len) == Some(1)
+    })
+    .await;
 
     let in_an_hour = clock::format_ts(now_ms() + 3_600_000);
     let (s, row) = send(
@@ -1782,13 +1949,30 @@ async fn scheduled_send_over_http_and_irc() {
     let (_, b) = get(addr, "/v1/scheduled", &bob).await;
     assert!(b["scheduled"].as_array().unwrap().is_empty());
     let path = format!("/v1/scheduled/{id}");
-    assert_eq!(send(addr, "PATCH", &path, &bob, Some(json!({"send_now": true}))).await.0, 404);
-    assert_eq!(send(addr, "PATCH", &path, &bob, Some(json!({"text": "bob"}))).await.0, 404);
+    assert_eq!(
+        send(addr, "PATCH", &path, &bob, Some(json!({"send_now": true})))
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        send(addr, "PATCH", &path, &bob, Some(json!({"text": "bob"})))
+            .await
+            .0,
+        404
+    );
     assert_eq!(send(addr, "DELETE", &path, &bob, None).await.0, 404);
     assert_eq!(irc.conns(), 0, "nothing is due");
 
     // Send now: the worker signs in with a ticket and posts the reply.
-    let (s, b) = send(addr, "PATCH", &path, &alice, Some(json!({"send_now": true}))).await;
+    let (s, b) = send(
+        addr,
+        "PATCH",
+        &path,
+        &alice,
+        Some(json!({"send_now": true})),
+    )
+    .await;
     assert_eq!(s, 200, "{b}");
     let sent = eventually(addr, "/v1/scheduled", &alice, |b| {
         b["scheduled"][0]["status"] == "sent"
@@ -1806,7 +1990,10 @@ async fn scheduled_send_over_http_and_irc() {
         .find_map(|l| l.strip_prefix("AUTHENTICATE ").filter(|p| *p != "PLAIN"))
         .unwrap();
     let plain = String::from_utf8(b64_decode(payload)).unwrap();
-    assert!(plain.starts_with("\0alice\0dsc-t1.alice."), "a ticket, not a password");
+    assert!(
+        plain.starts_with("\0alice\0dsc-t1.alice."),
+        "a ticket, not a password"
+    );
     assert!(!plain.contains("alice-pass"));
     // The daemon logged it, so it shows up in alice's sent list.
     eventually(addr, "/v1/sent", &alice, |b| {
@@ -1826,7 +2013,14 @@ async fn scheduled_send_over_http_and_irc() {
     .await;
     assert_eq!(s, 201, "{row}");
     let cancel_id = row["id"].as_i64().unwrap();
-    let (s, b) = send(addr, "DELETE", &format!("/v1/scheduled/{cancel_id}"), &alice, None).await;
+    let (s, b) = send(
+        addr,
+        "DELETE",
+        &format!("/v1/scheduled/{cancel_id}"),
+        &alice,
+        None,
+    )
+    .await;
     assert_eq!((s, b["status"].as_str()), (200, Some("canceled")));
     let (s, _) = send(
         addr,
@@ -1846,7 +2040,10 @@ async fn scheduled_send_over_http_and_irc() {
     let addr = running.addr();
     let alice = login(addr, "alice").await;
     assert_eq!(scheduled_row(addr, &alice, id).await["status"], "sent");
-    assert_eq!(scheduled_row(addr, &alice, cancel_id).await["status"], "canceled");
+    assert_eq!(
+        scheduled_row(addr, &alice, cancel_id).await["status"],
+        "canceled"
+    );
     running.stop().await.unwrap();
 }
 
@@ -1897,11 +2094,32 @@ async fn broadcast_mentions_and_user_groups() {
     assert_eq!(b["groups"][0]["handle"], "oncall");
     assert_eq!(b["groups"][0]["source"], "config");
     let body = json!({"members": ["bob", "carol"]});
-    let (s, _) = send(addr, "PUT", "/v1/groups/reviewers", &bob, Some(body.clone())).await;
+    let (s, _) = send(
+        addr,
+        "PUT",
+        "/v1/groups/reviewers",
+        &bob,
+        Some(body.clone()),
+    )
+    .await;
     assert_eq!(s, 403);
-    let (s, g) = send(addr, "PUT", "/v1/groups/reviewers", &alice, Some(body.clone())).await;
+    let (s, g) = send(
+        addr,
+        "PUT",
+        "/v1/groups/reviewers",
+        &alice,
+        Some(body.clone()),
+    )
+    .await;
     assert_eq!(s, 201, "{g}");
-    let (s, _) = send(addr, "PUT", "/v1/groups/channel", &alice, Some(body.clone())).await;
+    let (s, _) = send(
+        addr,
+        "PUT",
+        "/v1/groups/channel",
+        &alice,
+        Some(body.clone()),
+    )
+    .await;
     assert_eq!(s, 400, "reserved broadcast word");
     let (s, _) = send(addr, "DELETE", "/v1/groups/oncall", &alice, None).await;
     assert_eq!(s, 409, "config group");
@@ -1915,11 +2133,39 @@ async fn broadcast_mentions_and_user_groups() {
             record("j1", "JOIN", "alice", "#lab", "", json!({})),
             record("j2", "JOIN", "bob", "#lab", "", json!({})),
             record("j3", "JOIN", "carol", "#side", "", json!({})),
-            record("b1", "PRIVMSG", "alice", "#lab", "@channel build is red", json!({})),
+            record(
+                "b1",
+                "PRIVMSG",
+                "alice",
+                "#lab",
+                "@channel build is red",
+                json!({}),
+            ),
             record("b2", "PRIVMSG", "alice", "#lab", "@here standup", json!({})),
-            record("b3", "PRIVMSG", "alice", "#lab", "@reviewers please look", json!({})),
-            record("b4", "PRIVMSG", "alice", "#lab", "mail ops@channel.example", json!({})),
-            record("b5", "NOTICE", "alice", "#lab", "@everyone notice", json!({})),
+            record(
+                "b3",
+                "PRIVMSG",
+                "alice",
+                "#lab",
+                "@reviewers please look",
+                json!({}),
+            ),
+            record(
+                "b4",
+                "PRIVMSG",
+                "alice",
+                "#lab",
+                "mail ops@channel.example",
+                json!({}),
+            ),
+            record(
+                "b5",
+                "NOTICE",
+                "alice",
+                "#lab",
+                "@everyone notice",
+                json!({}),
+            ),
             // Last line: once bob sees it, everything above was ingested.
             record("b6", "PRIVMSG", "alice", "#lab", "thanks @bob", json!({})),
         ],
@@ -1984,7 +2230,9 @@ async fn mutes_and_dnd_over_http_survive_restart() {
     let alice = login(addr, "alice").await;
     let bob = login(addr, "bob").await;
     eventually(addr, "/v1/unread", &alice, |b| {
-        b["conversations"].as_array().is_some_and(|c| c.iter().any(|r| r["conv"] == "#lab" && r["unread"] == 1))
+        b["conversations"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|r| r["conv"] == "#lab" && r["unread"] == 1))
     })
     .await;
 
@@ -2002,7 +2250,10 @@ async fn mutes_and_dnd_over_http_survive_restart() {
     let (_, mutes) = get(addr, "/v1/mutes", &bob).await;
     assert_eq!(mutes, json!({"mutes": []}));
     // bob cannot unmute alice's channel.
-    assert_eq!(send(addr, "DELETE", "/v1/mutes/%23lab", &bob, None).await.0, 204);
+    assert_eq!(
+        send(addr, "DELETE", "/v1/mutes/%23lab", &bob, None).await.0,
+        204
+    );
     let (_, mutes) = get(addr, "/v1/mutes", &alice).await;
     assert_eq!(mutes["mutes"].as_array().unwrap().len(), 1);
 
@@ -2022,7 +2273,11 @@ async fn mutes_and_dnd_over_http_survive_restart() {
     assert_eq!(people["dnd_active"], true);
     let (_, people) = get(addr, "/v1/people", &bob).await;
     assert_eq!(people["dnd_active"], false);
-    assert_eq!(people["paused"], json!(["alice"]), "others see who is paused");
+    assert_eq!(
+        people["paused"],
+        json!(["alice"]),
+        "others see who is paused"
+    );
 
     running.stop().await.unwrap();
 
@@ -2038,7 +2293,12 @@ async fn mutes_and_dnd_over_http_survive_restart() {
     assert_eq!(p["dnd_active"], true);
 
     // Unmute and resume.
-    assert_eq!(send(addr, "DELETE", "/v1/mutes/%23lab", &alice, None).await.0, 204);
+    assert_eq!(
+        send(addr, "DELETE", "/v1/mutes/%23lab", &alice, None)
+            .await
+            .0,
+        204
+    );
     let (_, u) = get(addr, "/v1/unread", &alice).await;
     assert_eq!(conv(&u, "#lab")["muted"], false);
     let (_, p) = send(
@@ -2081,7 +2341,14 @@ async fn thread_markers_and_read_all_survive_restart() {
     ))
     .unwrap();
     let reply = |id: &str, text: &str| {
-        record(id, "PRIVMSG", "bob", "#lab", text, json!({"+draft/reply": "r1"}))
+        record(
+            id,
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            text,
+            json!({"+draft/reply": "r1"}),
+        )
     };
     append(
         &log,
@@ -2105,7 +2372,11 @@ async fn thread_markers_and_read_all_survive_restart() {
     .await;
     assert_eq!(conv(&feed, "@bob")["messages"][0]["msgid"], "d1");
     assert_eq!(conv(&feed, "#lab")["messages"][0]["msgid"], "c1");
-    assert_eq!(conv(&feed, "#lab")["unread"], 1, "replies are not conversation unreads");
+    assert_eq!(
+        conv(&feed, "#lab")["unread"],
+        1,
+        "replies are not conversation unreads"
+    );
     let (s, t) = get(addr, "/v1/threads", &alice).await;
     assert_eq!(s, 200, "{t}");
     let r1 = thread_row(&t, "r1");
@@ -2121,7 +2392,10 @@ async fn thread_markers_and_read_all_survive_restart() {
 
     // A new reply, then the per-thread read route.
     append(&log, &[reply("a3", "third")]);
-    eventually(addr, "/v1/threads", &alice, |b| thread_row(b, "r1")["unread_count"] == 1).await;
+    eventually(addr, "/v1/threads", &alice, |b| {
+        thread_row(b, "r1")["unread_count"] == 1
+    })
+    .await;
     let (s, b) = send(addr, "POST", "/v1/threads/r1/read", &alice, None).await;
     assert_eq!(s, 200, "{b}");
     assert_eq!(b["unread_count"], 0);
@@ -2129,8 +2403,18 @@ async fn thread_markers_and_read_all_survive_restart() {
     // carol cannot mark a thread in a channel she is not in; nobody can mark
     // an unknown root.
     let carol = login(addr, "carol").await;
-    assert_eq!(send(addr, "POST", "/v1/threads/r1/read", &carol, None).await.0, 404);
-    assert_eq!(send(addr, "POST", "/v1/threads/nope/read", &alice, None).await.0, 404);
+    assert_eq!(
+        send(addr, "POST", "/v1/threads/r1/read", &carol, None)
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        send(addr, "POST", "/v1/threads/nope/read", &alice, None)
+            .await
+            .0,
+        404
+    );
 
     running.stop().await.unwrap();
 
@@ -2143,7 +2427,10 @@ async fn thread_markers_and_read_all_survive_restart() {
     assert_eq!(r1["unread_count"], 0, "thread marker kept: {t}");
     assert_eq!(r1["last_read"], "a3");
     let (_, feed) = get(addr, "/v1/unreads/feed", &alice).await;
-    assert_eq!(feed, json!({"conversations": [], "unread": 0, "mentions": 0}));
+    assert_eq!(
+        feed,
+        json!({"conversations": [], "unread": 0, "mentions": 0})
+    );
     let (_, u) = get(addr, "/v1/unread", &alice).await;
     assert_eq!(conv(&u, "#lab")["unread"], 0);
     assert_eq!(conv(&u, "@bob")["unread"], 0);
@@ -2162,7 +2449,10 @@ async fn thread_markers_and_read_all_survive_restart() {
     .await;
     assert_eq!(conv(&feed, "#lab")["messages"].as_array().unwrap().len(), 1);
     assert_eq!(conv(&feed, "#lab")["messages"][0]["msgid"], "c2");
-    let t = eventually(addr, "/v1/threads", &alice, |b| thread_row(b, "r1")["unread_count"] == 1).await;
+    let t = eventually(addr, "/v1/threads", &alice, |b| {
+        thread_row(b, "r1")["unread_count"] == 1
+    })
+    .await;
     assert_eq!(thread_row(&t, "r1")["last_read"], "a3");
     assert_eq!(thread_row(&t, "r1")["reply_count"], 4);
     running.stop().await.unwrap();
@@ -2175,7 +2465,10 @@ async fn sidebar_sections_survive_restart_and_stay_per_account() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("ircd-data").join("events.ndjson");
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();
-    append(&log, &[record("j1", "JOIN", "bob", "#secret", "", json!({}))]);
+    append(
+        &log,
+        &[record("j1", "JOIN", "bob", "#secret", "", json!({}))],
+    );
     let accounts = dir.path().join("accounts.toml");
     std::fs::write(&accounts, ACCOUNTS).unwrap();
     let db = dir.path().join("history").join("h.sqlite3");
@@ -2214,7 +2507,16 @@ async fn sidebar_sections_survive_restart_and_stay_per_account() {
     assert_eq!(b, want);
     // bob has his own (empty) list; alice's label grants her nothing.
     assert_eq!(get(addr, uri, &bob).await, (200, json!({"sections": []})));
-    assert_eq!(get(addr, &format!("/v1/messages?conv={}", enc("#secret")), &alice).await.0, 404);
+    assert_eq!(
+        get(
+            addr,
+            &format!("/v1/messages?conv={}", enc("#secret")),
+            &alice
+        )
+        .await
+        .0,
+        404
+    );
     // A conversation in two sections is refused and changes nothing.
     let (s, _) = send(
         addr,
@@ -2228,7 +2530,14 @@ async fn sidebar_sections_survive_restart_and_stay_per_account() {
     )
     .await;
     assert_eq!(s, 400);
-    let (s, _) = send(addr, "PUT", uri, &bob, Some(json!({"sections": [{"id": "x", "name": "Bob's", "convs": ["@alice"]}]}))).await;
+    let (s, _) = send(
+        addr,
+        "PUT",
+        uri,
+        &bob,
+        Some(json!({"sections": [{"id": "x", "name": "Bob's", "convs": ["@alice"]}]})),
+    )
+    .await;
     assert_eq!(s, 200);
     running.stop().await.unwrap();
 
@@ -2239,9 +2548,15 @@ async fn sidebar_sections_survive_restart_and_stay_per_account() {
     let bob = login(addr, "bob").await;
     assert_eq!(get(addr, uri, &alice).await, (200, want));
     let (_, b) = get(addr, uri, &bob).await;
-    assert_eq!(b, json!({"sections": [{"id": "x", "name": "Bob's", "collapsed": false, "convs": ["@alice"]}]}));
+    assert_eq!(
+        b,
+        json!({"sections": [{"id": "x", "name": "Bob's", "collapsed": false, "convs": ["@alice"]}]})
+    );
     // Clearing is a PUT of the empty list.
-    assert_eq!(send(addr, "PUT", uri, &alice, Some(json!({"sections": []}))).await, (200, json!({"sections": []})));
+    assert_eq!(
+        send(addr, "PUT", uri, &alice, Some(json!({"sections": []}))).await,
+        (200, json!({"sections": []}))
+    );
     running.stop().await.unwrap();
 }
 
@@ -2254,7 +2569,14 @@ async fn forwarded_quotes_never_leak_private_text() {
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();
     let gdm = "#gdm-00000000000b";
     let fwd = |id: &str, who: &str, target: &str, source: &str| {
-        record(id, "PRIVMSG", who, target, "Forwarded a message", json!({"+dsc/quote": source}))
+        record(
+            id,
+            "PRIVMSG",
+            who,
+            target,
+            "Forwarded a message",
+            json!({"+dsc/quote": source}),
+        )
     };
     append(
         &log,
@@ -2267,7 +2589,14 @@ async fn forwarded_quotes_never_leak_private_text() {
             record("j6", "JOIN", "bob", gdm, "", json!({})),
             record("j7", "JOIN", "carol", gdm, "", json!({})),
             record("s1", "PRIVMSG", "bob", "carol", "zebra-dm-text", json!({})),
-            record("s2", "PRIVMSG", "bob", "#vault", "zebra-vault-text", json!({})),
+            record(
+                "s2",
+                "PRIVMSG",
+                "bob",
+                "#vault",
+                "zebra-vault-text",
+                json!({}),
+            ),
             record("s3", "PRIVMSG", "carol", gdm, "zebra-gdm-text", json!({})),
             record("s4", "PRIVMSG", "alice", "#lab", "open text", json!({})),
             fwd("f1", "bob", "#lab", "s1"),
@@ -2309,8 +2638,17 @@ async fn forwarded_quotes_never_leak_private_text() {
     };
     // alice: third-party DM, private channel, group DM, unknown id all look
     // the same; the public source resolves.
-    for (f, s) in [("f1", "s1"), ("f2", "s2"), ("f3", "s3"), ("f4", "nope-unknown")] {
-        assert_eq!(row(&b, f)["quoted"], json!({"msgid": s, "unavailable": true}), "{f}");
+    for (f, s) in [
+        ("f1", "s1"),
+        ("f2", "s2"),
+        ("f3", "s3"),
+        ("f4", "nope-unknown"),
+    ] {
+        assert_eq!(
+            row(&b, f)["quoted"],
+            json!({"msgid": s, "unavailable": true}),
+            "{f}"
+        );
     }
     assert_eq!(row(&b, "f5")["quoted"]["text"], "open text");
     assert_eq!(row(&b, "f5")["quoted"]["conv"], "#lab");
@@ -2341,14 +2679,30 @@ async fn forwarded_quotes_never_leak_private_text() {
     assert_eq!(row(&b, "f1")["quoted"]["text"], "zebra-dm-text");
     assert_eq!(row(&b, "f1")["quoted"]["conv"], "@bob");
     assert_eq!(row(&b, "f3")["quoted"]["text"], "zebra-gdm-text");
-    assert_eq!(row(&b, "f2")["quoted"], json!({"msgid": "s2", "unavailable": true}));
+    assert_eq!(
+        row(&b, "f2")["quoted"],
+        json!({"msgid": "s2", "unavailable": true})
+    );
     let (s, b) = get(addr, &format!("/v1/quotes?msgids={ids}"), &carol).await;
     assert_eq!(s, 200);
     assert_eq!(b["messages"].as_array().unwrap().len(), 5);
-    assert!(!b.to_string().contains("zebra-vault-text"), "member who left");
+    assert!(
+        !b.to_string().contains("zebra-vault-text"),
+        "member who left"
+    );
 
     // Deleting the forwarding message drops the quote; it survives a restart.
-    append(&log, &[record("x1", "TAGMSG", "bob", "#lab", "", json!({"+dsc/delete": "f1"}))]);
+    append(
+        &log,
+        &[record(
+            "x1",
+            "TAGMSG",
+            "bob",
+            "#lab",
+            "",
+            json!({"+dsc/delete": "f1"}),
+        )],
+    );
     eventually(addr, "/v1/quotes?msgids=f1", &carol, |b| {
         b["messages"][0]["quoted"].is_null()
     })
@@ -2406,9 +2760,23 @@ async fn bookmarks_operators_and_has_search_over_http_survive_restart() {
             record("j2", "JOIN", "bob", "#lab", "", json!({"dsc/op": "0"})),
             // A client-settable `+` tag is never trusted.
             record("j3", "JOIN", "carol", "#lab", "", json!({"+dsc/op": "1"})),
-            record("c1", "PRIVMSG", "alice", "#lab", "ci at https://ci.example/7", json!({})),
+            record(
+                "c1",
+                "PRIVMSG",
+                "alice",
+                "#lab",
+                "ci at https://ci.example/7",
+                json!({}),
+            ),
             record("c2", "PRIVMSG", "bob", "#lab", "plain words", json!({})),
-            record("d1", "PRIVMSG", "alice", "bob", "dm HTTP://docs.example", json!({})),
+            record(
+                "d1",
+                "PRIVMSG",
+                "alice",
+                "bob",
+                "dm HTTP://docs.example",
+                json!({}),
+            ),
             record(
                 "r1",
                 "TAGMSG",
@@ -2441,13 +2809,25 @@ async fn bookmarks_operators_and_has_search_over_http_survive_restart() {
         )
         .await
     };
-    let (s, b) = add(bob.clone(), "#lab", " Runbook ", "https://example.com/runbook").await;
+    let (s, b) = add(
+        bob.clone(),
+        "#lab",
+        " Runbook ",
+        "https://example.com/runbook",
+    )
+    .await;
     assert_eq!(s, 201, "{b}");
     assert_eq!(b["title"], "Runbook");
     assert_eq!(b["added_by"], "bob");
     assert_eq!(b["can_delete"], true);
     let by_bob = b["id"].as_i64().unwrap();
-    let (s, b) = add(carol.clone(), "#lab", "Board", "http://board.example:8080/x").await;
+    let (s, b) = add(
+        carol.clone(),
+        "#lab",
+        "Board",
+        "http://board.example:8080/x",
+    )
+    .await;
     assert_eq!(s, 201, "{b}");
     let by_carol = b["id"].as_i64().unwrap();
     for bad in [
@@ -2474,7 +2854,10 @@ async fn bookmarks_operators_and_has_search_over_http_survive_restart() {
     let (_, list) = get(addr, "/v1/bookmarks?conv=%40alice", &bob).await;
     assert_eq!(titles(&list), ["Spec"]);
     assert_eq!(list["bookmarks"][0]["can_delete"], false, "DM: adder only");
-    assert_eq!(get(addr, "/v1/bookmarks?conv=%40bob", &carol).await.1["bookmarks"], json!([]));
+    assert_eq!(
+        get(addr, "/v1/bookmarks?conv=%40bob", &carol).await.1["bookmarks"],
+        json!([])
+    );
 
     // ---- Deletion: carol (not an operator) cannot remove bob's.
     let del = |token: String, id: i64| async move {
@@ -2521,24 +2904,54 @@ async fn bookmarks_operators_and_has_search_over_http_survive_restart() {
     let auto = format!("https://chat.example/api/v1/files/{file_id}");
     append(
         &log,
-        &[record("f1", "PRIVMSG", "alice", "#lab", &auto, json!({"+dsc/file": file_id}))],
+        &[record(
+            "f1",
+            "PRIVMSG",
+            "alice",
+            "#lab",
+            &auto,
+            json!({"+dsc/file": file_id}),
+        )],
     );
-    eventually(addr, "/v1/search?q=has%3Afile", &bob, |b| hit_ids(b) == ["f1"]).await;
+    eventually(addr, "/v1/search?q=has%3Afile", &bob, |b| {
+        hit_ids(b) == ["f1"]
+    })
+    .await;
     let ids = |q: &'static str, token: String| async move {
         let (s, b) = search(addr, &token, q).await;
         assert_eq!(s, 200, "{q}: {b}");
         hit_ids(&b)
     };
-    assert_eq!(ids("has:link", alice.clone()).await, ["d1", "c1"], "not the upload URL");
-    assert_eq!(ids("has:link", carol.clone()).await, ["c1"], "no DM of others");
+    assert_eq!(
+        ids("has:link", alice.clone()).await,
+        ["d1", "c1"],
+        "not the upload URL"
+    );
+    assert_eq!(
+        ids("has:link", carol.clone()).await,
+        ["c1"],
+        "no DM of others"
+    );
     assert_eq!(ids("has:pin", bob.clone()).await, ["c1"]);
     assert_eq!(ids("has:reaction", bob.clone()).await, ["c2"]);
     assert_eq!(ids("has:link has:pin", bob.clone()).await, ["c1"]);
-    assert_eq!(ids("has:link has:reaction", bob.clone()).await, Vec::<String>::new());
-    assert_eq!(ids("has:file in:#lab from:alice", bob.clone()).await, ["f1"]);
+    assert_eq!(
+        ids("has:link has:reaction", bob.clone()).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        ids("has:file in:#lab from:alice", bob.clone()).await,
+        ["f1"]
+    );
     assert_eq!(ids("ci has:link", bob.clone()).await, ["c1"]);
-    assert_eq!(ids("has:link on:2026-12-28", alice.clone()).await, ["d1", "c1"]);
-    assert_eq!(ids("has:link before:2026-12-28", alice.clone()).await, Vec::<String>::new());
+    assert_eq!(
+        ids("has:link on:2026-12-28", alice.clone()).await,
+        ["d1", "c1"]
+    );
+    assert_eq!(
+        ids("has:link before:2026-12-28", alice.clone()).await,
+        Vec::<String>::new()
+    );
     let (s, b) = search(addr, &alice, "has:links").await;
     assert_eq!(s, 400, "{b}");
 
@@ -2564,13 +2977,35 @@ async fn bookmarks_operators_and_has_search_over_http_survive_restart() {
         b["bookmarks"][0]["can_delete"] == false
     })
     .await;
-    let r = request(addr, "DELETE", &format!("/v1/bookmarks/{keep}"), Some(&alice), None, b"").await;
+    let r = request(
+        addr,
+        "DELETE",
+        &format!("/v1/bookmarks/{keep}"),
+        Some(&alice),
+        None,
+        b"",
+    )
+    .await;
     assert_eq!(r.status, 403);
     // A non-member sees nothing and can change nothing.
-    append(&log, &[record("p2", "PART", "carol", "#lab", "", json!({}))]);
-    eventually(addr, "/v1/search?q=has%3Apin", &carol, |b| hit_ids(b).is_empty()).await;
+    append(
+        &log,
+        &[record("p2", "PART", "carol", "#lab", "", json!({}))],
+    );
+    eventually(addr, "/v1/search?q=has%3Apin", &carol, |b| {
+        hit_ids(b).is_empty()
+    })
+    .await;
     assert_eq!(get(addr, "/v1/bookmarks?conv=%23lab", &carol).await.0, 404);
-    let r = request(addr, "DELETE", &format!("/v1/bookmarks/{keep}"), Some(&carol), None, b"").await;
+    let r = request(
+        addr,
+        "DELETE",
+        &format!("/v1/bookmarks/{keep}"),
+        Some(&carol),
+        None,
+        b"",
+    )
+    .await;
     assert_eq!(r.status, 404);
     running.stop().await.unwrap();
 }
@@ -2614,7 +3049,14 @@ async fn channel_meta_and_archive_over_http_survive_restart() {
             record("j1", "JOIN", "alice", "#lab", "", json!({"dsc/op": "1"})),
             record("j2", "JOIN", "bob", "#lab", "", json!({"dsc/op": "0"})),
             record("j3", "JOIN", "carol", "#lab", "", json!({"dsc/op": "0"})),
-            record("c1", "PRIVMSG", "alice", "#lab", "release plan for friday", json!({})),
+            record(
+                "c1",
+                "PRIVMSG",
+                "alice",
+                "#lab",
+                "release plan for friday",
+                json!({}),
+            ),
             record("c2", "PRIVMSG", "bob", "#lab", "sounds good", json!({})),
         ],
     );
@@ -2637,7 +3079,10 @@ async fn channel_meta_and_archive_over_http_survive_restart() {
         json!({"channels": [{"name": "#lab", "archived": false, "archived_at": null,
                              "archived_by": null, "description": "", "is_op": false}]})
     );
-    assert_eq!(get(addr, "/v1/channels", &bob).await.1, json!({"channels": ["#lab"]}));
+    assert_eq!(
+        get(addr, "/v1/channels", &bob).await.1,
+        json!({"channels": ["#lab"]})
+    );
 
     // ---- Description: operators only.
     let meta = |token: String, body: Value| async move {
@@ -2647,9 +3092,22 @@ async fn channel_meta_and_archive_over_http_survive_restart() {
     assert_eq!(s, 200, "{b}");
     assert_eq!(b["description"], "Release planning");
     assert_eq!(b["is_op"], true);
-    assert_eq!(meta(bob.clone(), json!({"description": "mine"})).await.0, 403);
-    assert_eq!(meta(alice.clone(), json!({"description": "x", "archived": true})).await.0, 400);
-    assert_eq!(meta(alice.clone(), json!({"description": "x".repeat(501)})).await.0, 400);
+    assert_eq!(
+        meta(bob.clone(), json!({"description": "mine"})).await.0,
+        403
+    );
+    assert_eq!(
+        meta(alice.clone(), json!({"description": "x", "archived": true}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        meta(alice.clone(), json!({"description": "x".repeat(501)}))
+            .await
+            .0,
+        400
+    );
 
     // ---- Members, offline ones included.
     let (s, b) = get(addr, "/v1/channels/%23lab/members", &bob).await;
@@ -2704,7 +3162,12 @@ async fn channel_meta_and_archive_over_http_survive_restart() {
     for (who, method, path, body) in [
         (&alice, "PUT", "/v1/pins/c2".to_string(), None),
         (&bob, "DELETE", "/v1/pins/c1".to_string(), None),
-        (&alice, "POST", "/v1/bookmarks".to_string(), Some(bookmark.clone())),
+        (
+            &alice,
+            "POST",
+            "/v1/bookmarks".to_string(),
+            Some(bookmark.clone()),
+        ),
         (&alice, "DELETE", format!("/v1/bookmarks/{mark}"), None),
         (&bob, "DELETE", format!("/v1/files/{file_id}"), None),
     ] {
@@ -2715,10 +3178,29 @@ async fn channel_meta_and_archive_over_http_survive_restart() {
     assert_eq!(get(addr, "/v1/messages?conv=%23lab", &carol).await.0, 200);
     let (s, b) = search(addr, &carol, "release in:#lab").await;
     assert_eq!((s, hit_ids(&b)), (200, vec!["c1".to_string()]));
-    assert_eq!(get(addr, "/v1/pins?conv=%23lab", &carol).await.1["pins"][0]["message"]["msgid"], "c1");
-    let dl = request(addr, "GET", &format!("/v1/files/{file_id}"), Some(&carol), None, b"").await;
+    assert_eq!(
+        get(addr, "/v1/pins?conv=%23lab", &carol).await.1["pins"][0]["message"]["msgid"],
+        "c1"
+    );
+    let dl = request(
+        addr,
+        "GET",
+        &format!("/v1/files/{file_id}"),
+        Some(&carol),
+        None,
+        b"",
+    )
+    .await;
     assert_eq!(dl.status, 200);
-    assert_eq!(meta(alice.clone(), json!({"description": "Archived: release planning"})).await.0, 200);
+    assert_eq!(
+        meta(
+            alice.clone(),
+            json!({"description": "Archived: release planning"})
+        )
+        .await
+        .0,
+        200
+    );
 
     // ---- Restart: archive state and description persist.
     running.stop().await.unwrap();
@@ -2749,9 +3231,23 @@ async fn channel_meta_and_archive_over_http_survive_restart() {
     assert_eq!(search(addr, &carol, "release in:#lab").await.0, 404);
     let (s, b) = search(addr, &carol, "release").await;
     assert_eq!((s, hit_ids(&b)), (200, Vec::<String>::new()));
-    assert_eq!(get(addr, "/v1/channels/%23lab/members", &carol).await.0, 404);
-    assert_eq!(get(addr, "/v1/channels/details", &carol).await.1, json!({"channels": []}));
-    let up = request(addr, "POST", "/v1/files?conv=%23lab&name=x.png", Some(&carol), None, PNG).await;
+    assert_eq!(
+        get(addr, "/v1/channels/%23lab/members", &carol).await.0,
+        404
+    );
+    assert_eq!(
+        get(addr, "/v1/channels/details", &carol).await.1,
+        json!({"channels": []})
+    );
+    let up = request(
+        addr,
+        "POST",
+        "/v1/files?conv=%23lab&name=x.png",
+        Some(&carol),
+        None,
+        PNG,
+    )
+    .await;
     assert_eq!(up.status, 404, "non-members never learn it is archived");
 
     // ---- UNARCHIVE: writable again; time and operator cleared.
@@ -2765,9 +3261,30 @@ async fn channel_meta_and_archive_over_http_survive_restart() {
     assert_eq!(b["channels"][0]["is_op"], true);
     assert_eq!(send(addr, "PUT", "/v1/pins/c2", &alice, None).await.0, 200);
     assert_eq!(send(addr, "DELETE", "/v1/pins/c1", &bob, None).await.0, 204);
-    assert_eq!(send(addr, "POST", "/v1/bookmarks", &bob, Some(bookmark)).await.0, 201);
-    assert_eq!(send(addr, "DELETE", &format!("/v1/bookmarks/{mark}"), &alice, None).await.0, 204);
-    assert_eq!(send(addr, "DELETE", &format!("/v1/files/{file_id}"), &bob, None).await.0, 204);
+    assert_eq!(
+        send(addr, "POST", "/v1/bookmarks", &bob, Some(bookmark))
+            .await
+            .0,
+        201
+    );
+    assert_eq!(
+        send(
+            addr,
+            "DELETE",
+            &format!("/v1/bookmarks/{mark}"),
+            &alice,
+            None
+        )
+        .await
+        .0,
+        204
+    );
+    assert_eq!(
+        send(addr, "DELETE", &format!("/v1/files/{file_id}"), &bob, None)
+            .await
+            .0,
+        204
+    );
     let up = request(
         addr,
         "POST",
@@ -2868,17 +3385,40 @@ async fn profiles_avatars_and_status_over_http_survive_restart() {
     let (s, p) = send(addr, "PUT", "/v1/profile", &alice, Some(edit)).await;
     assert_eq!(s, 200, "{p}");
     assert_eq!(p["account"], "alice");
-    let (s, p) = send(addr, "PUT", "/v1/profile", &alice, Some(json!({"bio": "On call\nthis week"}))).await;
+    let (s, p) = send(
+        addr,
+        "PUT",
+        "/v1/profile",
+        &alice,
+        Some(json!({"bio": "On call\nthis week"})),
+    )
+    .await;
     assert_eq!(s, 200);
-    assert_eq!((p["title"].as_str(), p["bio"].as_str()), (Some("SRE"), Some("On call\nthis week")));
+    assert_eq!(
+        (p["title"].as_str(), p["bio"].as_str()),
+        (Some("SRE"), Some("On call\nthis week"))
+    );
     for bad in [
         json!({"timezone": "Not/a zone"}),
         json!({"display_name": "x".repeat(65)}),
         json!({"account": "bob", "display_name": "Mallory"}),
     ] {
-        assert_eq!(send(addr, "PUT", "/v1/profile", &alice, Some(bad.clone())).await.0, 400, "{bad}");
+        assert_eq!(
+            send(addr, "PUT", "/v1/profile", &alice, Some(bad.clone()))
+                .await
+                .0,
+            400,
+            "{bad}"
+        );
     }
-    let (s, _) = send(addr, "PUT", "/v1/profiles/bob", &alice, Some(json!({"display_name": "M"}))).await;
+    let (s, _) = send(
+        addr,
+        "PUT",
+        "/v1/profiles/bob",
+        &alice,
+        Some(json!({"display_name": "M"})),
+    )
+    .await;
     assert!(s == 404 || s == 405, "{s}");
 
     // Status: expires in the future only; cleared on read once expired.
@@ -2894,19 +3434,48 @@ async fn profiles_avatars_and_status_over_http_survive_restart() {
     assert_eq!(s, 200, "{p}");
     assert_eq!(p["status_expires_at"], soon.as_str());
     let past = clock::format_ts(now_ms() - 1000);
-    let (s, _) = send(addr, "PUT", "/v1/profile/status", &bob, Some(json!({"text": "x", "expires_at": past}))).await;
+    let (s, _) = send(
+        addr,
+        "PUT",
+        "/v1/profile/status",
+        &bob,
+        Some(json!({"text": "x", "expires_at": past})),
+    )
+    .await;
     assert_eq!(s, 400);
-    let (s, _) = send(addr, "PUT", "/v1/profile/status", &alice, Some(json!({"account": "bob", "text": "x"}))).await;
+    let (s, _) = send(
+        addr,
+        "PUT",
+        "/v1/profile/status",
+        &alice,
+        Some(json!({"account": "bob", "text": "x"})),
+    )
+    .await;
     assert_eq!(s, 400);
     let (_, list) = get(addr, "/v1/profiles", &alice).await;
     assert_eq!(profile(&list, "bob")["status_text"], "Back soon");
-    let (s, p) = send(addr, "PUT", "/v1/profile/status", &alice, Some(json!({"emoji": ":shipit:"}))).await;
+    let (s, p) = send(
+        addr,
+        "PUT",
+        "/v1/profile/status",
+        &alice,
+        Some(json!({"emoji": ":shipit:"})),
+    )
+    .await;
     assert_eq!((s, p["status_emoji"].as_str()), (200, Some(":shipit:")));
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let (_, list) = get(addr, "/v1/profiles", &alice).await;
-    assert_eq!(profile(&list, "bob")["status_text"], "", "expired status cleared");
+    assert_eq!(
+        profile(&list, "bob")["status_text"],
+        "",
+        "expired status cleared"
+    );
     assert_eq!(profile(&list, "bob")["status_expires_at"], Value::Null);
-    assert_eq!(profile(&list, "alice")["status_emoji"], ":shipit:", "no expiry");
+    assert_eq!(
+        profile(&list, "alice")["status_emoji"],
+        ":shipit:",
+        "no expiry"
+    );
 
     // Avatar: magic bytes decide; stored 0600 under a random id.
     let (s, p) = put_avatar(addr, &alice, PNG).await;
@@ -2916,20 +3485,52 @@ async fn profiles_avatars_and_status_over_http_survive_restart() {
     assert_eq!(first.len(), 32);
     assert_eq!(mode(&avatars.join(&first)), 0o600);
     assert_eq!(put_avatar(addr, &bob, b"GIF89a not allowed").await.0, 415);
-    assert_eq!(put_avatar(addr, &bob, b"<svg onload=\"alert(1)\"/>").await.0, 415);
+    assert_eq!(
+        put_avatar(addr, &bob, b"<svg onload=\"alert(1)\"/>")
+            .await
+            .0,
+        415
+    );
     let mut big = PNG.to_vec();
     big.resize(2 * 1024 * 1024 + 1, 0);
     assert_eq!(put_avatar(addr, &bob, &big).await.0, 413);
-    let r = request(addr, "PUT", "/v1/profile/avatar", Some(&bob), Some("image/png"), PNG).await;
+    let r = request(
+        addr,
+        "PUT",
+        "/v1/profile/avatar",
+        Some(&bob),
+        Some("image/png"),
+        PNG,
+    )
+    .await;
     assert_eq!(r.status, 415);
-    let r = request(addr, "PUT", "/v1/profiles/alice/avatar", Some(&bob), None, PNG).await;
+    let r = request(
+        addr,
+        "PUT",
+        "/v1/profiles/alice/avatar",
+        Some(&bob),
+        None,
+        PNG,
+    )
+    .await;
     assert!(r.status == 404 || r.status == 405, "{}", r.status);
     assert_eq!(stored_avatars(&avatars).len(), 1, "refusals left nothing");
 
-    let img = request(addr, "GET", "/v1/profiles/alice/avatar", Some(&bob), None, b"").await;
+    let img = request(
+        addr,
+        "GET",
+        "/v1/profiles/alice/avatar",
+        Some(&bob),
+        None,
+        b"",
+    )
+    .await;
     assert_eq!(img.status, 200);
     assert_eq!(img.body, PNG);
-    assert_eq!(img.header("x-content-type-options").as_deref(), Some("nosniff"));
+    assert_eq!(
+        img.header("x-content-type-options").as_deref(),
+        Some("nosniff")
+    );
     assert_eq!(img.header("content-type").as_deref(), Some("image/png"));
     let anon = request(addr, "GET", "/v1/profiles/alice/avatar", None, None, b"").await;
     assert_eq!(anon.status, 401);
@@ -2957,19 +3558,310 @@ async fn profiles_avatars_and_status_over_http_survive_restart() {
     assert_eq!(a["timezone"], "America/Argentina/Buenos_Aires");
     assert_eq!(a["avatar_id"], second.as_str());
     assert_eq!(a["status_emoji"], ":shipit:");
-    let img = request(addr, "GET", "/v1/profiles/ALICE/avatar", Some(&bob), None, b"").await;
+    let img = request(
+        addr,
+        "GET",
+        "/v1/profiles/ALICE/avatar",
+        Some(&bob),
+        None,
+        b"",
+    )
+    .await;
     assert_eq!((img.status, img.body.len()), (200, 2 * 1024 * 1024));
     assert_eq!(img.header("content-type").as_deref(), Some("image/jpeg"));
 
     // Removal: avatar and status, own account only.
-    assert_eq!(send(addr, "DELETE", "/v1/profile/avatar", &bob, None).await.0, 200);
-    assert_eq!(stored_avatars(&avatars).len(), 1, "bob's delete kept alice's avatar");
+    assert_eq!(
+        send(addr, "DELETE", "/v1/profile/avatar", &bob, None)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        stored_avatars(&avatars).len(),
+        1,
+        "bob's delete kept alice's avatar"
+    );
     let (s, p) = send(addr, "DELETE", "/v1/profile/avatar", &alice, None).await;
     assert_eq!((s, p["avatar_id"].clone()), (200, Value::Null));
     assert!(stored_avatars(&avatars).is_empty());
     assert_eq!(get(addr, "/v1/profiles/alice/avatar", &bob).await.0, 404);
     let (s, p) = send(addr, "DELETE", "/v1/profile/status", &alice, None).await;
     assert_eq!((s, p["status_emoji"].as_str()), (200, Some("")));
-    assert_eq!(p["display_name"], "Alice L", "the rest of the profile stays");
+    assert_eq!(
+        p["display_name"], "Alice L",
+        "the rest of the profile stays"
+    );
+    running.stop().await.unwrap();
+}
+
+// ---------------------------------------------------------------- incoming webhooks
+
+/// Fixture webhook token for this test only; never a real credential.
+const HOOK_TOKEN: &str = "test-only-webhook-token-e2e-0123456789abcdef0123456789";
+
+async fn post_hook(addr: SocketAddr, name: &str, token: &str, body: Value) -> (u16, Value) {
+    let bytes = body.to_string();
+    let r = request(
+        addr,
+        "POST",
+        &format!("/v1/hooks/{name}"),
+        Some(token),
+        Some("application/json"),
+        bytes.as_bytes(),
+    )
+    .await;
+    (r.status, r.json())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incoming_webhook_posts_as_a_bot_and_a_kick_lasts() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ircd-data").join("events.ndjson");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let accounts = dir.path().join("accounts.toml");
+    // The bot account is an ordinary entry; its password is never used.
+    std::fs::write(
+        &accounts,
+        format!(
+            "{ACCOUNTS}\n[[accounts]]\nname = \"deploy-bot\"\npassword = \"deploy-bot-pass\"\n"
+        ),
+    )
+    .unwrap();
+    let db = dir.path().join("history").join("h.sqlite3");
+    // Test-only bytes; never a real secret.
+    let key = dir.path().join("session.key");
+    std::fs::write(&key, b"test-only-session-secret-0123456789abcdef").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (irc_port, irc) = fake_irc_server(log.clone()).await;
+    let cfg = Config::from_toml(&format!(
+        "bind = \"127.0.0.1:0\"\nevent_log = \"{}\"\ndb = \"{}\"\naccounts_file = \"{}\"\n\
+         poll_ms = 10\nsession_secret_file = \"{}\"\n\
+         irc_upstream = \"irc://127.0.0.1:{irc_port}\"\nirc_upstream_insecure = true\n\
+         [[integrations]]\nname = \"deploys\"\naccount = \"deploy-bot\"\n\
+         display_name = \"Deploys\"\ntoken_sha256 = \"{}\"\n\
+         destinations = [\"#deploys\", \"@alice\"]\ndefault_destination = \"#deploys\"\n",
+        log.display(),
+        db.display(),
+        accounts.display(),
+        key.display(),
+        toight_sidecar::auth::token_hash(HOOK_TOKEN),
+    ))
+    .unwrap();
+    append(
+        &log,
+        &[
+            record("j1", "JOIN", "alice", "#deploys", "", json!({})),
+            record("j2", "JOIN", "bob", "#deploys", "", json!({})),
+            record(
+                "c1",
+                "PRIVMSG",
+                "alice",
+                "#deploys",
+                "shipping api today",
+                json!({}),
+            ),
+        ],
+    );
+
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let alice = login(addr, "alice").await;
+    eventually(addr, "/v1/messages?conv=%23deploys", &alice, |b| {
+        b["messages"].as_array().map(Vec::len) == Some(1)
+    })
+    .await;
+
+    // The bot never signs in to the web client, even with its password.
+    let body = json!({"account": "deploy-bot", "password": "deploy-bot-pass"}).to_string();
+    let r = request(
+        addr,
+        "POST",
+        "/v1/session",
+        None,
+        Some("application/json"),
+        body.as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()["error"].as_str()),
+        (401, Some("invalid credentials"))
+    );
+
+    // A wrong token, a session token, and an unknown name: the same 401.
+    for (name, token) in [
+        ("deploys", "test-only-wrong"),
+        ("deploys", alice.as_str()),
+        ("nope", HOOK_TOKEN),
+    ] {
+        let (s, b) = post_hook(addr, name, token, json!({"text": "x"})).await;
+        assert_eq!(
+            (s, b["error"].as_str()),
+            (401, Some("invalid webhook token")),
+            "{name}"
+        );
+    }
+    // The webhook token opens nothing else.
+    assert_eq!(get(addr, "/v1/channels", HOOK_TOKEN).await.0, 401);
+
+    // Post: queued, then delivered over IRC as the bot with a ticket.
+    let (s, b) = post_hook(
+        addr,
+        "deploys",
+        HOOK_TOKEN,
+        json!({"text": "Deployed api 4.2.1", "reply_to": "c1"}),
+    )
+    .await;
+    assert_eq!(s, 202, "{b}");
+    assert_eq!(b["status"], "queued");
+    // The stand-in logs the PRIVMSG without its reply tag; the tag is
+    // checked on the IRC line below.
+    let page = eventually(addr, "/v1/messages?conv=%23deploys", &alice, |b| {
+        b["messages"].as_array().map(Vec::len) == Some(2)
+    })
+    .await;
+    let posted = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["text"] == "Deployed api 4.2.1")
+        .unwrap();
+    assert_eq!(
+        posted["account"], "deploy-bot",
+        "authored by the bot account"
+    );
+    let lines = irc.lines();
+    assert!(lines.contains(&"NICK deploy-bot".to_string()), "{lines:?}");
+    assert!(
+        lines.contains(&"JOIN #deploys".to_string()),
+        "the first delivery joins"
+    );
+    assert!(
+        lines.contains(&"@+draft/reply=c1 PRIVMSG #deploys :Deployed api 4.2.1".to_string()),
+        "{lines:?}"
+    );
+    let payload = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("AUTHENTICATE ").filter(|p| *p != "PLAIN"))
+        .unwrap();
+    let plain = String::from_utf8(b64_decode(payload)).unwrap();
+    assert!(
+        plain.starts_with("\0deploy-bot\0dsc-t1.deploy-bot."),
+        "a ticket, not a password"
+    );
+    assert!(!plain.contains("deploy-bot-pass"));
+    // The daemon would log the bot's JOIN too.
+    append(
+        &log,
+        &[record(
+            "bj1",
+            "JOIN",
+            "deploy-bot",
+            "#deploys",
+            "",
+            json!({}),
+        )],
+    );
+
+    // A DM to alice: no JOIN.
+    let joins_before = irc.lines().iter().filter(|l| l.starts_with("JOIN")).count();
+    let (s, b) = post_hook(
+        addr,
+        "deploys",
+        HOOK_TOKEN,
+        json!({"text": "your deploy finished", "to": "@alice"}),
+    )
+    .await;
+    assert_eq!(s, 202, "{b}");
+    eventually(addr, "/v1/messages?conv=%40deploy-bot", &alice, |b| {
+        b["messages"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|x| x["text"] == "your deploy finished"))
+    })
+    .await;
+    assert_eq!(
+        irc.lines().iter().filter(|l| l.starts_with("JOIN")).count(),
+        joins_before
+    );
+
+    // People and profiles flag the bot; people stay unflagged.
+    let (_, people) = get(addr, "/v1/people", &alice).await;
+    assert_eq!(
+        people["integrations"],
+        json!([{"account": "deploy-bot", "display_name": "Deploys"}])
+    );
+    let (_, profiles) = get(addr, "/v1/profiles", &alice).await;
+    let bot = profile(&profiles, "deploy-bot");
+    assert_eq!(
+        (bot["integration"].clone(), bot["display_name"].clone()),
+        (json!(true), json!("Deploys"))
+    );
+    assert!(profile(&profiles, "alice").get("integration").is_none());
+
+    // Refusals that need no IRC connection.
+    let (s, _) = post_hook(
+        addr,
+        "deploys",
+        HOOK_TOKEN,
+        json!({"text": "x", "to": "#general"}),
+    )
+    .await;
+    assert_eq!(s, 403);
+    let (s, _) = post_hook(
+        addr,
+        "deploys",
+        HOOK_TOKEN,
+        json!({"text": "all hands @here"}),
+    )
+    .await;
+    assert_eq!(s, 400);
+
+    // A channel operator kicks the bot: it stays out, across a restart.
+    let conns_before = irc.conns();
+    let mut kick = record("bk1", "KICK", "deploy-bot", "#deploys", "", json!({}));
+    kick["ts"] = Value::from(clock::format_ts(now_ms() + 1000));
+    kick["prefix"] = Value::from("alice!alice@dsc.local");
+    append(&log, &[kick]);
+    eventually(addr, "/v1/channels/%23deploys/members", &alice, |b| {
+        !member_names(b).contains(&"deploy-bot".to_string())
+    })
+    .await;
+    let (s, b) = post_hook(addr, "deploys", HOOK_TOKEN, json!({"text": "still here?"})).await;
+    assert_eq!(
+        (s, b["error"].as_str()),
+        (409, Some("the integration was removed from #deploys"))
+    );
+    running.stop().await.unwrap();
+    let running = start(&cfg).await.unwrap();
+    let addr = running.addr();
+    let (s, _) = post_hook(
+        addr,
+        "deploys",
+        HOOK_TOKEN,
+        json!({"text": "after restart"}),
+    )
+    .await;
+    assert_eq!(s, 409, "a kick is a lasting off switch");
+    // DMs still work.
+    let (s, _) = post_hook(
+        addr,
+        "deploys",
+        HOOK_TOKEN,
+        json!({"text": "dm after restart", "to": "@alice"}),
+    )
+    .await;
+    assert_eq!(s, 202);
+    let alice = login(addr, "alice").await;
+    eventually(addr, "/v1/messages?conv=%40deploy-bot", &alice, |b| {
+        b["messages"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|x| x["text"] == "dm after restart"))
+    })
+    .await;
+    assert_eq!(
+        irc.conns(),
+        conns_before + 1,
+        "only the DM reached IRC after the kick"
+    );
     running.stop().await.unwrap();
 }

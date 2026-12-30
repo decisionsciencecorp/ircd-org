@@ -46,7 +46,9 @@ use tokio::net::TcpStream;
 use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinHandle;
 
-use crate::api::{caller, check_msgid, json_body, parse_conv, with_db, ApiError, ApiResult, Shared};
+use crate::api::{
+    caller, check_msgid, json_body, parse_conv, with_db, ApiError, ApiResult, Shared,
+};
 use crate::auth::{unix_now, TicketKey};
 use crate::clock;
 use crate::config::Config;
@@ -115,7 +117,12 @@ CREATE INDEX IF NOT EXISTS scheduled_account ON scheduled_messages (account, sta
 pub fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
     // A thread reply also sent to the conversation (`+dsc/broadcast`).
-    store::add_column(conn, "scheduled_messages", "broadcast", "INTEGER NOT NULL DEFAULT 0")?;
+    store::add_column(
+        conn,
+        "scheduled_messages",
+        "broadcast",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     Ok(())
 }
 
@@ -430,7 +437,10 @@ pub fn list(conn: &Connection, me: &str, status: Option<&str>) -> Result<Vec<Sch
           LIMIT ?3"
     ))?;
     let rows = stmt
-        .query_map(params![me.to_ascii_lowercase(), status, LIST_LIMIT], read_row)?
+        .query_map(
+            params![me.to_ascii_lowercase(), status, LIST_LIMIT],
+            read_row,
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows.into_iter().map(view).collect())
 }
@@ -689,7 +699,8 @@ pub fn has_block_markup(text: &str) -> bool {
 /// Bytes of text that fit a 512-byte relayed `PRIVMSG` (host assumed 63
 /// bytes), never below 64. Same rule as the web client.
 pub fn max_message_bytes(nick: &str, target: &str) -> usize {
-    let overhead = 1 + nick.len() + 1 + nick.len() + 1 + 63 + " PRIVMSG ".len() + target.len() + 2 + 2;
+    let overhead =
+        1 + nick.len() + 1 + nick.len() + 1 + 63 + " PRIVMSG ".len() + target.len() + 2 + 2;
     512usize.saturating_sub(overhead).max(64)
 }
 
@@ -1006,9 +1017,9 @@ impl UpstreamUrl {
 /// `irc://` / `ws://`. Credentials in the URL are refused.
 pub fn parse_upstream(raw: &str) -> Result<UpstreamUrl> {
     let raw = raw.trim();
-    let (scheme, rest) = raw
-        .split_once("://")
-        .ok_or_else(|| anyhow!("irc_upstream must look like ircs://host:port or wss://host:port/"))?;
+    let (scheme, rest) = raw.split_once("://").ok_or_else(|| {
+        anyhow!("irc_upstream must look like ircs://host:port or wss://host:port/")
+    })?;
     let scheme = match scheme.to_ascii_lowercase().as_str() {
         "ircs" => Scheme::Ircs,
         "wss" => Scheme::Wss,
@@ -1127,8 +1138,8 @@ fn client_config(ca_file: Option<&Path>) -> Result<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = ca_file {
-        let pem = std::fs::read(path)
-            .with_context(|| format!("read irc_ca_file {}", path.display()))?;
+        let pem =
+            std::fs::read(path).with_context(|| format!("read irc_ca_file {}", path.display()))?;
         let mut n = 0;
         for cert in CertificateDer::pem_slice_iter(&pem) {
             let cert = cert.map_err(|e| anyhow!("parse irc_ca_file {}: {e:?}", path.display()))?;
@@ -1374,8 +1385,9 @@ impl Link {
                 .await
                 .map_err(bad)?
             {
-                return Err("The IRC server closed the connection during the WebSocket handshake."
-                    .into());
+                return Err(
+                    "The IRC server closed the connection during the WebSocket handshake.".into(),
+                );
             }
             total += buf.len();
             if total > MAX_HANDSHAKE {
@@ -1687,7 +1699,11 @@ async fn converse(
     if batch.is_none() && d.lines.len() > MAX_LINES {
         return Err(NO_MULTILINE.into());
     }
-    let plain_req = if want_tags { "sasl message-tags" } else { "sasl" };
+    let plain_req = if want_tags {
+        "sasl message-tags"
+    } else {
+        "sasl"
+    };
     let req = match &batch {
         Some(_) if want_tags || has("message-tags") => "sasl message-tags batch draft/multiline",
         Some(_) => "sasl batch draft/multiline",
@@ -2080,15 +2096,17 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route(
             "/v1/scheduled",
-            routing::get(list_scheduled)
-                .post(create_scheduled)
-                .layer(axum::extract::DefaultBodyLimit::max(MAX_TEXT_BYTES * 2 + 4096)),
+            routing::get(list_scheduled).post(create_scheduled).layer(
+                axum::extract::DefaultBodyLimit::max(MAX_TEXT_BYTES * 2 + 4096),
+            ),
         )
         .route(
             "/v1/scheduled/{id}",
             routing::patch(patch_scheduled)
                 .delete(delete_scheduled)
-                .layer(axum::extract::DefaultBodyLimit::max(MAX_TEXT_BYTES * 2 + 4096)),
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    MAX_TEXT_BYTES * 2 + 4096,
+                )),
         )
 }
 
@@ -2136,7 +2154,9 @@ async fn list_scheduled(
         }
     };
     let rows = with_db(&st, move |c| list(c, &me, status.as_deref())).await?;
-    Ok(Json(json!({ "scheduled": rows, "max_pending": MAX_PENDING })))
+    Ok(Json(
+        json!({ "scheduled": rows, "max_pending": MAX_PENDING }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -2253,14 +2273,14 @@ async fn delete_scheduled(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testutil::{rec, Fx};
     use std::sync::atomic::AtomicUsize;
     use tokio::net::TcpListener;
 
     /// A made-up secret for tests only. Not used anywhere else.
-    const TEST_SECRET: &[u8] = b"test-only-session-secret-0123456789abcdef";
+    pub(crate) const TEST_SECRET: &[u8] = b"test-only-session-secret-0123456789abcdef";
     const MIN: i64 = 60_000;
 
     fn seed(fx: &Fx) {
@@ -2270,10 +2290,17 @@ mod tests {
         fx.feed(rec("c2", "PRIVMSG", "bob", "#lab", "bob says", json!({})));
         fx.feed(rec("d1", "PRIVMSG", "alice", "bob", "dm to bob", json!({})));
         fx.feed(rec("j3", "JOIN", "carol", "#side", "", json!({})));
-        fx.feed(rec("s1", "PRIVMSG", "carol", "#side", "side talk", json!({})));
+        fx.feed(rec(
+            "s1",
+            "PRIVMSG",
+            "carol",
+            "#side",
+            "side talk",
+            json!({}),
+        ));
     }
 
-    fn b64_decode(s: &str) -> Vec<u8> {
+    pub(crate) fn b64_decode(s: &str) -> Vec<u8> {
         const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = Vec::new();
         let mut acc = 0u32;
@@ -2320,7 +2347,10 @@ mod tests {
 
     #[test]
     fn multiline_text_matches_the_web_client() {
-        assert_eq!(multiline_text("\n\n  hello  \r\n\r\nworld\t\n\n"), "  hello\n\nworld");
+        assert_eq!(
+            multiline_text("\n\n  hello  \r\n\r\nworld\t\n\n"),
+            "  hello\n\nworld"
+        );
         assert_eq!(multiline_text("a\rb\u{2028}c"), "a\nb\nc");
         assert_eq!(multiline_text("bo\u{2}ld\u{0} \u{85}x"), "bold x");
         assert_eq!(multiline_text(" \n\t\n "), "");
@@ -2339,14 +2369,26 @@ mod tests {
         let spaced = format!("{}{}b", "a".repeat(8), " ".repeat(12));
         let s = split_wire_line(&spaced, 8);
         assert_eq!(s.concat(), spaced);
-        assert!(s.iter().all(|p| !p.trim().is_empty()), "no blank concat piece");
+        assert!(
+            s.iter().all(|p| !p.trim().is_empty()),
+            "no blank concat piece"
+        );
         assert!(split_wire_line("", 8).is_empty());
 
         let long = "x".repeat(WIRE_LINE_BYTES + 10);
         let value = format!("first\n\n{long}\nlast");
         let lines = multiline_lines(&value, WIRE_LINE_BYTES);
         let shape: Vec<(usize, bool)> = lines.iter().map(|(t, c)| (t.len(), *c)).collect();
-        assert_eq!(shape, [(5, false), (0, false), (WIRE_LINE_BYTES, false), (10, true), (4, false)]);
+        assert_eq!(
+            shape,
+            [
+                (5, false),
+                (0, false),
+                (WIRE_LINE_BYTES, false),
+                (10, true),
+                (4, false)
+            ]
+        );
         assert!(multiline_lines("", WIRE_LINE_BYTES).is_empty());
 
         assert!(fits_multiline("a\n\nb"));
@@ -2355,14 +2397,23 @@ mod tests {
         assert!(fits_multiline(&"y".repeat(MULTILINE_MAX_BYTES)));
         assert!(!fits_multiline(&"a\n".repeat(MULTILINE_MAX_LINES + 1)));
 
-        assert_eq!(parse_multiline_cap("max-bytes=16384,max-lines=200"), (16384, 200));
+        assert_eq!(
+            parse_multiline_cap("max-bytes=16384,max-lines=200"),
+            (16384, 200)
+        );
         assert_eq!(parse_multiline_cap("max-bytes=4096"), (4096, usize::MAX));
-        assert_eq!(parse_multiline_cap("max-bytes=0,max-lines=x,odd,y=2"), (MULTILINE_MAX_BYTES, usize::MAX));
+        assert_eq!(
+            parse_multiline_cap("max-bytes=0,max-lines=x,odd,y=2"),
+            (MULTILINE_MAX_BYTES, usize::MAX)
+        );
     }
 
     #[test]
     fn outgoing_lines_match_the_web_client() {
-        assert_eq!(outgoing_lines("hi\n\n  \nthere  \r\nyou", 400), ["hi", "there", "you"]);
+        assert_eq!(
+            outgoing_lines("hi\n\n  \nthere  \r\nyou", 400),
+            ["hi", "there", "you"]
+        );
         assert_eq!(outgoing_lines("a\u{1}b\u{3}c", 400), ["abc"]);
         assert!(outgoing_lines(" \n\t", 400).is_empty());
         // Block markup stays one payload with U+2028 between lines.
@@ -2382,21 +2433,33 @@ mod tests {
         assert!(parts.iter().all(|p| p.len() <= 64 && !p.ends_with(' ')));
         let wide = "é".repeat(100);
         assert!(outgoing_lines(&wide, 64).iter().all(|p| p.len() <= 64));
-        assert_eq!(max_message_bytes("alice", "#lab"), 512 - (1 + 5 + 1 + 5 + 1 + 63 + 9 + 4 + 4));
+        assert_eq!(
+            max_message_bytes("alice", "#lab"),
+            512 - (1 + 5 + 1 + 5 + 1 + 63 + 9 + 4 + 4)
+        );
         assert_eq!(max_message_bytes(&"n".repeat(300), "#lab"), 64);
     }
 
     #[test]
     fn upstream_urls() {
         let u = parse_upstream("ircs://irc.example.com").unwrap();
-        assert_eq!((u.scheme, u.host.as_str(), u.port), (Scheme::Ircs, "irc.example.com", 6697));
+        assert_eq!(
+            (u.scheme, u.host.as_str(), u.port),
+            (Scheme::Ircs, "irc.example.com", 6697)
+        );
         let u = parse_upstream("wss://127.0.0.1:7668/").unwrap();
-        assert_eq!((u.scheme, u.port, u.path.as_str()), (Scheme::Wss, 7668, "/"));
+        assert_eq!(
+            (u.scheme, u.port, u.path.as_str()),
+            (Scheme::Wss, 7668, "/")
+        );
         assert_eq!(u.host_header(), "127.0.0.1:7668");
         let u = parse_upstream("wss://[::1]:7668/irc").unwrap();
         assert_eq!((u.host.as_str(), u.path.as_str()), ("::1", "/irc"));
         assert_eq!(u.host_header(), "[::1]:7668");
-        assert_eq!(parse_upstream("wss://chat.example").unwrap().host_header(), "chat.example");
+        assert_eq!(
+            parse_upstream("wss://chat.example").unwrap().host_header(),
+            "chat.example"
+        );
         for bad in [
             "irc.example.com:6697",
             "https://irc.example.com",
@@ -2432,7 +2495,10 @@ mod tests {
         assert_eq!(b64(b"\0alice\0pw"), "AGFsaWNlAHB3");
         assert_eq!(b64(b"ab"), "YWI=");
         // RFC 6455 section 1.3 example.
-        assert_eq!(ws_accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        assert_eq!(
+            ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
     }
 
     // ------------------------------------------------------------ queue, author-only
@@ -2468,13 +2534,21 @@ mod tests {
             update(&conn, "bob", row.id, &patch, now).unwrap(),
             Err(Refused::NotFound)
         );
-        assert_eq!(cancel(&conn, "bob", row.id, now).unwrap(), Err(Refused::NotFound));
+        assert_eq!(
+            cancel(&conn, "bob", row.id, now).unwrap(),
+            Err(Refused::NotFound)
+        );
         assert_eq!(get(&conn, "alice", row.id).unwrap().unwrap().text, "later");
 
         // Alice lists, edits, reschedules, and cancels her own.
         let mine = list(&conn, "ALICE", None).unwrap();
-        assert_eq!(mine.iter().map(|r| r.id).collect::<Vec<_>>(), [row.id, dm_row.id]);
-        let edited = update(&conn, "alice", row.id, &patch, now).unwrap().unwrap();
+        assert_eq!(
+            mine.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [row.id, dm_row.id]
+        );
+        let edited = update(&conn, "alice", row.id, &patch, now)
+            .unwrap()
+            .unwrap();
         assert_eq!(edited.text, "bob was here");
         let moved = update(
             &conn,
@@ -2489,7 +2563,11 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(moved.send_at, clock::format_ts(now + 5 * MIN));
-        assert_eq!(list(&conn, "alice", None).unwrap()[0].id, dm_row.id, "soonest first");
+        assert_eq!(
+            list(&conn, "alice", None).unwrap()[0].id,
+            dm_row.id,
+            "soonest first"
+        );
         let Removed::Canceled(c) = cancel(&conn, "alice", dm_row.id, now).unwrap().unwrap() else {
             panic!("canceled");
         };
@@ -2525,7 +2603,10 @@ mod tests {
         };
         assert_eq!(c(&lab, "", "x", now).unwrap_err(), Refused::Past);
         assert_eq!(c(&lab, "", "x", now - MIN).unwrap_err(), Refused::Past);
-        assert_eq!(c(&lab, "", "x", now + MAX_AHEAD_MS + 1).unwrap_err(), Refused::TooFar);
+        assert_eq!(
+            c(&lab, "", "x", now + MAX_AHEAD_MS + 1).unwrap_err(),
+            Refused::TooFar
+        );
         assert_eq!(c(&lab, "", " \n ", now + MIN).unwrap_err(), Refused::Empty);
         // More than MAX_LINES lines is fine as one multiline batch ...
         let paragraphs = "line\n\n".repeat(MAX_LINES + 1);
@@ -2533,18 +2614,35 @@ mod tests {
         // ... but not past the batch's line limit.
         let many = "line\n".repeat(MULTILINE_MAX_LINES + 1);
         assert_eq!(c(&lab, "", &many, now + MIN).unwrap_err(), Refused::TooLong);
-        assert_eq!(c(&side, "", "x", now + MIN).unwrap_err(), Refused::NotVisible);
-        assert_eq!(c(&lab, "s1", "x", now + MIN).unwrap_err(), Refused::BadReply);
-        assert_eq!(c(&lab, "d1", "x", now + MIN).unwrap_err(), Refused::BadReply);
-        assert_eq!(c(&lab, "nope", "x", now + MIN).unwrap_err(), Refused::BadReply);
+        assert_eq!(
+            c(&side, "", "x", now + MIN).unwrap_err(),
+            Refused::NotVisible
+        );
+        assert_eq!(
+            c(&lab, "s1", "x", now + MIN).unwrap_err(),
+            Refused::BadReply
+        );
+        assert_eq!(
+            c(&lab, "d1", "x", now + MIN).unwrap_err(),
+            Refused::BadReply
+        );
+        assert_eq!(
+            c(&lab, "nope", "x", now + MIN).unwrap_err(),
+            Refused::BadReply
+        );
 
         let mut ids = Vec::new();
         for i in 0..MAX_PENDING {
             ids.push(c(&lab, "", &format!("m{i}"), now + MIN + i).unwrap().id);
         }
-        assert_eq!(c(&lab, "", "one more", now + MIN).unwrap_err(), Refused::Full);
+        assert_eq!(
+            c(&lab, "", "one more", now + MIN).unwrap_err(),
+            Refused::Full
+        );
         // Other accounts have their own cap.
-        assert!(create(&conn, "bob", &lab, "", "bob's", now + MIN, now).unwrap().is_ok());
+        assert!(create(&conn, "bob", &lab, "", "bob's", now + MIN, now)
+            .unwrap()
+            .is_ok());
         // Canceling frees a slot.
         cancel(&conn, "alice", ids[0], now).unwrap().unwrap();
         assert!(c(&lab, "", "one more", now + MIN).is_ok());
@@ -2557,18 +2655,40 @@ mod tests {
         let conn = fx.state.db.lock().unwrap();
         let now = 1_800_000_000_000;
         let lab = Conv::channel("#lab");
-        let a = create(&conn, "alice", &lab, "", "a", now + MIN, now).unwrap().unwrap();
-        let b = create(&conn, "alice", &lab, "", "b", now + 2 * MIN, now).unwrap().unwrap();
-        assert!(claim_due(&conn, now, 10).unwrap().is_empty(), "nothing due yet");
+        let a = create(&conn, "alice", &lab, "", "a", now + MIN, now)
+            .unwrap()
+            .unwrap();
+        let b = create(&conn, "alice", &lab, "", "b", now + 2 * MIN, now)
+            .unwrap()
+            .unwrap();
+        assert!(
+            claim_due(&conn, now, 10).unwrap().is_empty(),
+            "nothing due yet"
+        );
         let due = claim_due(&conn, now + MIN, 10).unwrap();
         assert_eq!(due.iter().map(|d| d.id).collect::<Vec<_>>(), [a.id]);
-        assert!(claim_due(&conn, now + MIN, 10).unwrap().is_empty(), "claimed once");
+        assert!(
+            claim_due(&conn, now + MIN, 10).unwrap().is_empty(),
+            "claimed once"
+        );
         // A claimed row cannot be edited or canceled.
         assert!(get(&conn, "alice", a.id).unwrap().unwrap().sending);
-        assert_eq!(cancel(&conn, "alice", a.id, now).unwrap(), Err(Refused::Sending));
         assert_eq!(
-            update(&conn, "alice", a.id, &Patch { send_now: true, ..Patch::default() }, now)
-                .unwrap(),
+            cancel(&conn, "alice", a.id, now).unwrap(),
+            Err(Refused::Sending)
+        );
+        assert_eq!(
+            update(
+                &conn,
+                "alice",
+                a.id,
+                &Patch {
+                    send_now: true,
+                    ..Patch::default()
+                },
+                now
+            )
+            .unwrap(),
             Err(Refused::Sending)
         );
         finish(&conn, a.id, &Ok(()), now + MIN).unwrap();
@@ -2580,7 +2700,10 @@ mod tests {
         claim_due(&conn, now + 2 * MIN, 10).unwrap();
         finish(&conn, b.id, &Err("nope".into()), now + 2 * MIN).unwrap();
         let failed = get(&conn, "alice", b.id).unwrap().unwrap();
-        assert_eq!((failed.status.as_str(), failed.error.as_deref()), ("failed", Some("nope")));
+        assert_eq!(
+            (failed.status.as_str(), failed.error.as_deref()),
+            ("failed", Some("nope"))
+        );
         let later = now + 3 * MIN;
         assert_eq!(
             update(&conn, "alice", b.id, &Patch::default(), later).unwrap(),
@@ -2590,7 +2713,10 @@ mod tests {
             &conn,
             "alice",
             b.id,
-            &Patch { send_now: true, ..Patch::default() },
+            &Patch {
+                send_now: true,
+                ..Patch::default()
+            },
             later,
         )
         .unwrap()
@@ -2601,15 +2727,24 @@ mod tests {
         assert_eq!(claim_due(&conn, later, 10).unwrap().len(), 1);
         assert_eq!(recover(&conn).unwrap(), 1);
         let r = get(&conn, "alice", b.id).unwrap().unwrap();
-        assert_eq!((r.status.as_str(), r.error.as_deref()), ("failed", Some(INTERRUPTED)));
+        assert_eq!(
+            (r.status.as_str(), r.error.as_deref()),
+            ("failed", Some(INTERRUPTED))
+        );
         assert!(claim_due(&conn, later, 10).unwrap().is_empty());
 
         // Old finished rows are pruned; pending ones never are.
-        let c = create(&conn, "alice", &lab, "", "c", later + MIN, later).unwrap().unwrap();
+        let c = create(&conn, "alice", &lab, "", "c", later + MIN, later)
+            .unwrap()
+            .unwrap();
         // Past every updated_at above (fake times, and recover's real clock).
         let far = now.max(now_ms()) + KEEP_DONE_MS + 10 * MIN;
         assert_eq!(prune(&conn, far).unwrap(), 2);
-        let left: Vec<_> = list(&conn, "alice", None).unwrap().into_iter().map(|r| r.id).collect();
+        let left: Vec<_> = list(&conn, "alice", None)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
         assert_eq!(left, [c.id]);
     }
 
@@ -2623,7 +2758,10 @@ mod tests {
         let bob = fx.login("bob").await;
         let soon = clock::format_ts(now_ms() + 10 * MIN);
 
-        assert_eq!(fx.get("/v1/scheduled", None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            fx.get("/v1/scheduled", None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
         let (s, b) = fx
             .send(
                 "POST",
@@ -2663,7 +2801,10 @@ mod tests {
         // Bob is in #lab and in the DM, yet cannot see or touch alice's rows.
         let (_, b) = fx.get("/v1/scheduled", Some(&bob)).await;
         assert!(b["scheduled"].as_array().unwrap().is_empty());
-        for path in [format!("/v1/scheduled/{id}"), format!("/v1/scheduled/{dm_id}")] {
+        for path in [
+            format!("/v1/scheduled/{id}"),
+            format!("/v1/scheduled/{dm_id}"),
+        ] {
             let (s, _) = fx
                 .send("PATCH", &path, Some(&bob), Some(json!({"text": "hijack"})))
                 .await;
@@ -2672,11 +2813,16 @@ mod tests {
                 .send("PATCH", &path, Some(&bob), Some(json!({"send_now": true})))
                 .await;
             assert_eq!(s, StatusCode::NOT_FOUND);
-            assert_eq!(fx.send("DELETE", &path, Some(&bob), None).await.0, StatusCode::NOT_FOUND);
+            assert_eq!(
+                fx.send("DELETE", &path, Some(&bob), None).await.0,
+                StatusCode::NOT_FOUND
+            );
         }
         let (_, b) = fx.get("/v1/scheduled", Some(&alice)).await;
         let rows = b["scheduled"].as_array().unwrap();
-        assert!(rows.iter().all(|r| r["status"] == "pending" && r["text"] != "hijack"));
+        assert!(rows
+            .iter()
+            .all(|r| r["status"] == "pending" && r["text"] != "hijack"));
 
         // Alice edits and reschedules.
         let later = clock::format_ts(now_ms() + 60 * MIN);
@@ -2703,7 +2849,12 @@ mod tests {
         assert_eq!(s, StatusCode::BAD_REQUEST);
         // Cancel, then delete the canceled row.
         let (s, b) = fx
-            .send("DELETE", &format!("/v1/scheduled/{dm_id}"), Some(&alice), None)
+            .send(
+                "DELETE",
+                &format!("/v1/scheduled/{dm_id}"),
+                Some(&alice),
+                None,
+            )
             .await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["status"], "canceled");
@@ -2717,19 +2868,31 @@ mod tests {
             .await;
         assert_eq!(s, StatusCode::CONFLICT, "{b}");
         assert_eq!(
-            fx.send("DELETE", &format!("/v1/scheduled/{dm_id}"), Some(&alice), None)
-                .await
-                .0,
+            fx.send(
+                "DELETE",
+                &format!("/v1/scheduled/{dm_id}"),
+                Some(&alice),
+                None
+            )
+            .await
+            .0,
             StatusCode::NO_CONTENT
         );
         assert_eq!(
-            fx.send("DELETE", &format!("/v1/scheduled/{dm_id}"), Some(&alice), None)
-                .await
-                .0,
+            fx.send(
+                "DELETE",
+                &format!("/v1/scheduled/{dm_id}"),
+                Some(&alice),
+                None
+            )
+            .await
+            .0,
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            fx.send("DELETE", "/v1/scheduled/abc", Some(&alice), None).await.0,
+            fx.send("DELETE", "/v1/scheduled/abc", Some(&alice), None)
+                .await
+                .0,
             StatusCode::NOT_FOUND
         );
     }
@@ -2744,26 +2907,63 @@ mod tests {
         let post = |body: Value| {
             let fx = &fx;
             let alice = alice.clone();
-            async move { fx.send("POST", "/v1/scheduled", Some(&alice), Some(body)).await }
+            async move {
+                fx.send("POST", "/v1/scheduled", Some(&alice), Some(body))
+                    .await
+            }
         };
         for (body, want) in [
-            (json!({"text": "x", "send_at": soon}), StatusCode::BAD_REQUEST),
-            (json!({"conv": "lab", "text": "x", "send_at": soon}), StatusCode::BAD_REQUEST),
-            (json!({"conv": "#lab", "text": "x"}), StatusCode::BAD_REQUEST),
-            (json!({"conv": "#lab", "text": "x", "send_at": "soon"}), StatusCode::BAD_REQUEST),
-            (json!({"conv": "#lab", "text": "x", "send_at": past}), StatusCode::BAD_REQUEST),
-            (json!({"conv": "#lab", "text": "  ", "send_at": soon}), StatusCode::BAD_REQUEST),
-            (json!({"conv": "#lab", "reply_to": "a\u{1}b", "text": "x", "send_at": soon}), StatusCode::BAD_REQUEST),
-            (json!({"conv": "#side", "text": "x", "send_at": soon}), StatusCode::NOT_FOUND),
-            (json!({"conv": "@nobody", "text": "x", "send_at": soon}), StatusCode::NOT_FOUND),
-            (json!({"conv": "#lab", "reply_to": "s1", "text": "x", "send_at": soon}), StatusCode::NOT_FOUND),
-            (json!({"conv": "#lab", "text": "x".repeat(MAX_TEXT_BYTES + 1), "send_at": soon}), StatusCode::PAYLOAD_TOO_LARGE),
+            (
+                json!({"text": "x", "send_at": soon}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"conv": "lab", "text": "x", "send_at": soon}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"conv": "#lab", "text": "x"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"conv": "#lab", "text": "x", "send_at": "soon"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"conv": "#lab", "text": "x", "send_at": past}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"conv": "#lab", "text": "  ", "send_at": soon}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"conv": "#lab", "reply_to": "a\u{1}b", "text": "x", "send_at": soon}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"conv": "#side", "text": "x", "send_at": soon}),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                json!({"conv": "@nobody", "text": "x", "send_at": soon}),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                json!({"conv": "#lab", "reply_to": "s1", "text": "x", "send_at": soon}),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                json!({"conv": "#lab", "text": "x".repeat(MAX_TEXT_BYTES + 1), "send_at": soon}),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
         ] {
             let (s, b) = post(body.clone()).await;
             assert_eq!(s, want, "{body} -> {b}");
         }
         for i in 0..MAX_PENDING {
-            let (s, _) = post(json!({"conv": "#lab", "text": format!("m{i}"), "send_at": soon})).await;
+            let (s, _) =
+                post(json!({"conv": "#lab", "text": format!("m{i}"), "send_at": soon})).await;
             assert_eq!(s, StatusCode::CREATED);
         }
         let (s, b) = post(json!({"conv": "#lab", "text": "full", "send_at": soon})).await;
@@ -2778,44 +2978,47 @@ mod tests {
         let (s, b) = fx.get("/v1/scheduled", Some(&alice)).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
         assert_eq!(b["error"], "scheduled send is not configured");
-        assert_eq!(fx.get("/v1/scheduled", None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            fx.get("/v1/scheduled", None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     // ------------------------------------------------------------ worker, fake IRC peer
 
     #[derive(Clone, Copy, Default)]
-    struct Script {
-        sasl_fail: bool,
-        join_error: bool,
-        privmsg_error: bool,
-        no_message_tags: bool,
+    pub(crate) struct Script {
+        pub(crate) sasl_fail: bool,
+        pub(crate) join_error: bool,
+        pub(crate) privmsg_error: bool,
+        pub(crate) no_message_tags: bool,
         /// Offer `batch` and `draft/multiline` (ircd org mode).
-        multiline: bool,
+        pub(crate) multiline: bool,
         /// Answer `BATCH -` with `FAIL BATCH MULTILINE_MAX_BYTES`.
-        batch_fail: bool,
+        pub(crate) batch_fail: bool,
         /// Refuse a `CAP REQ` that asks for `draft/multiline`.
-        nak_multiline: bool,
+        pub(crate) nak_multiline: bool,
         /// The channel was renamed to this: a `JOIN` of any other name is
         /// redirected (`470` and a server-side join, or with
         /// `fail_join_renamed` a `FAIL JOIN CHANNEL_RENAMED`).
-        renamed_to: Option<&'static str>,
-        fail_join_renamed: bool,
+        pub(crate) renamed_to: Option<&'static str>,
+        pub(crate) fail_join_renamed: bool,
     }
 
     type Lines = Arc<Mutex<Vec<String>>>;
 
-    struct Peer {
-        url: UpstreamUrl,
+    pub(crate) struct Peer {
+        pub(crate) url: UpstreamUrl,
         lines: Lines,
         conns: Arc<AtomicUsize>,
     }
 
     impl Peer {
-        fn lines(&self) -> Vec<String> {
+        pub(crate) fn lines(&self) -> Vec<String> {
             self.lines.lock().unwrap().clone()
         }
 
-        fn conns(&self) -> usize {
+        pub(crate) fn conns(&self) -> usize {
             self.conns.load(Ordering::SeqCst)
         }
     }
@@ -2823,7 +3026,11 @@ mod tests {
     /// What a dsc-ircd-like server answers to one client line.
     fn reply(script: Script, nick: &mut String, line: &str) -> (Vec<String>, bool) {
         let m = parse_line(line).unwrap();
-        let n = if nick.is_empty() { "*".to_string() } else { nick.clone() };
+        let n = if nick.is_empty() {
+            "*".to_string()
+        } else {
+            nick.clone()
+        };
         let out = match m.command.as_str() {
             "CAP" => match m.param(0) {
                 "LS" => vec![
@@ -2862,7 +3069,10 @@ mod tests {
             ],
             "PING" => vec![format!(":srv PONG srv :{}", m.last())],
             "JOIN" if script.join_error => {
-                vec![format!(":srv 473 {n} {} :Cannot join channel (+i)", m.param(0))]
+                vec![format!(
+                    ":srv 473 {n} {} :Cannot join channel (+i)",
+                    m.param(0)
+                )]
             }
             "JOIN" if script.renamed_to.is_some_and(|to| m.param(0) != to) => {
                 let to = script.renamed_to.unwrap_or_default();
@@ -2873,7 +3083,10 @@ mod tests {
                     )]
                 } else {
                     vec![
-                        format!(":srv 470 {n} {} {to} :The channel has been renamed", m.param(0)),
+                        format!(
+                            ":srv 470 {n} {} {to} :The channel has been renamed",
+                            m.param(0)
+                        ),
                         format!(":{n}!{n}@dsc.local JOIN {to}"),
                         format!(":srv 366 {n} {to} :End of /NAMES list."),
                     ]
@@ -2888,7 +3101,10 @@ mod tests {
                     .to_string(),
             ],
             "PRIVMSG" if script.privmsg_error => {
-                vec![format!(":srv 404 {n} {} :Cannot send to channel", m.param(0))]
+                vec![format!(
+                    ":srv 404 {n} {} :Cannot send to channel",
+                    m.param(0)
+                )]
             }
             "QUIT" => return (vec![format!("ERROR :Closing Link: {n} (Quit)")], true),
             _ => vec![],
@@ -2948,7 +3164,10 @@ mod tests {
                 }
             }
         }
-        lines.lock().unwrap().push(format!("WS-HANDSHAKE irc={proto}"));
+        lines
+            .lock()
+            .unwrap()
+            .push(format!("WS-HANDSHAKE irc={proto}"));
         let resp = format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
              Sec-WebSocket-Accept: {}\r\nSec-WebSocket-Protocol: irc\r\n\r\n",
@@ -2956,7 +3175,10 @@ mod tests {
         );
         s.get_mut().write_all(resp.as_bytes()).await.unwrap();
         // A ping first: the client must answer it with a pong.
-        s.get_mut().write_all(&server_frame(0x9, b"hi")).await.unwrap();
+        s.get_mut()
+            .write_all(&server_frame(0x9, b"hi"))
+            .await
+            .unwrap();
         let mut nick = String::new();
         loop {
             let mut h = [0u8; 2];
@@ -2988,7 +3210,11 @@ mod tests {
                     lines.lock().unwrap().push(line.clone());
                     let (out, close) = reply(script, &mut nick, &line);
                     for o in out {
-                        if s.get_mut().write_all(&server_frame(0x1, o.as_bytes())).await.is_err() {
+                        if s.get_mut()
+                            .write_all(&server_frame(0x1, o.as_bytes()))
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -3001,7 +3227,7 @@ mod tests {
         }
     }
 
-    async fn fake_irc(script: Script, ws: bool) -> Peer {
+    pub(crate) async fn fake_irc(script: Script, ws: bool) -> Peer {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let lines: Lines = Arc::default();
@@ -3070,7 +3296,11 @@ mod tests {
         let exp: u64 = ticket[2].parse().unwrap();
         assert!(exp > unix_now() && exp <= unix_now() + WORKER_TICKET_TTL + 1);
         let key = TicketKey::new(TEST_SECRET, None).unwrap();
-        assert_eq!(ticket[3], key.sign("alice", exp), "a valid ticket, never a password");
+        assert_eq!(
+            ticket[3],
+            key.sign("alice", exp),
+            "a valid ticket, never a password"
+        );
         assert!(!plain.contains("alice-pw"));
     }
 
@@ -3082,24 +3312,50 @@ mod tests {
         // Renamed after queueing, before the sidecar ingested the RENAME:
         // the server redirects the JOIN and the message goes to the new name.
         for fail in [false, true] {
-            let script = Script { renamed_to: Some("#Lab2"), fail_join_renamed: fail, ..Script::default() };
+            let script = Script {
+                renamed_to: Some("#Lab2"),
+                fail_join_renamed: fail,
+                ..Script::default()
+            };
             let peer = fake_irc(script, false).await;
             let id = queue(&fx, &Conv::channel("#lab"), "", "hello again", now);
-            run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN).await.unwrap();
+            run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN)
+                .await
+                .unwrap();
             let r = row(&fx, id);
             assert_eq!(r.status, "sent", "{r:?}");
             let lines = peer.lines();
-            assert!(lines.contains(&"PRIVMSG #Lab2 :hello again".to_string()), "{lines:?}");
-            assert_eq!(lines.iter().any(|l| l == "JOIN #Lab2"), fail, "joins the new name itself only after FAIL");
+            assert!(
+                lines.contains(&"PRIVMSG #Lab2 :hello again".to_string()),
+                "{lines:?}"
+            );
+            assert_eq!(
+                lines.iter().any(|l| l == "JOIN #Lab2"),
+                fail,
+                "joins the new name itself only after FAIL"
+            );
         }
         // Queued for the old name, delivered after the rename was ingested:
         // the row moved, and the worker joins the new spelling at once.
         let id = queue(&fx, &Conv::channel("#lab"), "", "after ingest", now);
         fx.feed(rec("r1", "RENAME", "alice", "#lab", "#Lab2", json!({})));
-        let peer = fake_irc(Script { renamed_to: Some("#Lab2"), ..Script::default() }, false).await;
-        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN).await.unwrap();
+        let peer = fake_irc(
+            Script {
+                renamed_to: Some("#Lab2"),
+                ..Script::default()
+            },
+            false,
+        )
+        .await;
+        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN)
+            .await
+            .unwrap();
         let r = row(&fx, id);
-        assert_eq!((r.status.as_str(), r.conv.as_str()), ("sent", "#lab2"), "{r:?}");
+        assert_eq!(
+            (r.status.as_str(), r.conv.as_str()),
+            ("sent", "#lab2"),
+            "{r:?}"
+        );
         let lines = peer.lines();
         assert!(lines.contains(&"JOIN #Lab2".to_string()), "{lines:?}");
         assert!(lines.contains(&"PRIVMSG #Lab2 :after ingest".to_string()));
@@ -3112,15 +3368,31 @@ mod tests {
         let peer = fake_irc(Script::default(), false).await;
         let ctx = worker_ctx(&fx, peer.url.clone()).with_changes(Arc::clone(&fx.state.changes));
         let now = now_ms();
-        let id = queue(&fx, &Conv::channel("#lab"), "c2", "first line\nsecond line", now);
-        let later = queue(&fx, &Conv::dm("alice", "bob"), "", "not yet", now + 10 * MIN);
+        let id = queue(
+            &fx,
+            &Conv::channel("#lab"),
+            "c2",
+            "first line\nsecond line",
+            now,
+        );
+        let later = queue(
+            &fx,
+            &Conv::dm("alice", "bob"),
+            "",
+            "not yet",
+            now + 10 * MIN,
+        );
 
         assert_eq!(run_once(&ctx, now).await.unwrap(), 0, "nothing is due yet");
         assert_eq!(peer.conns(), 0);
         let hints_before = fx.state.changes.topics_since(0).len();
         assert_eq!(run_once(&ctx, now + MIN).await.unwrap(), 1);
         let hints = fx.state.changes.topics_since(0);
-        assert_eq!(hints.len(), hints_before + 1, "one hint per recorded outcome");
+        assert_eq!(
+            hints.len(),
+            hints_before + 1,
+            "one hint per recorded outcome"
+        );
         assert_eq!(
             hints.last().unwrap(),
             &("scheduled", crate::changes::Scope::account("alice"))
@@ -3131,7 +3403,10 @@ mod tests {
         assert_eq!(row(&fx, later).status, "pending");
 
         let lines = peer.lines();
-        assert_eq!(lines[..3], ["CAP LS 302", "NICK alice", "USER alice 0 * :Scheduled send"]);
+        assert_eq!(
+            lines[..3],
+            ["CAP LS 302", "NICK alice", "USER alice 0 * :Scheduled send"]
+        );
         assert!(lines.contains(&"CAP REQ :sasl message-tags".to_string()));
         assert_ticket_login(&lines);
         let join = lines.iter().position(|l| l == "JOIN #lab").expect("joined");
@@ -3148,7 +3423,14 @@ mod tests {
         assert!(lines.contains(&format!("PING :dsc-sched-{id}")));
 
         // A DM: no JOIN, no reply tag, no message-tags needed.
-        let peer2 = fake_irc(Script { no_message_tags: true, ..Script::default() }, false).await;
+        let peer2 = fake_irc(
+            Script {
+                no_message_tags: true,
+                ..Script::default()
+            },
+            false,
+        )
+        .await;
         let ctx2 = worker_ctx(&fx, peer2.url.clone());
         assert_eq!(run_once(&ctx2, now + 11 * MIN).await.unwrap(), 1);
         assert_eq!(row(&fx, later).status, "sent");
@@ -3197,7 +3479,10 @@ mod tests {
             lines.contains(&"@+draft/reply=c2;+dsc/broadcast PRIVMSG #lab :wide".to_string()),
             "{lines:?}"
         );
-        assert!(lines.contains(&"PRIVMSG #lab :plain".to_string()), "{lines:?}");
+        assert!(
+            lines.contains(&"PRIVMSG #lab :plain".to_string()),
+            "{lines:?}"
+        );
     }
 
     #[tokio::test]
@@ -3212,7 +3497,10 @@ mod tests {
         assert_eq!(row(&fx, id).status, "sent", "{:?}", row(&fx, id));
         let lines = peer.lines();
         assert_eq!(lines[0], "WS-HANDSHAKE irc=true");
-        assert!(lines.contains(&"WS-PONG hi".to_string()), "answered the ping: {lines:?}");
+        assert!(
+            lines.contains(&"WS-PONG hi".to_string()),
+            "answered the ping: {lines:?}"
+        );
         assert!(lines.contains(&"PRIVMSG #lab :over websocket".to_string()));
         assert_ticket_login(&lines);
     }
@@ -3221,13 +3509,26 @@ mod tests {
     async fn multiline_server_gets_one_batch() {
         let fx = Fx::with_scheduled();
         seed(&fx);
-        let peer = fake_irc(Script { multiline: true, ..Script::default() }, false).await;
+        let peer = fake_irc(
+            Script {
+                multiline: true,
+                ..Script::default()
+            },
+            false,
+        )
+        .await;
         let ctx = worker_ctx(&fx, peer.url.clone());
         let now = now_ms();
         let long = "word ".repeat(100);
         let text = format!("Para one\n\nPara two  \n{}", long.trim_end());
         let id = queue(&fx, &Conv::channel("#lab"), "c2", &text, now);
-        let short = queue(&fx, &Conv::dm("alice", "bob"), "", "just one line", now + 2 * MIN);
+        let short = queue(
+            &fx,
+            &Conv::dm("alice", "bob"),
+            "",
+            "just one line",
+            now + 2 * MIN,
+        );
         assert_eq!(run_once(&ctx, now + MIN).await.unwrap(), 1);
         assert_eq!(row(&fx, id).status, "sent", "{:?}", row(&fx, id));
 
@@ -3237,23 +3538,48 @@ mod tests {
             .iter()
             .position(|l| *l == format!("@+draft/reply=c2 BATCH +s{id} draft/multiline #lab"))
             .expect("opening BATCH with the reply tag");
-        let close = lines.iter().position(|l| *l == format!("BATCH -s{id}")).expect("closed");
+        let close = lines
+            .iter()
+            .position(|l| *l == format!("BATCH -s{id}"))
+            .expect("closed");
         let body: Vec<&String> = lines[open + 1..close].iter().collect();
         assert_eq!(body[0], &format!("@batch=s{id} PRIVMSG #lab :Para one"));
         assert_eq!(body[1], &format!("@batch=s{id} PRIVMSG #lab :"));
         assert_eq!(body[2], &format!("@batch=s{id} PRIVMSG #lab :Para two"));
-        assert!(body[4].starts_with(&format!("@batch=s{id};draft/multiline-concat PRIVMSG #lab :")));
+        assert!(body[4].starts_with(&format!(
+            "@batch=s{id};draft/multiline-concat PRIVMSG #lab :"
+        )));
         let rebuilt: String = body[3..]
             .iter()
             .map(|l| l.split_once(" :").unwrap().1)
             .collect();
         assert_eq!(rebuilt, long.trim_end(), "concat pieces rebuild the line");
-        assert!(!lines.iter().any(|l| l.starts_with("@+draft/reply=c2 PRIVMSG")));
-        assert!(close < lines.iter().position(|l| *l == format!("PING :dsc-sched-{id}")).unwrap());
+        assert!(!lines
+            .iter()
+            .any(|l| l.starts_with("@+draft/reply=c2 PRIVMSG")));
+        assert!(
+            close
+                < lines
+                    .iter()
+                    .position(|l| *l == format!("PING :dsc-sched-{id}"))
+                    .unwrap()
+        );
 
         // A single short line stays one plain PRIVMSG, without the batch caps.
-        let peer2 = fake_irc(Script { multiline: true, ..Script::default() }, false).await;
-        assert_eq!(run_once(&worker_ctx(&fx, peer2.url.clone()), now + 3 * MIN).await.unwrap(), 1);
+        let peer2 = fake_irc(
+            Script {
+                multiline: true,
+                ..Script::default()
+            },
+            false,
+        )
+        .await;
+        assert_eq!(
+            run_once(&worker_ctx(&fx, peer2.url.clone()), now + 3 * MIN)
+                .await
+                .unwrap(),
+            1
+        );
         assert_eq!(row(&fx, short).status, "sent");
         let lines = peer2.lines();
         assert!(lines.contains(&"CAP REQ :sasl".to_string()));
@@ -3270,21 +3596,43 @@ mod tests {
         let bob = Conv::dm("alice", "bob");
 
         // FAIL BATCH: the row fails with the server's reason.
-        let peer = fake_irc(Script { multiline: true, batch_fail: true, ..Script::default() }, false).await;
+        let peer = fake_irc(
+            Script {
+                multiline: true,
+                batch_fail: true,
+                ..Script::default()
+            },
+            false,
+        )
+        .await;
         let id = queue(&fx, &lab, "", "one\ntwo", now);
-        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN).await.unwrap();
+        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN)
+            .await
+            .unwrap();
         let r = row(&fx, id);
         assert_eq!(r.status, "failed");
         assert_eq!(
             r.error.as_deref(),
             Some("The IRC server refused the message: Multiline batch max-bytes exceeded")
         );
-        assert!(peer.lines().contains(&"CAP REQ :sasl message-tags batch draft/multiline".to_string()));
+        assert!(peer
+            .lines()
+            .contains(&"CAP REQ :sasl message-tags batch draft/multiline".to_string()));
 
         // NAK for multiline: retried without it, sent the old way.
-        let peer = fake_irc(Script { multiline: true, nak_multiline: true, ..Script::default() }, false).await;
+        let peer = fake_irc(
+            Script {
+                multiline: true,
+                nak_multiline: true,
+                ..Script::default()
+            },
+            false,
+        )
+        .await;
         let id = queue(&fx, &bob, "", "first\n\nsecond", now + MIN);
-        run_once(&worker_ctx(&fx, peer.url.clone()), now + 2 * MIN).await.unwrap();
+        run_once(&worker_ctx(&fx, peer.url.clone()), now + 2 * MIN)
+            .await
+            .unwrap();
         assert_eq!(row(&fx, id).status, "sent", "{:?}", row(&fx, id));
         let lines = peer.lines();
         assert!(lines.contains(&"CAP REQ :sasl".to_string()));
@@ -3295,16 +3643,31 @@ mod tests {
         let tall = "line\n".repeat(MAX_LINES + 5);
         let peer = fake_irc(Script::default(), false).await;
         let id = queue(&fx, &lab, "", &tall, now + 2 * MIN);
-        run_once(&worker_ctx(&fx, peer.url.clone()), now + 3 * MIN).await.unwrap();
+        run_once(&worker_ctx(&fx, peer.url.clone()), now + 3 * MIN)
+            .await
+            .unwrap();
         let r = row(&fx, id);
         assert_eq!(r.status, "failed");
         assert_eq!(r.error.as_deref(), Some(NO_MULTILINE));
-        assert!(!peer.lines().iter().any(|l| l.contains("PRIVMSG") || l.starts_with("CAP REQ")));
+        assert!(!peer
+            .lines()
+            .iter()
+            .any(|l| l.contains("PRIVMSG") || l.starts_with("CAP REQ")));
 
         // Multiline NAK with a text the old split cannot carry.
-        let peer = fake_irc(Script { multiline: true, nak_multiline: true, ..Script::default() }, false).await;
+        let peer = fake_irc(
+            Script {
+                multiline: true,
+                nak_multiline: true,
+                ..Script::default()
+            },
+            false,
+        )
+        .await;
         let id = queue(&fx, &lab, "", &tall, now + 3 * MIN);
-        run_once(&worker_ctx(&fx, peer.url.clone()), now + 4 * MIN).await.unwrap();
+        run_once(&worker_ctx(&fx, peer.url.clone()), now + 4 * MIN)
+            .await
+            .unwrap();
         let r = row(&fx, id);
         assert_eq!(r.status, "failed");
         assert_eq!(r.error.as_deref(), Some(NO_MULTILINE));
@@ -3319,9 +3682,18 @@ mod tests {
         let lab = Conv::channel("#lab");
 
         // The channel refuses the message (archived, moderated, ...).
-        let peer = fake_irc(Script { privmsg_error: true, ..Script::default() }, false).await;
+        let peer = fake_irc(
+            Script {
+                privmsg_error: true,
+                ..Script::default()
+            },
+            false,
+        )
+        .await;
         let id = queue(&fx, &lab, "", "refused", now);
-        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN).await.unwrap();
+        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN)
+            .await
+            .unwrap();
         let r = row(&fx, id);
         assert_eq!(r.status, "failed");
         assert_eq!(
@@ -3330,27 +3702,54 @@ mod tests {
         );
 
         // The daemon refuses the ticket.
-        let peer = fake_irc(Script { sasl_fail: true, ..Script::default() }, false).await;
+        let peer = fake_irc(
+            Script {
+                sasl_fail: true,
+                ..Script::default()
+            },
+            false,
+        )
+        .await;
         let id = queue(&fx, &lab, "", "no ticket", now);
-        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN).await.unwrap();
+        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN)
+            .await
+            .unwrap();
         let r = row(&fx, id);
         assert_eq!(r.status, "failed");
         assert!(r.error.unwrap().contains("refused the session ticket"));
         assert!(!peer.lines().iter().any(|l| l.contains("PRIVMSG")));
 
         // JOIN is refused.
-        let peer = fake_irc(Script { join_error: true, ..Script::default() }, false).await;
+        let peer = fake_irc(
+            Script {
+                join_error: true,
+                ..Script::default()
+            },
+            false,
+        )
+        .await;
         let id = queue(&fx, &lab, "", "cannot join", now);
-        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN).await.unwrap();
+        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN)
+            .await
+            .unwrap();
         let r = row(&fx, id);
         assert_eq!(r.status, "failed");
         assert!(r.error.unwrap().starts_with("Could not join #lab"));
         assert!(!peer.lines().iter().any(|l| l.contains("PRIVMSG")));
 
         // A thread reply needs message-tags.
-        let peer = fake_irc(Script { no_message_tags: true, ..Script::default() }, false).await;
+        let peer = fake_irc(
+            Script {
+                no_message_tags: true,
+                ..Script::default()
+            },
+            false,
+        )
+        .await;
         let id = queue(&fx, &lab, "c2", "threaded", now);
-        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN).await.unwrap();
+        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN)
+            .await
+            .unwrap();
         assert!(row(&fx, id).error.unwrap().contains("message-tags"));
 
         // Nothing listens.
@@ -3358,17 +3757,27 @@ mod tests {
         let port = closed.local_addr().unwrap().port();
         drop(closed);
         let id = queue(&fx, &lab, "", "nobody home", now);
-        let url = UpstreamUrl { scheme: Scheme::Irc, host: "127.0.0.1".into(), port, path: "/".into() };
+        let url = UpstreamUrl {
+            scheme: Scheme::Irc,
+            host: "127.0.0.1".into(),
+            port,
+            path: "/".into(),
+        };
         run_once(&worker_ctx(&fx, url), now + MIN).await.unwrap();
         let r = row(&fx, id);
         assert_eq!(r.status, "failed");
-        assert!(r.error.unwrap().starts_with("Could not reach the IRC server"));
+        assert!(r
+            .error
+            .unwrap()
+            .starts_with("Could not reach the IRC server"));
 
         // Alice left #lab after scheduling: nothing is sent, nobody is contacted.
         let peer = fake_irc(Script::default(), false).await;
         let id = queue(&fx, &lab, "", "after leaving", now);
         fx.feed(rec("p1", "PART", "alice", "#lab", "", json!({})));
-        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN).await.unwrap();
+        run_once(&worker_ctx(&fx, peer.url.clone()), now + MIN)
+            .await
+            .unwrap();
         let r = row(&fx, id);
         assert_eq!(r.status, "failed");
         assert_eq!(
@@ -3399,7 +3808,10 @@ mod tests {
         let (s, b) = fx
             .send("DELETE", &format!("/v1/scheduled/{id}"), Some(&alice), None)
             .await;
-        assert_eq!((s, b["status"].as_str()), (StatusCode::OK, Some("canceled")));
+        assert_eq!(
+            (s, b["status"].as_str()),
+            (StatusCode::OK, Some("canceled"))
+        );
 
         assert_eq!(run_once(&ctx, now_ms() + 2 * MIN).await.unwrap(), 0);
         assert_eq!(peer.conns(), 0, "the IRC server was never contacted");
@@ -3442,7 +3854,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(status, "sent");
-        assert!(peer.lines().contains(&"PRIVMSG bob :right away".to_string()));
+        assert!(peer
+            .lines()
+            .contains(&"PRIVMSG bob :right away".to_string()));
         worker.stop().await;
     }
 }

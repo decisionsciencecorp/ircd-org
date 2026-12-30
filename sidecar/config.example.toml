@@ -123,6 +123,31 @@ max_upload_bytes = 20971520
 # members = ["alice", "bob"]
 # description = "Pager rota"
 
+# Incoming webhooks (optional, repeatable). An outside tool (CI, monitoring,
+# a deploy script) sends POST /api/v1/hooks/<name> with
+# "Authorization: Bearer <token>" and {"text": "..."}; the message appears
+# from a bot account. Needs session_secret_file and irc_upstream above:
+# delivery signs in with a session ticket, like scheduled send, and never
+# uses the bot's password.
+#
+# The bot account is its own [[accounts]] entry in dsc-ircd (a random
+# password nobody is given). One bot account per integration; never a
+# person's account, and never one an IRC bot program also uses.
+#
+# Only the token's SHA-256 goes here. Generate the token on the host into a
+# 0600 file, hash it, hand it to the tool's secret store, then delete the
+# file. See docs/dev/operations.md. Restart the sidecar after any change.
+#
+# [[integrations]]
+# name = "deploys"                       # URL segment: /api/v1/hooks/deploys
+# account = "deploy-bot"                 # must exist in accounts_file
+# display_name = "Deploys"               # shown instead of the account name
+# token_sha256 = "REPLACE_WITH_SHA256_OF_TOKEN"   # 64 hex characters
+# destinations = ["#deploys", "#ops"]    # #channel, or @account for DMs
+# default_destination = "#deploys"       # used when a request has no "to"
+# allow_broadcast = false                # refuse @channel, @here, @everyone
+# enabled = true                         # false: every request gets 401
+
 # Web Push (optional). Without this section push is off and the
 # /v1/push routes answer 404. Keep this table last: TOML keys after it
 # would belong to it.

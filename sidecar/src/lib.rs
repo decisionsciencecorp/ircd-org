@@ -23,6 +23,8 @@
 //! to the new name and keep the old names as aliases.
 //! Link previews are fetched by another background worker behind an SSRF
 //! guard and served from the sidecar, so browsers never contact linked sites.
+//! Incoming webhooks (`[[integrations]]`) let an outside tool post text as a
+//! bot account; a worker delivers it the same way scheduled send does.
 //! It never writes to the event log and never reads dsc-ircd's own history
 //! database.
 
@@ -40,6 +42,7 @@ pub mod emoji;
 pub mod files;
 pub mod group_dms;
 pub mod groups;
+pub mod hooks;
 pub mod ingest;
 pub mod messages;
 pub mod ops;
@@ -82,6 +85,7 @@ pub struct Running {
     ingest: ingest::IngestHandle,
     push: Option<push::Worker>,
     scheduled: Option<scheduled::Worker>,
+    hooks: Option<hooks::Worker>,
     reminders: reminders::Worker,
     previews: Option<previews::Worker>,
     changes: Arc<changes::Hub>,
@@ -107,6 +111,9 @@ impl Running {
         if let Some(worker) = self.scheduled {
             worker.stop().await;
         }
+        if let Some(worker) = self.hooks {
+            worker.stop().await;
+        }
         self.reminders.stop().await;
         if let Some(worker) = self.previews {
             worker.stop().await;
@@ -122,12 +129,22 @@ impl Running {
 
 /// Open the database, load accounts, bind, and start serving and ingesting.
 pub async fn start(cfg: &Config) -> Result<Running> {
-    let accounts = auth::Accounts::load(&cfg.accounts_file)?;
+    let mut accounts = auth::Accounts::load(&cfg.accounts_file)?;
     if accounts.is_empty() {
         tracing::warn!("no accounts configured; nobody can log in");
     }
+    // Incoming webhooks: every bot account and DM destination must exist,
+    // and a bot account never signs in to the API.
+    let hooks = Arc::new(hooks::Hooks::from_config(cfg, &accounts)?);
+    accounts.refuse_sign_in(&hooks.accounts());
     let api_conn = store::open(&cfg.db)?;
     groups::sync_config(&api_conn, &cfg.groups)?;
+    hooks::sync_destinations(&api_conn, &hooks, scheduled::now_ms())?;
+    // Deliveries a stopped worker left in flight are failed, never resent.
+    let recovered = hooks::recover(&api_conn, !hooks.is_empty(), scheduled::now_ms())?;
+    if recovered > 0 {
+        tracing::warn!(recovered, "webhook deliveries interrupted by a restart");
+    }
     let ingest_conn = store::open(&cfg.db)?;
     let files_dir = cfg.files_dir();
     files::prepare_dir(&files_dir)?;
@@ -173,6 +190,24 @@ pub async fn start(cfg: &Config) -> Result<Running> {
             Some((Arc::new(scheduled::Scheduler::new()), ctx))
         }
         None => None,
+    };
+    // Webhook delivery: its own connection, upstream, and ticket key.
+    let hooks_ctx = if hooks.is_empty() {
+        None
+    } else {
+        let upstream = scheduled::Upstream::from_config(cfg)?
+            .context("[[integrations]] needs irc_upstream")?;
+        let secret = cfg
+            .session_secret_file
+            .as_ref()
+            .context("[[integrations]] needs session_secret_file")?;
+        Some(hooks::Ctx::new(
+            store::open(&cfg.db)?,
+            upstream,
+            auth::TicketKey::load(secret)?,
+            cfg.irc_ticket_ttl_secs,
+            Arc::clone(&hooks),
+        ))
     };
     // Reminders fire whether or not push is configured (in-app first).
     let reminders_conn = store::open(&cfg.db)?;
@@ -236,6 +271,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         }
         None => (None, None),
     };
+    let hooks_worker = hooks_ctx.map(hooks::spawn_worker);
     let state = Arc::new(api::AppState {
         db: Mutex::new(api_conn),
         sessions,
@@ -252,6 +288,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         groups: groups::Settings::from_config(cfg),
         changes: Arc::clone(&changes),
         link_previews: previews_on,
+        hooks: Arc::clone(&hooks),
     });
     let state_tickets = state.tickets.is_some();
     let app = api::router(state);
@@ -271,6 +308,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         scheduled = scheduled_worker.is_some(),
         persist_sessions = cfg.persist_sessions,
         link_previews = previews_worker.is_some(),
+        integrations = hooks.list().len(),
         "toight-sidecar listening"
     );
     Ok(Running {
@@ -280,6 +318,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         ingest,
         push: push_worker,
         scheduled: scheduled_worker,
+        hooks: hooks_worker,
         reminders: reminders_worker,
         previews: previews_worker,
         changes,

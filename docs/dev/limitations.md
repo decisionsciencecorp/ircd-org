@@ -34,6 +34,19 @@ Current limits of Toight, as of this version. Each one follows from the code or 
 - **No end-to-end encryption.**
 - **No native desktop or iOS app.** iOS users can install the PWA where the browser supports it.
 
+## Incoming webhooks
+
+Slice 1 covers incoming webhooks only. See [integrations-design.md](integrations-design.md).
+
+- **Text only, one way.** No outgoing webhooks, interactive bots, slash commands, buttons, or file posts. Replies to a bot go nowhere.
+- **No Slack, GitHub, or HMAC-signed formats.** Tools send Toight's own JSON with a bearer token.
+- **No token in the URL.** Tools that can only call a URL cannot post.
+- **No delivery status or retries.** `202` means queued. A failed delivery is logged and dropped.
+- **No per-person mute of a bot**, no admin screen, and no marketplace. Integrations are config entries, and changes need a sidecar restart (and a dsc-ircd restart for a new bot account).
+- **Join and quit noise.** Each delivery signs the bot in and out, so members may see it connect and leave.
+- **One connection per account.** Deliveries run one at a time. A bot account must not also be used by another program.
+- **A kick is honoured once ingested.** If a delivery starts in the moment between a kick and the sidecar reading it from the event log, that one delivery can rejoin the bot.
+
 ## Web client
 
 - **Needs a modern browser** with ES modules. Web Push needs HTTPS, a service worker, and the Push API.

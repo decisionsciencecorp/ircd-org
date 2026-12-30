@@ -14,6 +14,7 @@
 - [Copy a link to a message](#copy-a-link-to-a-message)
 - [Forward a message](#forward-a-message)
 - [Reminders](#reminders)
+- [Messages from apps](#messages-from-apps)
 
 ## Message actions
 
@@ -152,3 +153,9 @@ A leading "to" is dropped from the reminder text.
 **Manage reminders** in the **Reminders** section at the top of **Later**: **View**, **Done**, **Reschedule** (or **Remind again** for a finished one), and the trash button to delete.
 
 Limits: a reminder must be in the future and within one year; a **Date and time** you enter in the dialog must be at least a minute away. Notes can be up to 1,000 characters. You can have up to 200 open reminders. If the message is deleted or you leave its conversation, the reminder keeps only your note.
+
+## Messages from apps
+
+A name with an **App** label belongs to an outside tool, such as a build server or a monitoring system, that your administrator connected. Its profile card says: "Posts from an outside tool. Replies are not sent back."
+
+You can reply in a thread, react, and search its messages like any others, but the tool does not see them. A channel operator can remove the app from a channel; see [Remove an app](channel-admin.md#remove-an-app).

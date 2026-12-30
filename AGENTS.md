@@ -45,6 +45,7 @@ Ask in one or two short rounds. Offer the default each time, and skip questions 
 | Largest file upload? | 20 MiB | `max_upload_bytes` and the proxy limits. |
 | Android app, installed web app, or browser only? Google push acceptable? | Installed web app | [Section 8](#8-android-app-optional). |
 | Will anyone also connect with an ordinary IRC client? | No | An extra TLS listener. |
+| Should outside tools (CI, monitoring) post into chat? | No | `[[integrations]]`, one bot account each. Needs `session_secret_file` and `irc_upstream`. |
 | Where should encrypted backups go? | Ask | [Backups](#backups). |
 
 ### Say up front what it cannot do
@@ -237,6 +238,30 @@ push_preview = false
 - Push needs outbound HTTPS to the browser vendors' push services. Use the user's real contact address. The key file is created on first start; back it up.
 - Define groups in `[[groups]]`. `group_admins` only grants access to the HTTP API for groups.
 - Each scheduled delivery briefly replaces the author's connection. The web client reconnects.
+
+### Incoming webhooks (optional)
+
+For each outside tool, add a bot account to the dsc-ircd config with the account script in section 5 and give its password to nobody. Never use a person's account. Then generate the token on the host, so it never reaches chat or a command line:
+
+```bash
+umask 077
+head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /root/deploys.token
+tr -d '\n' < /root/deploys.token | sha256sum | cut -d' ' -f1
+```
+
+Put only that hash in the sidecar config, after the plain keys:
+
+```toml
+[[integrations]]
+name = "deploys"
+account = "deploy-bot"
+display_name = "Deploys"
+token_sha256 = "REPLACE_WITH_SHA256_OF_TOKEN"
+destinations = ["#deploys"]
+default_destination = "#deploys"
+```
+
+Restart dsc-ircd and the sidecar. Tell the user where the token file is so they can put it in the tool's secret store, then delete it. The tool posts with `POST https://chat.example.com/api/v1/hooks/deploys` and `Authorization: Bearer <token>`. Steps, rotation, and turning one off: https://github.com/decisionsciencecorp/ircd-org/blob/main/docs/dev/operations.md#integrations-incoming-webhooks
 
 Every key: https://github.com/decisionsciencecorp/ircd-org/blob/main/docs/dev/configuration.md
 

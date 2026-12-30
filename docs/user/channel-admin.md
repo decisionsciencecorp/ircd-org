@@ -7,6 +7,7 @@ This page is for **channel operators**: the people who manage a channel. Group m
 - [Who is an operator](#who-is-an-operator)
 - [Make someone an operator](#make-someone-an-operator)
 - [Remove or ban someone](#remove-or-ban-someone)
+- [Remove an app](#remove-an-app)
 - [See and lift bans](#see-and-lift-bans)
 - [Channel settings](#channel-settings)
 - [Rename a channel](#rename-a-channel)
@@ -49,6 +50,10 @@ Notes:
 
 - On a server set up for Toight, you can remove people who are offline. That also takes away their operator status, and in a private channel they need a new invitation to come back.
 - You cannot moderate yourself, and there is no moderation in group messages.
+
+## Remove an app
+
+An app (a name with an **App** label) is removed like a person: **Remove *name* from channel**, or `/kick name`. It then stays out: its posts to this channel are refused, and it does not rejoin by itself. Inviting it does not bring it back; ask your administrator.
 
 ## See and lift bans
 

@@ -71,7 +71,7 @@ import { $, clear, h, setText } from './dom.js';
 import { createEmojiPicker } from './emoji-picker.js';
 import { hydrateIcons, icon } from './icons.js';
 import { renderMessages } from './messages-view.js';
-import { avatarNode, createProfileEditor, createStatusEditor, profileCard, statusBadge } from './profile-ui.js';
+import { appBadge, avatarNode, createProfileEditor, createStatusEditor, profileCard, statusBadge } from './profile-ui.js';
 import { createNotifySettings } from './notify-settings.js';
 import { createScheduleDialog } from './schedule-dialog.js';
 import { createRemindDialog } from './remind-dialog.js';
@@ -2985,6 +2985,7 @@ async function main() {
         ),
         h('span', { class: 'name', title: personName(d.name) !== d.name ? `@${d.name}` : null }, personName(d.name)),
         pausedGlyph(d.name, 'dm-paused'),
+        appBadge(profileView(), d.name, { where: 'dm' }),
         statusBadge(profileView(), d.name, { where: 'dm', customEmoji: emojiView(), now: Date.now() }),
         draftPencil(d.key !== active && features.hasDraft(d)),
         mutedGlyph(flags),
@@ -3220,6 +3221,7 @@ async function main() {
             h('span', { class: presence, dataset: { testid: 'member-presence' } }),
             h('span', { class: 'member-name', title: personName(m.nick) !== m.nick ? `@${m.nick}` : null }, personName(m.nick), isSelfMember ? ' (you)' : ''),
             pausedGlyph(m.nick, 'member-paused'),
+            appBadge(profileView(), m.nick, { where: 'member' }),
             statusBadge(profileView(), m.nick, { where: 'member', customEmoji: emojiView(), now: Date.now() }),
             m.away && m.awayMessage ? h('span', { class: 'away-text' }, m.awayMessage) : null,
             m.op ? h('span', { class: 'badge', title: 'Channel operator' }, 'op') : null,

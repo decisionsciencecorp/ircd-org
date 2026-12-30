@@ -36,17 +36,18 @@ The database runs in WAL mode with a 5-second busy timeout, so readers do not bl
 `start()` in `src/lib.rs`, in order. Any failure stops startup with an error.
 
 1. Load accounts from `accounts_file` (warn if none, or if the file is group/world accessible).
-2. Open the database (create `0600` in a `0700` directory, WAL, schema, migrations).
-3. Sync `[[groups]]` from the config into the database.
-4. Prepare `files_dir`, `emoji_dir`, `avatars_dir` (`0700`).
-5. With `[push]`: load or create the VAPID key. Without it: clear the push outbox.
-6. With `session_secret_file`: load and check the secret (and nonce).
-7. Set up sessions: with `persist_sessions`, load live sessions; otherwise delete stored ones.
-8. With `irc_upstream`: check it, mark interrupted deliveries `failed`, prepare the worker.
-9. Without link previews: clear the preview job queue.
-10. Bind the listener, start the workers and the ingest thread, and serve.
+2. Check `[[integrations]]` against the accounts and mark bot accounts as unable to sign in.
+3. Open the database (create `0600` in a `0700` directory, WAL, schema, migrations).
+4. Sync `[[groups]]` from the config into the database. Sync integration destinations (record when each was first listed, forget removed ones), and mark webhook deliveries left in flight `failed`.
+5. Prepare `files_dir`, `emoji_dir`, `avatars_dir` (`0700`).
+6. With `[push]`: load or create the VAPID key. Without it: clear the push outbox.
+7. With `session_secret_file`: load and check the secret (and nonce).
+8. Set up sessions: with `persist_sessions`, load live sessions; otherwise delete stored ones.
+9. With `irc_upstream`: check it, mark interrupted deliveries `failed`, prepare the worker.
+10. Without link previews: clear the preview job queue.
+11. Bind the listener, start the workers and the ingest thread, and serve.
 
-The log line `toight-sidecar listening` reports the address and which optional parts are on (`push`, `tickets`, `scheduled`, `persist_sessions`, `link_previews`).
+The log line `toight-sidecar listening` reports the address and which optional parts are on (`push`, `tickets`, `scheduled`, `persist_sessions`, `link_previews`) and the number of `integrations`.
 
 ## Module map
 
@@ -73,6 +74,7 @@ All modules live in `sidecar/src/`. Most feature modules own their schema (`migr
 | `quotes.rs` | Forwarded messages: per-caller quote resolution |
 | `drafts.rs` | Composer drafts and the caller's sent messages |
 | `scheduled.rs` | Scheduled send queue and the delivery worker (an IRC client) |
+| `hooks.rs` | Incoming webhooks: `[[integrations]]` checks, `POST /v1/hooks/{name}`, token and rate checks, the delivery queue and worker (reuses the scheduled-send IRC client) |
 | `reminders.rs` | Reminders and their worker |
 | `group_dms.rs` | Group DM metadata (`#gdm-` channels) |
 | `groups.rs` | User groups for `@handle` mentions; broadcast confirm threshold |
@@ -117,8 +119,9 @@ Names are ASCII-lowercased in key columns, so comparisons follow dsc-ircd's `CAS
 | Shared data | `emoji`, `user_groups`, `user_group_members`, `group_dms` |
 | Push | `push_subscriptions`, `push_outbox` |
 | Sessions | `sessions` (token hashes, only with `persist_sessions`) |
+| Incoming webhooks | `hook_deliveries` (queue; text cleared when finished), `hook_destinations` (when each destination was first listed), `member_events` (each account's latest `JOIN`, `PART`, or `KICK` per channel) |
 
-Nothing is pruned from `messages`: the sidecar keeps history for as long as the database exists. Finished scheduled messages and done reminders are deleted 30 days after they finish. The preview cache is bounded (see [Limits](#limits)).
+Nothing is pruned from `messages`: the sidecar keeps history for as long as the database exists. Finished scheduled messages, finished webhook deliveries, and done reminders are deleted 30 days after they finish. The preview cache is bounded (see [Limits](#limits)).
 
 ## Migrations
 
@@ -160,6 +163,7 @@ The ingest thread logs and survives errors; it retries on the next poll.
 |--------|-------|------|------------------|
 | Push delivery (`push.rs`) | Every `poll_ms`, clamped to 50–1000 ms | Sends up to 32 outbox rows at a time: encrypts, signs with VAPID, posts with a 15 s timeout. Holds a push back when the recipient muted the conversation (unless the mute keeps mentions and this one is mention-like), is in do-not-disturb or quiet hours, or set `desktop_mode = "none"`. | Up to 5 attempts with growing delays from 5 s; rows older than 1 hour are dropped. A `404` or `410` from the push service deletes the subscription. Push messages carry a TTL of 24 hours. |
 | Scheduled send (`scheduled.rs`) | Every second, and when a row is added or changed | Claims up to 10 due rows. For each: mints a 2-minute ticket for the author, connects to `irc_upstream` (10 s connect timeout, 30 s for the whole delivery), signs in with SASL PLAIN, joins the channel only if the author is still a member, sends the message (one `draft/multiline` batch when offered, otherwise one `PRIVMSG` per line), waits for `PONG`, and quits. | Marks the row `sent` or `failed` with a readable reason. Rows in progress when the sidecar stopped are marked `failed` at the next start ("may or may not have been delivered"), never sent twice. |
+| Webhook delivery (`hooks.rs`) | Every second, and when a request is queued; only with `[[integrations]]` | Delivers one row at a time, oldest first. Re-checks that the integration is enabled, the destination still listed, the channel not archived, the bot not kicked or parted since the destination was listed, and the thread root still there. Then delivers like scheduled send with a 2-minute ticket for the bot account, joining a channel the bot has never been in. Renamed channels are followed. | Marks the row `sent` or `failed` and clears its text. Failures log `webhook message failed` without text and are never retried. Rows in progress at a stop are failed at the next start; queued rows are failed if no integrations are configured. |
 | Reminders (`reminders.rs`) | Every second | Fires up to 50 due reminders: `pending` becomes `due` in one guarded update, together with a `reminder` push row. Waits while the owner is in do-not-disturb or quiet hours. Publishes a `reminders` change. | The guarded update means a restart neither loses nor repeats a reminder. |
 | Link previews (`previews.rs`) | Every 2 s, and when ingest queues a job | Runs up to 4 jobs at once. Picks up to 3 links outside code from the message's current text, fetches uncached ones, links them to the message, and publishes a `previews` change. | Failed fetches are cached for 1 hour, successful ones for 24 hours. The queue holds at most 256 jobs. |
 
