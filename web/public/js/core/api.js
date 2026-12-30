@@ -36,6 +36,8 @@ export const INGEST_RETRY_MS = Object.freeze([150, 300, 600, 1200, 2400]);
 // File ids and push subscription ids: 32 lowercase hex characters.
 const FILE_ID_RE = /^[0-9a-f]{32}$/;
 const PUSH_ID_RE = FILE_ID_RE;
+const E2EE_DEVICE_RE = /^[A-Za-z0-9_-]{16}$/;
+const E2EE_LINK_RE = FILE_ID_RE;
 // Custom emoji names (sidecar docs/API.md, "Custom emoji").
 const EMOJI_NAME_RE = /^[a-z0-9_-]{2,32}$/;
 
@@ -74,6 +76,7 @@ export function createApi({
   let loginPromise = null;
   let generation = 0; // bumps on clear(): late logins from an old session are dropped
   let clientId = null; // X-Dsc-Client on writes, once the sidecar has the change feed
+  let responseHook = null; // decrypts encrypted DM text in answers (core/e2ee-session.js)
 
   // ------------------------------------------------------------ stored session
 
@@ -244,6 +247,11 @@ export function createApi({
     if (res.ok === false) {
       throw new ApiError(res.status, res.data?.error || `HTTP ${res.status}`, res.data);
     }
+    // Encrypted messages are decrypted here, once, for every caller; the
+    // directory's own answers hold no messages.
+    if (responseHook && res.data && typeof res.data === 'object' && !(opts.as === 'blob') && !path.startsWith('/v1/e2ee/')) {
+      return responseHook(res.data, method, path);
+    }
     return res.data;
   }
 
@@ -298,6 +306,10 @@ export function createApi({
       creds = { account: String(acct), password: String(password), remember: Boolean(remember) };
     },
     hasToken: () => token !== null,
+    /** `fn(data, method, path)` → data (or a promise of it) for every JSON answer; null to stop. */
+    setResponseHook(fn) {
+      responseHook = typeof fn === 'function' ? fn : null;
+    },
     /**
      * Send `id` as X-Dsc-Client on writes (null: stop). Only set once the
      * sidecar answered /v1/changes: an older one may not allow the header
@@ -681,5 +693,34 @@ export function createApi({
       request('POST', '/v1/push/subscribe', { json: { endpoint, p256dh, auth, label } }),
     pushUnsubscribe: (id) => pushUnsubscribeWith(request, id),
     pushSubscriptions: () => get('/v1/push/subscriptions'),
+
+    // ---------------------------------------------------------------- end-to-end encryption
+    // All 404 when the sidecar has no [e2ee]. Only public keys, signatures
+    // and opaque link blobs travel here; private keys never do.
+    /** {account, account_key|null, generation, list_version, list_sig, devices, max_devices} */
+    e2eeKeys: (account) => get(`/v1/e2ee/keys/${seg(account)}`),
+    /** First key or (with `reset: true`) a new one; returns the keys. */
+    e2eePutIdentity: (body) => request('PUT', '/v1/e2ee/identity', { json: body }),
+    /** Add a signed device with the next list version; returns the keys. */
+    e2eeAddDevice: (body) => request('POST', '/v1/e2ee/devices', { json: body }),
+    e2eeRevoke(id, body) {
+      if (!E2EE_DEVICE_RE.test(String(id))) return Promise.reject(new ApiError(400, 'bad device id'));
+      return request('POST', `/v1/e2ee/devices/${id}/revoke`, { json: body });
+    },
+    /** A new device asks to be linked: {id, expires_in}. */
+    e2eeCreateLink: (body) => request('POST', '/v1/e2ee/links', { json: body }),
+    /** {links: [...]}: pending requests of the caller's account. */
+    e2eeLinks: () => get('/v1/e2ee/links'),
+    e2eeApproveLink(id, blob) {
+      if (!E2EE_LINK_RE.test(String(id))) return Promise.reject(new ApiError(400, 'bad link id'));
+      return request('POST', `/v1/e2ee/links/${id}/approve`, { json: { blob: String(blob) } });
+    },
+    /** {id, device_id, state: pending|approved, expires_in, blob?} */
+    e2eeLink(id) {
+      if (!E2EE_LINK_RE.test(String(id))) return Promise.reject(new ApiError(400, 'bad link id'));
+      return get(`/v1/e2ee/links/${id}`);
+    },
+    /** {peer, enabled, by, msgid, ts}: a 1:1 DM's latest encryption line. */
+    e2eeDmState: (peer) => get(`/v1/e2ee/dms/${seg(peer)}`),
   };
 }

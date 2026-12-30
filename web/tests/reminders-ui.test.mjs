@@ -20,9 +20,10 @@ const MIN = 60_000;
 
 function dialogFixture(now) {
   const els = {};
-  for (const [k, tag] of Object.entries({ dialog: 'dialog', form: 'form', title: 'h2', about: 'p', textInput: 'textarea', presets: 'div', when: 'input', errorEl: 'p', submit: 'button' })) {
+  for (const [k, tag] of Object.entries({ dialog: 'dialog', form: 'form', title: 'h2', about: 'p', hintEl: 'p', textInput: 'textarea', presets: 'div', when: 'input', errorEl: 'p', submit: 'button' })) {
     els[k] = document.createElement(tag);
   }
+  els.hintEl.hidden = true;
   els.dialog.open = false;
   els.dialog.showModal = () => {
     els.dialog.open = true;
@@ -44,6 +45,7 @@ test('picker: about a message, a preset saves in one click with the note', async
   assert.equal(f.title.textContent, 'Remind me about this');
   assert.equal(f.about.textContent, 'bob: deploy · #ops');
   assert.equal(f.about.hidden, false);
+  assert.equal(f.hintEl.hidden, true);
   assert.equal(f.submit.textContent, 'Remind me');
   const presets = f.presets.byTestid('remind-preset');
   assert.deepEqual(presets.map((b) => b.dataset.preset), ['20m', '1h', '3h', 'tomorrow', 'monday']);
@@ -53,6 +55,16 @@ test('picker: about a message, a preset saves in one click with the note', async
   assert.equal(f.dialog.open, false);
   assert.deepEqual(got, [{ at: now + 20 * MIN, text: 'check it' }]);
   assert.equal(f.d.isOpen(), false);
+});
+
+test('picker: encrypted message says the reminder note is not encrypted', async () => {
+  const now = new Date(2026, 11, 29, 12, 0).getTime();
+  const f = dialogFixture(now);
+  const opened = f.d.open({ mode: 'message', about: 'bob · @bob', hint: 'The reminder note is not encrypted.', onSubmit: async () => ({ ok: true }) });
+  assert.equal(f.hintEl.hidden, false);
+  assert.equal(f.hintEl.textContent, 'The reminder note is not encrypted.');
+  f.dialog.close();
+  assert.equal(await opened, false);
 });
 
 test('picker: new reminder needs a note; custom times; errors inline; close resolves false', async () => {

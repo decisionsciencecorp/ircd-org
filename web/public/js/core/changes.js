@@ -47,6 +47,8 @@ export const TOPICS = Object.freeze([
   'scheduled',
   'reminders',
   'previews',
+  'e2ee-keys',
+  'e2ee-links',
 ]);
 const KNOWN = new Set(TOPICS);
 

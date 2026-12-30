@@ -204,7 +204,15 @@ pub fn linked(conn: &Connection, me: &str, msgid: &str) -> Result<Option<(Conv, 
     if msgid.is_empty() {
         return Ok(None);
     }
-    type Found = (String, Option<String>, String, String, String, Option<String>, bool);
+    type Found = (
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        bool,
+    );
     let found: Option<Found> = conn
         .query_row(
             "SELECT conv, account, prefix, text, ts, reply_to, deleted FROM messages
@@ -279,7 +287,9 @@ fn own_row(conn: &Connection, me: &str, id: i64) -> Result<Option<Row>> {
 
 /// `me`'s reminder `id`.
 pub fn get(conn: &Connection, me: &str, id: i64, now: i64) -> Result<Option<Reminder>> {
-    own_row(conn, me, id)?.map(|r| view(conn, r, now)).transpose()
+    own_row(conn, me, id)?
+        .map(|r| view(conn, r, now))
+        .transpose()
 }
 
 fn open_count(conn: &Connection, me_key: &str) -> Result<i64> {
@@ -351,12 +361,19 @@ pub fn create(
              (account, msgid, conv, text, due_at, due_ms, notify_ms, state, created_at,
               updated_at, updated_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 'pending', ?7, ?7, ?8)",
-        params![me_key, msgid, conv, text, clock::format_ts(due_ms), due_ms, ts, now],
+        params![
+            me_key,
+            msgid,
+            conv,
+            text,
+            clock::format_ts(due_ms),
+            due_ms,
+            ts,
+            now
+        ],
     )?;
     let id = conn.last_insert_rowid();
-    get(conn, me, id, now)?
-        .map(Ok)
-        .context("reminder vanished")
+    get(conn, me, id, now)?.map(Ok).context("reminder vanished")
 }
 
 /// Which reminders [`list`] returns.
@@ -385,7 +402,10 @@ pub fn list(conn: &Connection, me: &str, filter: Filter, now: i64) -> Result<Vec
           LIMIT ?3"
     ))?;
     let rows = stmt
-        .query_map(params![me.to_ascii_lowercase(), state, LIST_LIMIT], read_row)?
+        .query_map(
+            params![me.to_ascii_lowercase(), state, LIST_LIMIT],
+            read_row,
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter().map(|r| view(conn, r, now)).collect()
 }
@@ -585,7 +605,12 @@ pub fn fire_due(conn: &Connection, now: i64, push_on: bool) -> Result<Fired> {
 /// time; `None` when it is gone or no longer `due` (completed meanwhile).
 /// The text (the reminder's, else the linked message's) goes in only with
 /// `preview`; a linked message that is gone leaves no trace.
-pub fn push_payload(conn: &Connection, account: &str, id: i64, preview: bool) -> Result<Option<Value>> {
+pub fn push_payload(
+    conn: &Connection,
+    account: &str,
+    id: i64,
+    preview: bool,
+) -> Result<Option<Value>> {
     let Some(r) = get(conn, account, id, now_ms())? else {
         return Ok(None);
     };
@@ -606,7 +631,12 @@ pub fn push_payload(conn: &Connection, account: &str, id: i64, preview: bool) ->
     }
     if preview {
         let text = if r.text.is_empty() {
-            r.message.as_ref().map(|m| m.text.clone()).unwrap_or_default()
+            r.message
+                .as_ref()
+                .map(|m| m.text.clone())
+                // An encrypted message's envelope is never a preview.
+                .filter(|t| !crate::e2ee::looks_encrypted(t))
+                .unwrap_or_default()
         } else {
             r.text.clone()
         };
@@ -741,10 +771,17 @@ async fn list_route(
         Some("pending") => Filter::State("pending"),
         Some("due") => Filter::State("due"),
         Some("done") => Filter::State("done"),
-        Some(_) => return Err(ApiError::bad_request("state must be open, pending, due, or done")),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "state must be open, pending, due, or done",
+            ))
+        }
     };
     let now = now_ms();
-    let (rows, due) = with_db(&st, move |c| Ok((list(c, &me, filter, now)?, due_count(c, &me)?))).await?;
+    let (rows, due) = with_db(&st, move |c| {
+        Ok((list(c, &me, filter, now)?, due_count(c, &me)?))
+    })
+    .await?;
     Ok(Json(json!({
         "reminders": rows,
         "due_count": due,
@@ -761,7 +798,11 @@ struct NewBody {
     due_at: Option<String>,
 }
 
-async fn create_route(State(st): State<Shared>, headers: HeaderMap, body: Bytes) -> ApiResult<Response> {
+async fn create_route(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
     let me = caller(&st, &headers)?;
     let body: NewBody = json_body(&body)?;
     let msgid = match body.msgid.as_deref().filter(|s| !s.is_empty()) {
@@ -771,7 +812,11 @@ async fn create_route(State(st): State<Shared>, headers: HeaderMap, body: Bytes)
         }
         None => String::new(),
     };
-    let due = parse_due(body.due_at.as_deref().ok_or(ApiError::bad_request("missing due_at"))?)?;
+    let due = parse_due(
+        body.due_at
+            .as_deref()
+            .ok_or(ApiError::bad_request("missing due_at"))?,
+    )?;
     let text = body.text;
     let now = now_ms();
     let out = with_db(&st, move |c| create(c, &me, &text, &msgid, due, now)).await?;
@@ -807,7 +852,9 @@ async fn patch_route(
         None => None,
     };
     if done == Some(true) && due_ms.is_some() {
-        return Err(ApiError::bad_request("send either state done or a new due_at"));
+        return Err(ApiError::bad_request(
+            "send either state done or a new due_at",
+        ));
     }
     let patch = Patch {
         text: body.text,
@@ -845,9 +892,23 @@ mod tests {
         fx.feed(rec("j1", "JOIN", "alice", "#lab", "", json!({})));
         fx.feed(rec("j2", "JOIN", "bob", "#lab", "", json!({})));
         fx.feed(rec("m1", "PRIVMSG", "bob", "#lab", "ship it?", json!({})));
-        fx.feed(rec("r1", "PRIVMSG", "bob", "#lab", "in thread", json!({"+draft/reply": "m1"})));
+        fx.feed(rec(
+            "r1",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "in thread",
+            json!({"+draft/reply": "m1"}),
+        ));
         fx.feed(rec("d1", "PRIVMSG", "bob", "alice", "psst", json!({})));
-        fx.feed(rec("s1", "PRIVMSG", "carol", "#side", "elsewhere", json!({})));
+        fx.feed(rec(
+            "s1",
+            "PRIVMSG",
+            "carol",
+            "#side",
+            "elsewhere",
+            json!({}),
+        ));
     }
 
     fn db(fx: &Fx) -> std::sync::MutexGuard<'_, Connection> {
@@ -860,32 +921,61 @@ mod tests {
         seed(&fx);
         let now = 1_000_000_000_000;
         let c = db(&fx);
-        let r = create(&c, "Alice", "  call the vendor ", "", now + 5_000, now).unwrap().unwrap();
+        let r = create(&c, "Alice", "  call the vendor ", "", now + 5_000, now)
+            .unwrap()
+            .unwrap();
         assert_eq!(r.text, "call the vendor");
         assert_eq!(r.state, "pending");
-        assert_eq!((r.msgid.as_deref(), r.conv.as_deref(), r.message_gone), (None, None, false));
-        assert_eq!(r.due_at, clock::format_ts(now + 5_000), "a few seconds ahead is fine");
+        assert_eq!(
+            (r.msgid.as_deref(), r.conv.as_deref(), r.message_gone),
+            (None, None, false)
+        );
+        assert_eq!(
+            r.due_at,
+            clock::format_ts(now + 5_000),
+            "a few seconds ahead is fine"
+        );
         assert!(!r.held && r.fired_at.is_none() && r.completed_at.is_none());
 
-        let m = create(&c, "alice", "", "m1", now + MIN, now).unwrap().unwrap();
+        let m = create(&c, "alice", "", "m1", now + MIN, now)
+            .unwrap()
+            .unwrap();
         assert_eq!(m.msgid.as_deref(), Some("m1"));
         assert_eq!(m.conv.as_deref(), Some("#lab"));
         let msg = m.message.clone().unwrap();
         assert_eq!((msg.from.as_str(), msg.text.as_str()), ("bob", "ship it?"));
-        let r1 = create(&c, "alice", "", "r1", now + MIN, now).unwrap().unwrap();
+        let r1 = create(&c, "alice", "", "r1", now + MIN, now)
+            .unwrap()
+            .unwrap();
         assert_eq!(r1.message.unwrap().reply_to.as_deref(), Some("m1"));
-        let dm = create(&c, "alice", "", "d1", now + MIN, now).unwrap().unwrap();
+        let dm = create(&c, "alice", "", "d1", now + MIN, now)
+            .unwrap()
+            .unwrap();
         assert_eq!(dm.conv.as_deref(), Some("@bob"));
 
-        let bad = |text: &str, msgid: &str, due: i64| create(&c, "alice", text, msgid, due, now).unwrap().unwrap_err();
+        let bad = |text: &str, msgid: &str, due: i64| {
+            create(&c, "alice", text, msgid, due, now)
+                .unwrap()
+                .unwrap_err()
+        };
         assert_eq!(bad("  ", "", now + MIN), Refused::Empty);
         assert_eq!(bad("x", "", now), Refused::Past);
         assert_eq!(bad("x", "", now + MAX_AHEAD_MS + 1), Refused::TooFar);
-        assert_eq!(bad(&"y".repeat(MAX_TEXT_CHARS + 1), "", now + MIN), Refused::TooLong);
+        assert_eq!(
+            bad(&"y".repeat(MAX_TEXT_CHARS + 1), "", now + MIN),
+            Refused::TooLong
+        );
         assert_eq!(bad("a\u{7}b", "", now + MIN), Refused::Control);
-        assert_eq!(bad("", "s1", now + MIN), Refused::BadMessage, "not a member of #side");
+        assert_eq!(
+            bad("", "s1", now + MIN),
+            Refused::BadMessage,
+            "not a member of #side"
+        );
         assert_eq!(bad("", "nope", now + MIN), Refused::BadMessage);
-        assert!(get(&c, "bob", r.id, now).unwrap().is_none(), "private to alice");
+        assert!(
+            get(&c, "bob", r.id, now).unwrap().is_none(),
+            "private to alice"
+        );
         for e in [
             Refused::NotFound,
             Refused::BadMessage,
@@ -907,19 +997,46 @@ mod tests {
         let now = 1_000_000_000_000;
         let c = db(&fx);
         for i in 0..MAX_OPEN {
-            create(&c, "alice", &format!("r{i}"), "", now + MIN + i, now).unwrap().unwrap();
+            create(&c, "alice", &format!("r{i}"), "", now + MIN + i, now)
+                .unwrap()
+                .unwrap();
         }
-        assert_eq!(create(&c, "alice", "one more", "", now + MIN, now).unwrap(), Err(Refused::Full));
-        assert!(create(&c, "bob", "bob's", "", now + MIN, now).unwrap().is_ok(), "per account");
+        assert_eq!(
+            create(&c, "alice", "one more", "", now + MIN, now).unwrap(),
+            Err(Refused::Full)
+        );
+        assert!(
+            create(&c, "bob", "bob's", "", now + MIN, now)
+                .unwrap()
+                .is_ok(),
+            "per account"
+        );
         // Completing one frees a slot; reopening it needs one again.
         let first = list(&c, "alice", Filter::Open, now).unwrap()[0].id;
-        let done = Patch { done: Some(true), ..Patch::default() };
+        let done = Patch {
+            done: Some(true),
+            ..Patch::default()
+        };
         update(&c, "alice", first, &done, now).unwrap().unwrap();
-        let extra = create(&c, "alice", "fits", "", now + MIN, now).unwrap().unwrap();
-        let reopen = Patch { due_ms: Some(now + MIN), ..Patch::default() };
-        assert_eq!(update(&c, "alice", first, &reopen, now).unwrap(), Err(Refused::Full));
+        let extra = create(&c, "alice", "fits", "", now + MIN, now)
+            .unwrap()
+            .unwrap();
+        let reopen = Patch {
+            due_ms: Some(now + MIN),
+            ..Patch::default()
+        };
+        assert_eq!(
+            update(&c, "alice", first, &reopen, now).unwrap(),
+            Err(Refused::Full)
+        );
         assert!(remove(&c, "alice", extra.id).unwrap());
-        assert_eq!(update(&c, "alice", first, &reopen, now).unwrap().unwrap().state, "pending");
+        assert_eq!(
+            update(&c, "alice", first, &reopen, now)
+                .unwrap()
+                .unwrap()
+                .state,
+            "pending"
+        );
     }
 
     #[test]
@@ -928,33 +1045,128 @@ mod tests {
         seed(&fx);
         let now = 1_000_000_000_000;
         let c = db(&fx);
-        let a = create(&c, "alice", "a", "", now + 3 * MIN, now).unwrap().unwrap();
-        let b = create(&c, "alice", "", "m1", now + MIN, now).unwrap().unwrap();
-        let d = create(&c, "alice", "d", "", now + 2 * MIN, now).unwrap().unwrap();
-        let ids = |f: Filter| -> Vec<i64> { list(&c, "alice", f, now).unwrap().iter().map(|r| r.id).collect() };
-        assert_eq!(ids(Filter::All), [b.id, d.id, a.id], "pending: soonest first");
+        let a = create(&c, "alice", "a", "", now + 3 * MIN, now)
+            .unwrap()
+            .unwrap();
+        let b = create(&c, "alice", "", "m1", now + MIN, now)
+            .unwrap()
+            .unwrap();
+        let d = create(&c, "alice", "d", "", now + 2 * MIN, now)
+            .unwrap()
+            .unwrap();
+        let ids = |f: Filter| -> Vec<i64> {
+            list(&c, "alice", f, now)
+                .unwrap()
+                .iter()
+                .map(|r| r.id)
+                .collect()
+        };
+        assert_eq!(
+            ids(Filter::All),
+            [b.id, d.id, a.id],
+            "pending: soonest first"
+        );
 
         let p = |patch: Patch, id: i64, at: i64| update(&c, "alice", id, &patch, at).unwrap();
         // Text only.
-        let r = p(Patch { text: Some(" renamed ".into()), ..Patch::default() }, a.id, now + 1).unwrap();
+        let r = p(
+            Patch {
+                text: Some(" renamed ".into()),
+                ..Patch::default()
+            },
+            a.id,
+            now + 1,
+        )
+        .unwrap();
         assert_eq!((r.text.as_str(), r.state.as_str()), ("renamed", "pending"));
         // A message reminder may lose its text; a plain one may not.
-        assert!(p(Patch { text: Some(String::new()), ..Patch::default() }, b.id, now).is_ok());
-        assert_eq!(p(Patch { text: Some(" ".into()), ..Patch::default() }, a.id, now), Err(Refused::Empty));
-        assert_eq!(p(Patch { text: Some("\u{1}".into()), ..Patch::default() }, a.id, now), Err(Refused::Control));
+        assert!(p(
+            Patch {
+                text: Some(String::new()),
+                ..Patch::default()
+            },
+            b.id,
+            now
+        )
+        .is_ok());
+        assert_eq!(
+            p(
+                Patch {
+                    text: Some(" ".into()),
+                    ..Patch::default()
+                },
+                a.id,
+                now
+            ),
+            Err(Refused::Empty)
+        );
+        assert_eq!(
+            p(
+                Patch {
+                    text: Some("\u{1}".into()),
+                    ..Patch::default()
+                },
+                a.id,
+                now
+            ),
+            Err(Refused::Control)
+        );
         // Done, then reopen with and without a time.
-        let r = p(Patch { done: Some(true), ..Patch::default() }, d.id, now + 2).unwrap();
+        let r = p(
+            Patch {
+                done: Some(true),
+                ..Patch::default()
+            },
+            d.id,
+            now + 2,
+        )
+        .unwrap();
         assert_eq!(r.state, "done");
         assert!(r.completed_at.is_some());
-        assert_eq!(p(Patch { done: Some(false), ..Patch::default() }, d.id, now), Err(Refused::NeedTime));
-        assert_eq!(p(Patch { due_ms: Some(now - 1), ..Patch::default() }, d.id, now), Err(Refused::Past));
+        assert_eq!(
+            p(
+                Patch {
+                    done: Some(false),
+                    ..Patch::default()
+                },
+                d.id,
+                now
+            ),
+            Err(Refused::NeedTime)
+        );
+        assert_eq!(
+            p(
+                Patch {
+                    due_ms: Some(now - 1),
+                    ..Patch::default()
+                },
+                d.id,
+                now
+            ),
+            Err(Refused::Past)
+        );
         assert_eq!(ids(Filter::Open), [b.id, a.id]);
         assert_eq!(ids(Filter::State("done")), [d.id]);
-        let r = p(Patch { due_ms: Some(now + 10 * MIN), done: Some(false), ..Patch::default() }, d.id, now).unwrap();
-        assert_eq!((r.state.as_str(), r.completed_at.as_deref()), ("pending", None));
+        let r = p(
+            Patch {
+                due_ms: Some(now + 10 * MIN),
+                done: Some(false),
+                ..Patch::default()
+            },
+            d.id,
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            (r.state.as_str(), r.completed_at.as_deref()),
+            ("pending", None)
+        );
         assert_eq!(r.due_at, clock::format_ts(now + 10 * MIN));
         // Somebody else's id, and a missing one.
-        assert_eq!(update(&c, "bob", a.id, &Patch::default(), now).unwrap(), Err(Refused::NotFound));
+        assert_eq!(
+            update(&c, "bob", a.id, &Patch::default(), now).unwrap(),
+            Err(Refused::NotFound)
+        );
         assert!(!remove(&c, "bob", a.id).unwrap());
         assert!(remove(&c, "alice", a.id).unwrap());
         assert!(!remove(&c, "alice", a.id).unwrap());
@@ -968,11 +1180,22 @@ mod tests {
         let now = push::now_ms();
         let (m, d) = {
             let c = db(&fx);
-            let m = create(&c, "alice", "", "m1", now + MIN, now).unwrap().unwrap();
-            let d = create(&c, "alice", "about this", "d1", now + MIN, now).unwrap().unwrap();
+            let m = create(&c, "alice", "", "m1", now + MIN, now)
+                .unwrap()
+                .unwrap();
+            let d = create(&c, "alice", "about this", "d1", now + MIN, now)
+                .unwrap()
+                .unwrap();
             (m, d)
         };
-        fx.feed(rec("x1", "TAGMSG", "bob", "alice", "", json!({"+dsc/delete": "d1"})));
+        fx.feed(rec(
+            "x1",
+            "TAGMSG",
+            "bob",
+            "alice",
+            "",
+            json!({"+dsc/delete": "d1"}),
+        ));
         fx.feed(rec("p1", "PART", "alice", "#lab", "", json!({})));
         let c = db(&fx);
         for id in [m.id, d.id] {
@@ -980,7 +1203,10 @@ mod tests {
             assert!(r.message_gone, "{r:?}");
             assert_eq!((r.msgid, r.conv, r.message), (None, None, None));
         }
-        assert_eq!(get(&c, "alice", d.id, now).unwrap().unwrap().text, "about this");
+        assert_eq!(
+            get(&c, "alice", d.id, now).unwrap().unwrap().text,
+            "about this"
+        );
         assert!(linked(&c, "alice", "").unwrap().is_none());
     }
 
@@ -1027,9 +1253,15 @@ mod tests {
         let hub = changes::Hub::new();
         let now = push::now_ms();
         let c = db(&fx);
-        let a = create(&c, "alice", "standup", "", now + 1000, now).unwrap().unwrap();
-        let b = create(&c, "bob", "lunch", "", now + 1000, now).unwrap().unwrap();
-        let later = create(&c, "alice", "later", "", now + 10 * MIN, now).unwrap().unwrap();
+        let a = create(&c, "alice", "standup", "", now + 1000, now)
+            .unwrap()
+            .unwrap();
+        let b = create(&c, "bob", "lunch", "", now + 1000, now)
+            .unwrap()
+            .unwrap();
+        let later = create(&c, "alice", "later", "", now + 10 * MIN, now)
+            .unwrap()
+            .unwrap();
         // bob is in do-not-disturb for another 5 minutes.
         prefs::put_prefs(
             &c,
@@ -1044,8 +1276,14 @@ mod tests {
         let f = run_once(&c, Some(&hub), false, now).unwrap();
         assert_eq!(f, Fired::default(), "nothing due yet");
         let f = run_once(&c, Some(&hub), false, now + 2000).unwrap();
-        assert_eq!((f.accounts.clone(), f.held, f.seen), (vec!["alice".to_string()], 1, 2));
-        assert_eq!(hub.topics_since(0), vec![("reminders", Scope::account("alice"))]);
+        assert_eq!(
+            (f.accounts.clone(), f.held, f.seen),
+            (vec!["alice".to_string()], 1, 2)
+        );
+        assert_eq!(
+            hub.topics_since(0),
+            vec![("reminders", Scope::account("alice"))]
+        );
         let r = get(&c, "alice", a.id, now + 2000).unwrap().unwrap();
         assert_eq!(r.state, "due");
         assert_eq!(r.fired_at, Some(clock::format_ts(now + 2000)));
@@ -1053,23 +1291,42 @@ mod tests {
         assert_eq!(held.state, "pending");
         assert!(held.held, "past due, waiting for DND to end");
         assert_eq!(due_count(&c, "alice").unwrap(), 1);
-        assert_eq!(list(&c, "alice", Filter::All, now).unwrap()[0].id, a.id, "due first");
+        assert_eq!(
+            list(&c, "alice", Filter::All, now).unwrap()[0].id,
+            a.id,
+            "due first"
+        );
 
         // Fires once: nothing again, even much later.
         let f = run_once(&c, Some(&hub), false, now + 3000).unwrap();
-        assert!(f.accounts.is_empty() && f.seen == 0, "bob waits without being looked at: {f:?}");
+        assert!(
+            f.accounts.is_empty() && f.seen == 0,
+            "bob waits without being looked at: {f:?}"
+        );
         // DND over: bob's fires.
         let f = run_once(&c, None, false, now + 5 * MIN).unwrap();
         assert_eq!(f.accounts, ["bob"]);
         assert_eq!(get(&c, "bob", b.id, now).unwrap().unwrap().state, "due");
         // Rescheduling a fired one makes it pending again; it fires again.
-        let r = update(&c, "alice", a.id, &Patch { due_ms: Some(now + 6 * MIN), ..Patch::default() }, now + 5 * MIN)
-            .unwrap()
-            .unwrap();
+        let r = update(
+            &c,
+            "alice",
+            a.id,
+            &Patch {
+                due_ms: Some(now + 6 * MIN),
+                ..Patch::default()
+            },
+            now + 5 * MIN,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!((r.state.as_str(), r.fired_at.as_deref()), ("pending", None));
         let f = run_once(&c, None, false, now + 10 * MIN).unwrap();
         assert_eq!(f.accounts, ["alice", "alice"], "{f:?}");
-        assert_eq!(get(&c, "alice", later.id, now).unwrap().unwrap().state, "due");
+        assert_eq!(
+            get(&c, "alice", later.id, now).unwrap().unwrap().state,
+            "due"
+        );
     }
 
     #[test]
@@ -1077,13 +1334,31 @@ mod tests {
         let fx = Fx::new();
         let now = 1_000_000_000_000;
         let c = db(&fx);
-        let a = create(&c, "alice", "old", "", now + MIN, now).unwrap().unwrap();
-        let b = create(&c, "alice", "open", "", now + MIN, now).unwrap().unwrap();
-        update(&c, "alice", a.id, &Patch { done: Some(true), ..Patch::default() }, now).unwrap().unwrap();
+        let a = create(&c, "alice", "old", "", now + MIN, now)
+            .unwrap()
+            .unwrap();
+        let b = create(&c, "alice", "open", "", now + MIN, now)
+            .unwrap()
+            .unwrap();
+        update(
+            &c,
+            "alice",
+            a.id,
+            &Patch {
+                done: Some(true),
+                ..Patch::default()
+            },
+            now,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(prune(&c, now + KEEP_DONE_MS - 1).unwrap(), 0);
         assert_eq!(prune(&c, now + KEEP_DONE_MS + 1).unwrap(), 1);
         assert!(get(&c, "alice", a.id, now).unwrap().is_none());
-        assert!(get(&c, "alice", b.id, now).unwrap().is_some(), "open ones stay");
+        assert!(
+            get(&c, "alice", b.id, now).unwrap().is_some(),
+            "open ones stay"
+        );
     }
 
     #[test]
@@ -1101,11 +1376,25 @@ mod tests {
             )
             .unwrap();
         }
-        let a = create(&c, "alice", "", "r1", now + 1000, now).unwrap().unwrap();
-        let plain = create(&c, "alice", "water plants", "", now + 1000, now).unwrap().unwrap();
+        let a = create(&c, "alice", "", "r1", now + 1000, now)
+            .unwrap()
+            .unwrap();
+        let plain = create(&c, "alice", "water plants", "", now + 1000, now)
+            .unwrap()
+            .unwrap();
         // bob turned desktop notifications off: fired in the app, no push.
-        let b = create(&c, "bob", "quiet", "", now + 1000, now).unwrap().unwrap();
-        prefs::put_prefs(&c, "bob", &Prefs { desktop_mode: "none".into(), ..Prefs::default() }).unwrap();
+        let b = create(&c, "bob", "quiet", "", now + 1000, now)
+            .unwrap()
+            .unwrap();
+        prefs::put_prefs(
+            &c,
+            "bob",
+            &Prefs {
+                desktop_mode: "none".into(),
+                ..Prefs::default()
+            },
+        )
+        .unwrap();
         let f = fire_due(&c, now + 2000, true).unwrap();
         assert_eq!(f.accounts.len(), 3);
         let queued: Vec<(String, String)> = c
@@ -1115,7 +1404,11 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(queued.len(), 4, "two reminders × alice's two subscriptions: {queued:?}");
+        assert_eq!(
+            queued.len(),
+            4,
+            "two reminders × alice's two subscriptions: {queued:?}"
+        );
         assert!(queued.iter().all(|(s, k)| s != "s2" && k == "reminder"));
 
         let jobs = push::due_jobs(&c, now + 3000, 10, true).unwrap();
@@ -1126,19 +1419,40 @@ mod tests {
         assert_eq!(linked["conv"], "#lab");
         assert_eq!(linked["msgid"], "r1");
         assert_eq!(linked["root"], "m1");
-        assert_eq!(linked["body"], "in thread", "the message text with previews on");
+        assert_eq!(
+            linked["body"], "in thread",
+            "the message text with previews on"
+        );
         let own = payloads.iter().find(|p| p["reminder"] == plain.id).unwrap();
-        assert_eq!((own["conv"].as_str(), own["msgid"].as_str()), (Some(""), Some("")));
+        assert_eq!(
+            (own["conv"].as_str(), own["msgid"].as_str()),
+            (Some(""), Some(""))
+        );
         assert_eq!(own["body"], "water plants");
         // Without previews, no text.
         let quiet = push_payload(&c, "alice", plain.id, false).unwrap().unwrap();
         assert!(quiet.get("body").is_none());
 
         // Completed before delivery, or deleted: nothing to send.
-        update(&c, "alice", plain.id, &Patch { done: Some(true), ..Patch::default() }, now).unwrap().unwrap();
+        update(
+            &c,
+            "alice",
+            plain.id,
+            &Patch {
+                done: Some(true),
+                ..Patch::default()
+            },
+            now,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(push_payload(&c, "alice", plain.id, true).unwrap(), None);
         assert_eq!(push_payload(&c, "alice", 9999, true).unwrap(), None);
-        assert_eq!(push_payload(&c, "bob", a.id, true).unwrap(), None, "not bob's");
+        assert_eq!(
+            push_payload(&c, "bob", a.id, true).unwrap(),
+            None,
+            "not bob's"
+        );
         let jobs = push::due_jobs(&c, now + 3000, 10, true).unwrap();
         assert_eq!(jobs.iter().filter(|j| j.payload.is_some()).count(), 2);
         let _ = b;
@@ -1150,71 +1464,149 @@ mod tests {
         seed(&fx);
         let alice = fx.login("alice").await;
         let bob = fx.login("bob").await;
-        assert_eq!(fx.get("/v1/reminders", None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            fx.get("/v1/reminders", None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
         let (_, c0) = fx.get("/v1/changes", Some(&alice)).await;
         let cursor = c0["cursor"].as_str().unwrap().to_string();
 
         let soon = clock::format_ts(now_ms() + 3000);
         let (s, r) = fx
-            .send("POST", "/v1/reminders", Some(&alice), Some(json!({"msgid": "m1", "due_at": soon})))
+            .send(
+                "POST",
+                "/v1/reminders",
+                Some(&alice),
+                Some(json!({"msgid": "m1", "due_at": soon})),
+            )
             .await;
         assert_eq!(s, StatusCode::CREATED, "{r}");
         assert_eq!(r["state"], "pending");
         assert_eq!(r["conv"], "#lab");
         assert_eq!(r["message"]["text"], "ship it?");
         let id = r["id"].as_i64().unwrap();
-        let (s, b) = fx.get(&format!("/v1/changes?since={cursor}"), Some(&alice)).await;
+        let (s, b) = fx
+            .get(&format!("/v1/changes?since={cursor}"), Some(&alice))
+            .await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["changes"], json!([{"topic": "reminders"}]), "{b}");
 
         for (body, want) in [
             (json!({"text": "x"}), StatusCode::BAD_REQUEST),
-            (json!({"text": "x", "due_at": "tomorrow"}), StatusCode::BAD_REQUEST),
-            (json!({"text": "x", "due_at": soon, "extra": 1}), StatusCode::BAD_REQUEST),
-            (json!({"msgid": "a\u{1}b", "due_at": soon}), StatusCode::BAD_REQUEST),
-            (json!({"msgid": "s1", "due_at": soon}), StatusCode::NOT_FOUND),
+            (
+                json!({"text": "x", "due_at": "tomorrow"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"text": "x", "due_at": soon, "extra": 1}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"msgid": "a\u{1}b", "due_at": soon}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"msgid": "s1", "due_at": soon}),
+                StatusCode::NOT_FOUND,
+            ),
             (json!({"text": "", "due_at": soon}), StatusCode::BAD_REQUEST),
         ] {
-            let (s, b) = fx.send("POST", "/v1/reminders", Some(&alice), Some(body.clone())).await;
+            let (s, b) = fx
+                .send("POST", "/v1/reminders", Some(&alice), Some(body.clone()))
+                .await;
             assert_eq!(s, want, "{body} → {b}");
         }
 
         let (s, list) = fx.get("/v1/reminders", Some(&alice)).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(list["reminders"].as_array().unwrap().len(), 1);
-        assert_eq!((list["due_count"].as_i64(), list["max_open"].as_i64()), (Some(0), Some(MAX_OPEN)));
+        assert_eq!(
+            (list["due_count"].as_i64(), list["max_open"].as_i64()),
+            (Some(0), Some(MAX_OPEN))
+        );
         for q in ["open", "pending", "due", "done", ""] {
-            assert_eq!(fx.get(&format!("/v1/reminders?state={q}"), Some(&alice)).await.0, StatusCode::OK);
+            assert_eq!(
+                fx.get(&format!("/v1/reminders?state={q}"), Some(&alice))
+                    .await
+                    .0,
+                StatusCode::OK
+            );
         }
-        assert_eq!(fx.get("/v1/reminders?state=x", Some(&alice)).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            fx.get("/v1/reminders?state=x", Some(&alice)).await.0,
+            StatusCode::BAD_REQUEST
+        );
         let (_, other) = fx.get("/v1/reminders", Some(&bob)).await;
         assert_eq!(other["reminders"], json!([]), "bob sees none of alice's");
 
         let path = format!("/v1/reminders/{id}");
         let later = clock::format_ts(now_ms() + 3_600_000);
-        let (s, b) = fx.send("PATCH", &path, Some(&bob), Some(json!({"state": "done"}))).await;
+        let (s, b) = fx
+            .send("PATCH", &path, Some(&bob), Some(json!({"state": "done"})))
+            .await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
-        let (s, b) = fx.send("PATCH", &path, Some(&alice), Some(json!({"due_at": later, "text": "ship"}))).await;
+        let (s, b) = fx
+            .send(
+                "PATCH",
+                &path,
+                Some(&alice),
+                Some(json!({"due_at": later, "text": "ship"})),
+            )
+            .await;
         assert_eq!(s, StatusCode::OK, "{b}");
-        assert_eq!((b["text"].as_str(), b["due_at"].as_str()), (Some("ship"), Some(later.as_str())));
-        let (s, b) = fx.send("PATCH", &path, Some(&alice), Some(json!({"state": "done"}))).await;
+        assert_eq!(
+            (b["text"].as_str(), b["due_at"].as_str()),
+            (Some("ship"), Some(later.as_str()))
+        );
+        let (s, b) = fx
+            .send("PATCH", &path, Some(&alice), Some(json!({"state": "done"})))
+            .await;
         assert_eq!((s, b["state"].as_str()), (StatusCode::OK, Some("done")));
         for (body, want) in [
             (json!({"state": "later"}), StatusCode::BAD_REQUEST),
-            (json!({"state": "done", "due_at": later}), StatusCode::BAD_REQUEST),
+            (
+                json!({"state": "done", "due_at": later}),
+                StatusCode::BAD_REQUEST,
+            ),
             (json!({"state": "pending"}), StatusCode::BAD_REQUEST),
             (json!({"due_at": "x"}), StatusCode::BAD_REQUEST),
             (json!({"color": "red"}), StatusCode::BAD_REQUEST),
         ] {
-            let (s, b) = fx.send("PATCH", &path, Some(&alice), Some(body.clone())).await;
+            let (s, b) = fx
+                .send("PATCH", &path, Some(&alice), Some(body.clone()))
+                .await;
             assert_eq!(s, want, "{body} → {b}");
         }
-        assert_eq!(fx.send("PATCH", "/v1/reminders/0", Some(&alice), None).await.0, StatusCode::NOT_FOUND);
-        assert_eq!(fx.send("PATCH", "/v1/reminders/x", Some(&alice), None).await.0, StatusCode::NOT_FOUND);
-        assert_eq!(fx.send("DELETE", &path, Some(&bob), None).await.0, StatusCode::NOT_FOUND);
-        assert_eq!(fx.send("DELETE", &path, Some(&alice), None).await.0, StatusCode::NO_CONTENT);
-        assert_eq!(fx.send("DELETE", &path, Some(&alice), None).await.0, StatusCode::NOT_FOUND);
-        assert_eq!(fx.send("DELETE", "/v1/reminders/-1", Some(&alice), None).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            fx.send("PATCH", "/v1/reminders/0", Some(&alice), None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            fx.send("PATCH", "/v1/reminders/x", Some(&alice), None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            fx.send("DELETE", &path, Some(&bob), None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            fx.send("DELETE", &path, Some(&alice), None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            fx.send("DELETE", &path, Some(&alice), None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            fx.send("DELETE", "/v1/reminders/-1", Some(&alice), None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
@@ -1223,7 +1615,10 @@ mod tests {
         let now = now_ms();
         let id = {
             let c = db(&fx);
-            create(&c, "alice", "soon", "", now + 200, now).unwrap().unwrap().id
+            create(&c, "alice", "soon", "", now + 200, now)
+                .unwrap()
+                .unwrap()
+                .id
         };
         let hub = Arc::new(changes::Hub::new());
         let conn = crate::store::open(&fx.db_path()).unwrap();
@@ -1238,6 +1633,9 @@ mod tests {
         }
         worker.stop().await;
         assert_eq!(state, "due");
-        assert_eq!(hub.topics_since(0), vec![("reminders", Scope::account("alice"))]);
+        assert_eq!(
+            hub.topics_since(0),
+            vec![("reminders", Scope::account("alice"))]
+        );
     }
 }

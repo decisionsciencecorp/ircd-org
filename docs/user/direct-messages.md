@@ -10,6 +10,7 @@ A **direct message** is a private conversation between you and one other person.
 - [Rename a group message](#rename-a-group-message)
 - [Leave or close a conversation](#leave-or-close-a-conversation)
 - [When the other person is away or paused](#when-the-other-person-is-away-or-paused)
+- [Encryption](#encryption)
 
 ## Start a direct message
 
@@ -61,3 +62,7 @@ Everyone in the group sees the new name.
 - The dot next to their name shows whether they are active, away, or offline.
 
 Direct messages always notify the other person (unless they have paused notifications or muted the conversation). See [Notifications](notifications.md).
+
+## Encryption
+
+If your administrator turned it on, a one-to-one message can be encrypted end to end, so only your devices and the other person's can read new messages. Select **Not encrypted** in the header to turn it on. See [Encrypted direct messages](encrypted-messages.md), including what it does not protect. Group messages cannot be encrypted.

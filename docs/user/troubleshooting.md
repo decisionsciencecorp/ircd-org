@@ -97,6 +97,15 @@ You can only edit and delete your own messages. Channel operators cannot change 
 **I can't post in a channel; there is a banner instead of the message box.**
 The channel is archived and read-only. See [Archived channels](channels.md#archived-channels).
 
+**"🔒 This message cannot be read on this device".**
+The message is encrypted, and this device was added after it was sent (or was removed, or the message was damaged). Old encrypted messages are never copied to a new device. See [Encrypted direct messages](encrypted-messages.md).
+
+**"*name*'s security key changed".**
+They reset encryption or lost their devices, or someone is interfering. Ask them in person or on a call, then select **Review and continue**. See [When someone's key changes](encrypted-messages.md#when-someones-key-changes).
+
+**"Encryption is not set up on this device yet…".**
+Your account already uses encryption on another device. Link this one from **Encryption and devices**. See [Use encryption on another device](encrypted-messages.md#use-encryption-on-another-device).
+
 **A link to a message says "That link could not be opened…".**
 The message was deleted, or it is in a conversation you are not in.
 

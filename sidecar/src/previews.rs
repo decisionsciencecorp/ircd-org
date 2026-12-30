@@ -190,7 +190,10 @@ pub fn for_message(conn: &Connection, msgid: &str, deleted: bool) -> Result<Vec<
 
 /// An edit changed the text: forget its links until the worker looks again.
 pub fn clear_message(conn: &Connection, msgid: &str) -> Result<()> {
-    conn.execute("DELETE FROM message_previews WHERE msgid = ?1", params![msgid])?;
+    conn.execute(
+        "DELETE FROM message_previews WHERE msgid = ?1",
+        params![msgid],
+    )?;
     Ok(())
 }
 
@@ -312,7 +315,14 @@ pub struct Fetch {
 
 /// Cache the outcome for `url` (`None`: failed) and keep the cache bounded.
 pub fn store_result(conn: &Connection, url: &str, got: Option<&Fetch>, now: i64) -> Result<()> {
-    store_result_bounded(conn, url, got, now, MAX_CACHE_ENTRIES, MAX_CACHE_IMAGE_BYTES)
+    store_result_bounded(
+        conn,
+        url,
+        got,
+        now,
+        MAX_CACHE_ENTRIES,
+        MAX_CACHE_IMAGE_BYTES,
+    )
 }
 
 fn store_result_bounded(
@@ -519,6 +529,10 @@ pub fn job_for(applied: Applied, line: &[u8], now: i64) -> Option<String> {
     };
     let rec: JobRec = serde_json::from_slice(line).ok()?;
     if !rec.command.eq_ignore_ascii_case("PRIVMSG") || !mentions_link(&rec.text) {
+        return None;
+    }
+    // An encrypted message's links are not visible here, by design.
+    if rec.tags.contains_key(crate::e2ee::E2E_TAG) {
         return None;
     }
     let at = parse_ts(&rec.ts)?;
@@ -855,7 +869,13 @@ impl Fetcher {
 
     /// GET `start`, following and rechecking up to [`MAX_REDIRECTS`]
     /// redirects. Bodies over `cap` fail, or are cut at `cap` with `truncate`.
-    async fn get(&self, start: Url, accept: &'static str, cap: usize, truncate: bool) -> Result<Fetched> {
+    async fn get(
+        &self,
+        start: Url,
+        accept: &'static str,
+        cap: usize,
+        truncate: bool,
+    ) -> Result<Fetched> {
         use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE as CT, LOCATION};
         let mut url = start;
         for _ in 0..=MAX_REDIRECTS {
@@ -1036,7 +1056,10 @@ fn parse_attrs(html: &str, lower: &str, mut i: usize) -> (Vec<(String, String)>,
             if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
                 let q = b[i];
                 let vs = i + 1;
-                let ve = b[vs..].iter().position(|&c| c == q).map_or(b.len(), |p| vs + p);
+                let ve = b[vs..]
+                    .iter()
+                    .position(|&c| c == q)
+                    .map_or(b.len(), |p| vs + p);
                 value = html[vs..ve].to_string();
                 i = (ve + 1).min(b.len());
             } else {
@@ -1074,9 +1097,19 @@ pub fn parse_html(html: &str) -> PageMeta {
                 None => break,
             }
         }
-        let name_end = |n: usize| rest.get(n).map_or(true, |c| c.is_ascii_whitespace() || *c == b'>' || *c == b'/');
-        if (rest.starts_with(b"<script") && name_end(7)) || (rest.starts_with(b"<style") && name_end(6)) {
-            let close = if rest.starts_with(b"<script") { "</script" } else { "</style" };
+        let name_end = |n: usize| {
+            rest.get(n).map_or(true, |c| {
+                c.is_ascii_whitespace() || *c == b'>' || *c == b'/'
+            })
+        };
+        if (rest.starts_with(b"<script") && name_end(7))
+            || (rest.starts_with(b"<style") && name_end(6))
+        {
+            let close = if rest.starts_with(b"<script") {
+                "</script"
+            } else {
+                "</style"
+            };
             match lower[at + 1..].find(close) {
                 Some(e) => {
                     i = at + 1 + e + close.len();
@@ -1090,7 +1123,9 @@ pub fn parse_html(html: &str) -> PageMeta {
                 break;
             };
             let start = at + gt + 1;
-            let end = lower[start..].find("</title").map_or(lower.len(), |e| start + e);
+            let end = lower[start..]
+                .find("</title")
+                .map_or(lower.len(), |e| start + e);
             if title.is_none() {
                 title = Some(html[start..end].to_string());
             }
@@ -1100,7 +1135,9 @@ pub fn parse_html(html: &str) -> PageMeta {
         if rest.starts_with(b"<meta") && name_end(5) {
             let (attrs, next) = parse_attrs(html, &lower, at + 5);
             let attr = |k: &str| attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-            if let (Some(key), Some(content)) = (attr("property").or_else(|| attr("name")), attr("content")) {
+            if let (Some(key), Some(content)) =
+                (attr("property").or_else(|| attr("name")), attr("content"))
+            {
                 if metas.len() < 64 {
                     metas.push((key.trim().to_ascii_lowercase(), content.to_string()));
                 }
@@ -1229,7 +1266,12 @@ where
 }
 
 /// Run one job: link, fetch what is missing, publish.
-pub async fn process(conn: &Db, fetcher: &Fetcher, hub: &changes::Hub, msgid: String) -> Result<()> {
+pub async fn process(
+    conn: &Db,
+    fetcher: &Fetcher,
+    hub: &changes::Hub,
+    msgid: String,
+) -> Result<()> {
     let s = fetcher.settings().clone();
     let now = now_ms();
     let id = msgid.clone();
@@ -1247,7 +1289,10 @@ pub async fn process(conn: &Db, fetcher: &Fetcher, hub: &changes::Hub, msgid: St
         Ok(store::message_conv(c, &id)?.and_then(|k| Conv::from_key(&k)))
     })
     .await?;
-    hub.publish(changes::topic::PREVIEWS, Scope::Conv(now_conv.unwrap_or(plan.conv)));
+    hub.publish(
+        changes::topic::PREVIEWS,
+        Scope::Conv(now_conv.unwrap_or(plan.conv)),
+    );
     Ok(())
 }
 
@@ -1337,7 +1382,11 @@ async fn remove_route(
         let Some((_, m)) = store::visible_message(c, &me, &msgid)? else {
             return Ok(Err(ApiError::not_found()));
         };
-        if !m.account.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&me)) {
+        if !m
+            .account
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&me))
+        {
             return Ok(Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "only the author can remove link previews",
@@ -1448,22 +1497,37 @@ mod tests {
             extract_urls("(https://en.wikipedia.org/wiki/Rust_(language)) ok", &s),
             ["https://en.wikipedia.org/wiki/Rust_(language)"]
         );
-        assert_eq!(extract_urls("[x](https://a.example/p)", &s), ["https://a.example/p"]);
-        assert!(extract_urls("`https://a.example/` and ```\nhttps://b.example/\n```", &s).is_empty());
+        assert_eq!(
+            extract_urls("[x](https://a.example/p)", &s),
+            ["https://a.example/p"]
+        );
+        assert!(
+            extract_urls("`https://a.example/` and ```\nhttps://b.example/\n```", &s).is_empty()
+        );
         assert_eq!(
             extract_urls("``` unmatched https://c.example/x", &s),
             ["https://c.example/x"],
             "an unmatched fence is literal"
         );
-        assert_eq!(extract_urls("`odd https://d.example/", &s), ["https://d.example/"]);
+        assert_eq!(
+            extract_urls("`odd https://d.example/", &s),
+            ["https://d.example/"]
+        );
         let many = "https://a.example/ https://b.example/ https://a.example/#x \
                     HTTPS://c.example/ https://d.example/";
         assert_eq!(
             extract_urls(many, &s),
-            ["https://a.example/", "https://b.example/", "https://c.example/"],
+            [
+                "https://a.example/",
+                "https://b.example/",
+                "https://c.example/"
+            ],
             "deduplicated without fragments, at most three"
         );
-        assert!(extract_urls("xhttps://a.example/ no", &s).is_empty(), "word boundary");
+        assert!(
+            extract_urls("xhttps://a.example/ no", &s).is_empty(),
+            "word boundary"
+        );
         assert!(extract_urls("<https://a.example/>", &s).len() == 1);
         assert!(find_links(&format!("https://a.example/{}", "x".repeat(MAX_URL_LEN))).is_empty());
         assert_eq!(trim_link("https://a.example/x!?"), "https://a.example/x");
@@ -1494,7 +1558,12 @@ mod tests {
             let url = Url::parse(bad).unwrap();
             assert!(check_url(&url, &s).is_err(), "{bad}");
         }
-        for good in ["https://a.example/", "http://a.example:443/", "http://8.8.8.8/", "https://[2606:4700::1111]/"] {
+        for good in [
+            "https://a.example/",
+            "http://a.example:443/",
+            "http://8.8.8.8/",
+            "https://[2606:4700::1111]/",
+        ] {
             assert!(check_url(&Url::parse(good).unwrap(), &s).is_ok(), "{good}");
         }
         // Tests only: private addresses and other ports.
@@ -1522,29 +1591,71 @@ mod tests {
             assert!(extract_urls(own, &s).is_empty(), "{own}");
         }
         assert_eq!(extract_urls("https://chat.example.org/", &s).len(), 1);
-        assert_eq!(extract_urls("https://other.example/#section", &s), ["https://other.example/"]);
+        assert_eq!(
+            extract_urls("https://other.example/#section", &s),
+            ["https://other.example/"]
+        );
     }
 
     #[test]
     fn addresses() {
         let bad = [
-            "0.0.0.0", "10.1.2.3", "127.0.0.1", "100.64.0.1", "100.127.255.255", "169.254.169.254",
-            "172.16.0.1", "172.31.255.255", "192.0.0.8", "192.0.2.1", "192.88.99.1", "192.168.1.1",
-            "198.18.0.1", "198.51.100.7", "203.0.113.9", "224.0.0.1", "240.0.0.1", "255.255.255.255",
-            "::", "::1", "::ffff:8.8.8.8", "::8.8.8.8", "::ffff:0:8.8.8.8", "64:ff9b::8.8.8.8",
-            "64:ff9b:1::1", "2002:0808:0808::1", "2001::1", "2001:db8::1", "3fff::1", "fc00::1",
-            "fd12::1", "fe80::1", "fec0::1", "ff02::1", "100::1",
+            "0.0.0.0",
+            "10.1.2.3",
+            "127.0.0.1",
+            "100.64.0.1",
+            "100.127.255.255",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.0.0.8",
+            "192.0.2.1",
+            "192.88.99.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.51.100.7",
+            "203.0.113.9",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:8.8.8.8",
+            "::8.8.8.8",
+            "::ffff:0:8.8.8.8",
+            "64:ff9b::8.8.8.8",
+            "64:ff9b:1::1",
+            "2002:0808:0808::1",
+            "2001::1",
+            "2001:db8::1",
+            "3fff::1",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "100::1",
         ];
         for ip in bad {
             assert!(!is_public_ip(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["8.8.8.8", "1.1.1.1", "100.128.0.1", "172.32.0.1", "2606:4700::1111", "2a00:1450::1"] {
+        for ip in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "100.128.0.1",
+            "172.32.0.1",
+            "2606:4700::1111",
+            "2a00:1450::1",
+        ] {
             assert!(is_public_ip(ip.parse().unwrap()), "{ip}");
         }
         let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let pub_: SocketAddr = "8.8.8.8:0".parse().unwrap();
         assert!(checked_addrs(vec![], true).is_err());
-        assert!(checked_addrs(vec![pub_, lo], false).is_err(), "one bad address refuses the name");
+        assert!(
+            checked_addrs(vec![pub_, lo], false).is_err(),
+            "one bad address refuses the name"
+        );
         assert_eq!(checked_addrs(vec![pub_], false).unwrap(), vec![pub_]);
         assert_eq!(checked_addrs(vec![lo], true).unwrap(), vec![lo]);
     }
@@ -1575,11 +1686,20 @@ mod tests {
         assert_eq!(m.title, "Only title");
         assert_eq!(m.description, "");
         assert!(m.image.is_none());
-        let m = parse_html("<meta name='twitter:image' content='x.png'><meta name=twitter:description content=TD>");
+        let m = parse_html(
+            "<meta name='twitter:image' content='x.png'><meta name=twitter:description content=TD>",
+        );
         assert_eq!(m.image.as_deref(), Some("x.png"));
         assert_eq!(m.description, "TD");
         // Unterminated pieces end the scan quietly.
-        for odd in ["<!-- open", "<script>no end", "<title", "<meta content=\"x", "<title>t", "<<<>"] {
+        for odd in [
+            "<!-- open",
+            "<script>no end",
+            "<title",
+            "<meta content=\"x",
+            "<title>t",
+            "<<<>",
+        ] {
             let _ = parse_html(odd);
         }
         assert_eq!(parse_html("<title>t").title, "t");
@@ -1588,10 +1708,17 @@ mod tests {
     #[test]
     fn cleaning() {
         assert_eq!(clean("  a\n\tb\u{202e}c\u{0007}  ", 50), "a b c");
-        assert_eq!(clean("&#0;x&#xD800;y", 20), "x&#xD800;y", "NUL dropped; a surrogate stays literal");
+        assert_eq!(
+            clean("&#0;x&#xD800;y", 20),
+            "x&#xD800;y",
+            "NUL dropped; a surrogate stays literal"
+        );
         assert_eq!(clean("abcdef", 4), "abc…");
         assert_eq!(clean("ab  cdef", 4), "ab…");
-        assert_eq!(decode_entities("&lt;&gt;&apos;&nbsp;&#9731;&verylongentityname;"), "<>' ☃&verylongentityname;");
+        assert_eq!(
+            decode_entities("&lt;&gt;&apos;&nbsp;&#9731;&verylongentityname;"),
+            "<>' ☃&verylongentityname;"
+        );
         assert!(is_html("text/html; charset=utf-8", b""));
         assert!(is_html("application/xhtml+xml", b""));
         assert!(is_html("", b"  <!DOCTYPE html><html>"));
@@ -1627,7 +1754,12 @@ mod tests {
         assert_eq!(job_for(Applied::Message, &l, NOW), None);
         let l = line("PRIVMSG", &fresh, "no link", json!({}));
         assert_eq!(job_for(Applied::Message, &l, NOW), None);
-        let l = line("PRIVMSG", &fresh, "now HTTP://a.example/", json!({"+dsc/edit": "m0"}));
+        let l = line(
+            "PRIVMSG",
+            &fresh,
+            "now HTTP://a.example/",
+            json!({"+dsc/edit": "m0"}),
+        );
         assert_eq!(job_for(Applied::Edited, &l, NOW).as_deref(), Some("m0"));
         let l = line("PRIVMSG", "nope", "https://a.example/", json!({}));
         assert_eq!(job_for(Applied::Message, &l, NOW), None);
@@ -1644,7 +1776,10 @@ mod tests {
         }
         assert!(!enqueue(&conn, "over", NOW).unwrap(), "queue full");
         assert_eq!(claim(&conn, NOW).unwrap().as_deref(), Some("a"));
-        assert!(claim(&conn, NOW + FRESH_MS + 1).unwrap().is_none(), "stale jobs dropped");
+        assert!(
+            claim(&conn, NOW + FRESH_MS + 1).unwrap().is_none(),
+            "stale jobs dropped"
+        );
         enqueue(&conn, "b", NOW).unwrap();
         clear_jobs(&conn).unwrap();
         assert!(claim(&conn, NOW).unwrap().is_none());
@@ -1661,7 +1796,15 @@ mod tests {
             image: Some(("image/png", vec![0u8; 100])),
         };
         for n in 0..4 {
-            store_result_bounded(&conn, &format!("https://a.example/{n}"), Some(&page(n)), NOW + n as i64, 3, 250).unwrap();
+            store_result_bounded(
+                &conn,
+                &format!("https://a.example/{n}"),
+                Some(&page(n)),
+                NOW + n as i64,
+                3,
+                250,
+            )
+            .unwrap();
         }
         let urls: Vec<String> = conn
             .prepare("SELECT url FROM link_previews ORDER BY url")
@@ -1670,13 +1813,26 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(urls, ["https://a.example/1", "https://a.example/2", "https://a.example/3"]);
+        assert_eq!(
+            urls,
+            [
+                "https://a.example/1",
+                "https://a.example/2",
+                "https://a.example/3"
+            ]
+        );
         let (images, bytes): (i64, i64) = conn
-            .query_row("SELECT COUNT(*), SUM(size) FROM preview_images", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row("SELECT COUNT(*), SUM(size) FROM preview_images", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .unwrap();
         assert_eq!((images, bytes), (2, 200), "oldest image dropped");
         let first: Option<String> = conn
-            .query_row("SELECT image_id FROM link_previews WHERE url = 'https://a.example/1'", [], |r| r.get(0))
+            .query_row(
+                "SELECT image_id FROM link_previews WHERE url = 'https://a.example/1'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert!(first.is_none());
         // Refetching replaces the old image; a failure keeps no image.
@@ -1690,7 +1846,9 @@ mod tests {
             .unwrap();
         assert!(!ok && image.is_none());
         assert_eq!(expires, NOW + 10 + FAIL_TTL_MS);
-        let images: i64 = conn.query_row("SELECT COUNT(*) FROM preview_images", [], |r| r.get(0)).unwrap();
+        let images: i64 = conn
+            .query_row("SELECT COUNT(*) FROM preview_images", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(images, 1);
     }
 
@@ -1698,12 +1856,29 @@ mod tests {
     fn plans_link_messages_and_skip_fresh_cache() {
         let fx = Fx::new();
         lab(&fx);
-        fx.feed(rec("m1", "PRIVMSG", "alice", "#lab", "a https://a.example/ b https://b.example/", json!({})));
-        fx.feed(rec("n1", "NOTICE", "alice", "#lab", "https://a.example/", json!({})));
+        fx.feed(rec(
+            "m1",
+            "PRIVMSG",
+            "alice",
+            "#lab",
+            "a https://a.example/ b https://b.example/",
+            json!({}),
+        ));
+        fx.feed(rec(
+            "n1",
+            "NOTICE",
+            "alice",
+            "#lab",
+            "https://a.example/",
+            json!({}),
+        ));
         let conn = fx.state.db.lock().unwrap();
         let s = Settings::default();
         assert!(plan_job(&conn, "missing", &s, NOW).unwrap().is_none());
-        assert!(plan_job(&conn, "n1", &s, NOW).unwrap().is_none(), "notices are not previewed");
+        assert!(
+            plan_job(&conn, "n1", &s, NOW).unwrap().is_none(),
+            "notices are not previewed"
+        );
         let fetched = Fetch {
             title: "A".into(),
             description: String::new(),
@@ -1713,7 +1888,11 @@ mod tests {
         store_result(&conn, "https://a.example/", Some(&fetched), NOW).unwrap();
         let plan = plan_job(&conn, "m1", &s, NOW).unwrap().unwrap();
         assert_eq!(plan.conv, Conv::channel("#lab"));
-        assert_eq!(plan.fetch, vec![Url::parse("https://b.example/").unwrap()], "a is fresh");
+        assert_eq!(
+            plan.fetch,
+            vec![Url::parse("https://b.example/").unwrap()],
+            "a is fresh"
+        );
         let plan = plan_job(&conn, "m1", &s, NOW + OK_TTL_MS).unwrap().unwrap();
         assert_eq!(plan.fetch.len(), 2, "expired entries are fetched again");
         let shown = for_message(&conn, "m1", false).unwrap();
@@ -1792,11 +1971,18 @@ mod tests {
         assert!(f.fetch(&u("/text")).await.is_none(), "not HTML");
         assert!(f.fetch(&u("/empty")).await.is_none(), "nothing to show");
         assert!(f.fetch(&u("/missing")).await.is_none(), "404");
-        assert_eq!(f.fetch(&u("/huge")).await.unwrap().title, "Huge", "cut at the cap");
+        assert_eq!(
+            f.fetch(&u("/huge")).await.unwrap().title,
+            "Huge",
+            "cut at the cap"
+        );
         let big = f.fetch(&u("/big-image")).await.unwrap();
         assert_eq!(big.title, "Big");
         assert!(big.image.is_none(), "over 2 MiB");
-        assert!(f.fetch(&u("/svg-image")).await.unwrap().image.is_none(), "not a raster image");
+        assert!(
+            f.fetch(&u("/svg-image")).await.unwrap().image.is_none(),
+            "not a raster image"
+        );
         // Without allow_private, the same site is refused before connecting,
         // and so is a name that resolves to loopback.
         let strict = Fetcher::new(Settings::default()).unwrap();
@@ -1804,7 +1990,15 @@ mod tests {
         let port = u("/").port().unwrap();
         let named = Url::parse(&format!("http://localhost:{port}/page")).unwrap();
         assert!(strict.fetch(&named).await.is_none());
-        assert!(strict.get(Url::parse("http://localhost/").unwrap(), HTML_ACCEPT, 10, true).await.is_err());
+        assert!(strict
+            .get(
+                Url::parse("http://localhost/").unwrap(),
+                HTML_ACCEPT,
+                10,
+                true
+            )
+            .await
+            .is_err());
         task.abort();
     }
 
@@ -1826,7 +2020,14 @@ mod tests {
         lab(&fx);
         let text = format!("look {base}/page and `{base}/text`");
         fx.feed(rec("m1", "PRIVMSG", "alice", "#lab", &text, json!({})));
-        fx.feed(rec("d1", "PRIVMSG", "alice", "bob", &format!("{base}/page"), json!({})));
+        fx.feed(rec(
+            "d1",
+            "PRIVMSG",
+            "alice",
+            "bob",
+            &format!("{base}/page"),
+            json!({}),
+        ));
         let alice = fx.login("alice").await;
         let bob = fx.login("bob").await;
         let carol = fx.login("carol").await;
@@ -1835,25 +2036,51 @@ mod tests {
 
         let conn: Db = Arc::new(Mutex::new(store::open(&fx.db_path()).unwrap()));
         let fetcher = Fetcher::new(private()).unwrap();
-        process(&conn, &fetcher, &fx.state.changes, "m1".into()).await.unwrap();
-        process(&conn, &fetcher, &fx.state.changes, "d1".into()).await.unwrap();
-        process(&conn, &fetcher, &fx.state.changes, "nope".into()).await.unwrap();
+        process(&conn, &fetcher, &fx.state.changes, "m1".into())
+            .await
+            .unwrap();
+        process(&conn, &fetcher, &fx.state.changes, "d1".into())
+            .await
+            .unwrap();
+        process(&conn, &fetcher, &fx.state.changes, "nope".into())
+            .await
+            .unwrap();
 
-        let (_, ch) = fx.get(&format!("/v1/changes?since={cursor}"), Some(&bob)).await;
+        let (_, ch) = fx
+            .get(&format!("/v1/changes?since={cursor}"), Some(&bob))
+            .await;
         let hints = ch["changes"].as_array().unwrap();
-        assert!(hints.contains(&json!({"topic": "previews", "conv": "#lab"})), "{ch}");
-        assert!(hints.contains(&json!({"topic": "previews", "conv": "@alice"})), "{ch}");
+        assert!(
+            hints.contains(&json!({"topic": "previews", "conv": "#lab"})),
+            "{ch}"
+        );
+        assert!(
+            hints.contains(&json!({"topic": "previews", "conv": "@alice"})),
+            "{ch}"
+        );
 
         let (s, page) = fx.get("/v1/messages?conv=%23lab", Some(&bob)).await;
         assert_eq!(s, StatusCode::OK, "{page}");
-        let m = page["messages"].as_array().unwrap().iter().find(|m| m["msgid"] == "m1").unwrap().clone();
+        let m = page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["msgid"] == "m1")
+            .unwrap()
+            .clone();
         let p = &m["previews"];
-        assert_eq!(p.as_array().unwrap().len(), 1, "the code link is skipped: {m}");
+        assert_eq!(
+            p.as_array().unwrap().len(),
+            1,
+            "the code link is skipped: {m}"
+        );
         assert_eq!(p[0]["url"], format!("{base}/page"));
         assert_eq!(p[0]["title"], "Lab notes");
         assert_eq!(p[0]["site_name"], "Lab");
         let image = p[0]["image_id"].as_str().unwrap().to_string();
-        let (s, tags) = fx.get("/v1/channels/%23lab/tags?msgids=m1", Some(&bob)).await;
+        let (s, tags) = fx
+            .get("/v1/channels/%23lab/tags?msgids=m1", Some(&bob))
+            .await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(tags["messages"][0]["previews"][0]["title"], "Lab notes");
 
@@ -1870,42 +2097,95 @@ mod tests {
         assert_eq!(bytes, PNG);
         assert_eq!(h[CONTENT_TYPE], "image/png");
         assert_eq!(h[X_CONTENT_TYPE_OPTIONS], "nosniff");
-        assert_eq!(fx.raw(img(&carol, &image)).await.0, StatusCode::NOT_FOUND, "not a member");
+        assert_eq!(
+            fx.raw(img(&carol, &image)).await.0,
+            StatusCode::NOT_FOUND,
+            "not a member"
+        );
         assert_eq!(fx.raw(img(&bob, "zz")).await.0, StatusCode::NOT_FOUND);
-        assert_eq!(fx.raw(img(&bob, &"0".repeat(32))).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            fx.raw(img(&bob, &"0".repeat(32))).await.0,
+            StatusCode::NOT_FOUND
+        );
         let (s, _) = fx.get(&format!("/v1/previews/images/{image}"), None).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
 
         // Only the author removes previews; a change is published.
         let (_, c) = fx.get("/v1/changes", Some(&bob)).await;
         let cursor = c["cursor"].as_str().unwrap().to_string();
-        let (s, _) = fx.send("DELETE", "/v1/messages/m1/previews", Some(&bob), None).await;
+        let (s, _) = fx
+            .send("DELETE", "/v1/messages/m1/previews", Some(&bob), None)
+            .await;
         assert_eq!(s, StatusCode::FORBIDDEN);
-        let (s, _) = fx.send("DELETE", "/v1/messages/m1/previews", Some(&carol), None).await;
+        let (s, _) = fx
+            .send("DELETE", "/v1/messages/m1/previews", Some(&carol), None)
+            .await;
         assert_eq!(s, StatusCode::NOT_FOUND, "not visible");
-        let (s, _) = fx.send("DELETE", "/v1/messages/zz/previews", Some(&alice), None).await;
+        let (s, _) = fx
+            .send("DELETE", "/v1/messages/zz/previews", Some(&alice), None)
+            .await;
         assert_eq!(s, StatusCode::NOT_FOUND);
-        let (s, _) = fx.send("DELETE", "/v1/messages/m1/previews", Some(&alice), None).await;
+        let (s, _) = fx
+            .send("DELETE", "/v1/messages/m1/previews", Some(&alice), None)
+            .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
-        let (_, ch) = fx.get(&format!("/v1/changes?since={cursor}"), Some(&bob)).await;
-        assert_eq!(ch["changes"], json!([{"topic": "previews", "conv": "#lab"}]), "{ch}");
-        let (_, tags) = fx.get("/v1/channels/%23lab/tags?msgids=m1", Some(&bob)).await;
+        let (_, ch) = fx
+            .get(&format!("/v1/changes?since={cursor}"), Some(&bob))
+            .await;
+        assert_eq!(
+            ch["changes"],
+            json!([{"topic": "previews", "conv": "#lab"}]),
+            "{ch}"
+        );
+        let (_, tags) = fx
+            .get("/v1/channels/%23lab/tags?msgids=m1", Some(&bob))
+            .await;
         assert_eq!(tags["messages"][0]["previews"], json!([]));
         // Still used by the DM, so bob can still load it there.
         assert_eq!(fx.raw(img(&bob, &image)).await.0, StatusCode::OK);
         // An edit clears the DM's previews until the worker looks again;
         // a delete removes them for good.
-        fx.feed(rec("e1", "PRIVMSG", "alice", "bob", "no link now", json!({"+dsc/edit": "d1"})));
+        fx.feed(rec(
+            "e1",
+            "PRIVMSG",
+            "alice",
+            "bob",
+            "no link now",
+            json!({"+dsc/edit": "d1"}),
+        ));
         let (_, dm) = fx.get("/v1/dms/bob/messages", Some(&alice)).await;
         assert_eq!(dm["messages"][0]["previews"], json!([]), "{dm}");
-        fx.feed(rec("e2", "PRIVMSG", "alice", "bob", &format!("again {base}/page"), json!({"+dsc/edit": "d1"})));
-        process(&conn, &fetcher, &fx.state.changes, "d1".into()).await.unwrap();
+        fx.feed(rec(
+            "e2",
+            "PRIVMSG",
+            "alice",
+            "bob",
+            &format!("again {base}/page"),
+            json!({"+dsc/edit": "d1"}),
+        ));
+        process(&conn, &fetcher, &fx.state.changes, "d1".into())
+            .await
+            .unwrap();
         let (_, dm) = fx.get("/v1/dms/bob/messages", Some(&alice)).await;
-        assert_eq!(dm["messages"][0]["previews"][0]["title"], "Lab notes", "cached: no refetch needed");
-        fx.feed(rec("x1", "TAGMSG", "alice", "bob", "", json!({"+dsc/delete": "d1"})));
+        assert_eq!(
+            dm["messages"][0]["previews"][0]["title"], "Lab notes",
+            "cached: no refetch needed"
+        );
+        fx.feed(rec(
+            "x1",
+            "TAGMSG",
+            "alice",
+            "bob",
+            "",
+            json!({"+dsc/delete": "d1"}),
+        ));
         let (_, dm) = fx.get("/v1/dms/bob/messages", Some(&alice)).await;
         assert_eq!(dm["messages"][0]["previews"], json!([]));
-        assert_eq!(fx.raw(img(&bob, &image)).await.0, StatusCode::NOT_FOUND, "no visible message uses it");
+        assert_eq!(
+            fx.raw(img(&bob, &image)).await.0,
+            StatusCode::NOT_FOUND,
+            "no visible message uses it"
+        );
         task.abort();
     }
 
@@ -1919,16 +2199,34 @@ mod tests {
         let (_, c) = fx.get("/v1/changes", Some(&alice)).await;
         let cursor = c["cursor"].as_str().unwrap().to_string();
         let (s, b) = fx
-            .send("PUT", "/v1/preferences/link-previews", Some(&alice), Some(json!({"enabled": false})))
+            .send(
+                "PUT",
+                "/v1/preferences/link-previews",
+                Some(&alice),
+                Some(json!({"enabled": false})),
+            )
             .await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, json!({"enabled": false, "available": true}));
         let (_, b) = fx.get("/v1/preferences/link-previews", Some(&alice)).await;
         assert_eq!(b["enabled"], false);
-        let (_, ch) = fx.get(&format!("/v1/changes?since={cursor}"), Some(&alice)).await;
+        let (_, ch) = fx
+            .get(&format!("/v1/changes?since={cursor}"), Some(&alice))
+            .await;
         assert_eq!(ch["changes"], json!([{"topic": "prefs"}]));
-        for bad in [json!({}), json!({"enabled": "no"}), json!({"enabled": true, "x": 1})] {
-            let (s, _) = fx.send("PUT", "/v1/preferences/link-previews", Some(&alice), Some(bad)).await;
+        for bad in [
+            json!({}),
+            json!({"enabled": "no"}),
+            json!({"enabled": true, "x": 1}),
+        ] {
+            let (s, _) = fx
+                .send(
+                    "PUT",
+                    "/v1/preferences/link-previews",
+                    Some(&alice),
+                    Some(bad),
+                )
+                .await;
             assert_eq!(s, StatusCode::BAD_REQUEST);
         }
         let bob = fx.login("bob").await;
@@ -1943,7 +2241,14 @@ mod tests {
         let (base, task) = site().await;
         let fx = Fx::new();
         lab(&fx);
-        fx.feed(rec("m1", "PRIVMSG", "alice", "#lab", &format!("{base}/page"), json!({})));
+        fx.feed(rec(
+            "m1",
+            "PRIVMSG",
+            "alice",
+            "#lab",
+            &format!("{base}/page"),
+            json!({}),
+        ));
         enqueue(&fx.state.db.lock().unwrap(), "m1", now_ms()).unwrap();
         let wake = Arc::new(Notify::new());
         let worker = spawn_worker(

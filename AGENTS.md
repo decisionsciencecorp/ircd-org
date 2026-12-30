@@ -42,6 +42,7 @@ Ask in one or two short rounds. Offer the default each time, and skip questions 
 | Notifications while the app is closed? Which contact address? | Yes on a real install | `[push]`. |
 | May the server fetch previews of posted links? | Yes | `[link_previews]`. |
 | Any mention groups such as `@oncall`? | None | `[[groups]]`. |
+| Should people be able to encrypt 1:1 DMs end to end? | No | `[e2ee]`. |
 | Largest file upload? | 20 MiB | `max_upload_bytes` and the proxy limits. |
 | Android app, installed web app, or browser only? Google push acceptable? | Installed web app | [Section 8](#8-android-app-optional). |
 | Will anyone also connect with an ordinary IRC client? | No | An extra TLS listener. |
@@ -53,7 +54,8 @@ If the user asks for any of these, say it is unavailable and ask whether to cont
 
 - Single sign-on, LDAP, self sign-up, password reset, or an admin screen. Accounts are entries in a config file with unhashed passwords, and changes need a restart.
 - One account connected on two devices at once. The newer connection replaces the older one.
-- Voice, video, screen sharing, or end-to-end encryption. The server operator can read messages.
+- Voice, video, or screen sharing.
+- End-to-end encryption beyond 1:1 DMs. With `[e2ee]` on, two people can encrypt a 1:1 DM; channels, group DMs, and files stay readable by the operator, there is no key backup, and metadata is not hidden. Encryption protects against someone reading the server's data. It cannot protect people if the operator changes the client the server serves.
 - Retention policies or automatic deletion. Deleted messages remain in the event log and dsc-ircd's history.
 - A native iOS or desktop app. Those users install the web app.
 - Importing history from another chat tool, or running several servers together.
@@ -67,6 +69,7 @@ Full list: https://github.com/decisionsciencecorp/ircd-org/blob/main/docs/dev/li
 | A typical small team | Monolith, session tickets, `persist_sessions = true`, scheduled send, push, link previews. |
 | Strict privacy, little outbound traffic | `[link_previews] enabled = false`. Leave `[push]` out, or keep `push_preview = false`. For Android, build with `-Ptoight.fcm=false`. |
 | Shared or kiosk computers | Leave out `session_secret_file` and `irc_upstream`, so a reload signs out. Scheduled send is then unavailable. |
+| Private 1:1 DMs the operator cannot read from the server's data | `[e2ee] enabled = true` in the sidecar config. Tell the user it covers 1:1 DMs only, that losing every device loses the encrypted history, and that it cannot protect people if the operator changes the client the server serves. |
 | Shorter sessions | Lower `session_ttl_secs` (default 3600) and `remember_ttl_secs` (default 2592000). |
 | A network with no internet access | No `[push]`, link previews off. Browsers still need a certificate they trust. |
 | Only a VPN or office network can reach it | Bind the TLS terminator to that interface or restrict it in the firewall. Use a DNS challenge to get a trusted certificate. |
@@ -221,6 +224,10 @@ broadcast_confirm_threshold = 20    # ask before @channel in channels this big; 
 
 [link_previews]
 enabled = true
+
+[e2ee]                       # encrypted 1:1 DMs, off unless chosen
+enabled = true
+max_devices = 10
 
 [[groups]]
 handle = "oncall"

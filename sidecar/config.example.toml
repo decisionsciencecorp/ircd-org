@@ -123,6 +123,21 @@ max_upload_bytes = 20971520
 # members = ["alice", "bob"]
 # description = "Pager rota"
 
+# End-to-end encrypted 1:1 DMs (optional, off by default). With it on, the
+# sidecar serves a public key directory (/v1/e2ee/...): account and device
+# PUBLIC keys, signed device lists, and opaque link blobs. It never holds a
+# private key and cannot read an encrypted message. Encrypted messages are
+# stored as ciphertext and left out of search, link previews, mentions, and
+# push text. Off: the routes answer 404 and the web client hides every
+# encryption control. See docs/dev/e2ee-design.md for what it does and does
+# not protect: it protects against someone reading the server's data, not
+# against an operator who changes the client the server serves.
+#
+# [e2ee]
+# enabled = true
+# Most active devices per account, 1 to 10.
+# max_devices = 10
+
 # Web Push (optional). Without this section push is off and the
 # /v1/push routes answer 404. Keep this table last: TOML keys after it
 # would belong to it.

@@ -15,6 +15,7 @@ What Toight protects, against whom, how, and where it relies on the operator. To
 - [Outbound requests](#outbound-requests)
 - [Web Push privacy](#web-push-privacy)
 - [Android app](#android-app)
+- [End-to-end encrypted DMs](#end-to-end-encrypted-dms)
 - [What Toight does not protect against](#what-toight-does-not-protect-against)
 - [Operator checklist](#operator-checklist)
 
@@ -27,7 +28,7 @@ Toight is chat for a closed group of accounts that one operator configures. The 
 - **The network is not trusted.** Everything that leaves the host should travel over TLS.
 - **Other websites are not trusted.** The client is built to resist cross-site scripting and clickjacking, and the sidecar allows cross-origin calls from at most one configured origin.
 
-There is no end-to-end encryption between users. Messages are readable on the server.
+Messages are readable on the server, except direct messages encrypted end to end when the operator turns on `[e2ee]` and both people turn it on for that DM. See [End-to-end encrypted DMs](#end-to-end-encrypted-dms) for what that does and does not protect. Encryption protects against someone reading the server's data. It cannot protect people if the operator changes the client the server serves.
 
 ## Secrets and where they live
 
@@ -83,7 +84,7 @@ Details per resource: [sidecar.md](sidecar.md#authorization).
 | Sidecar database (all messages, DMs, personal data) | `db` | `0600`, directory forced to `0700` |
 | Uploads, emoji, avatars | Their directories | Directories `0700`, files `0600`, stored under random ids |
 
-Nothing is encrypted at rest by Toight. Use disk encryption if the threat model needs it, and encrypt backups.
+Nothing is encrypted at rest by Toight, except the text of end-to-end encrypted DMs, which the server stores only as ciphertext. Use disk encryption if the threat model needs it, and encrypt backups.
 
 The sidecar keeps every message it has read for as long as the database exists. A delete (`+dsc/delete`) clears the text in the sidecar and removes the message's search entry, reactions, pins, saves, Activity items, file link, quote, and previews. It does not remove the original record from the event log, or channel history from dsc-ircd's own history store.
 
@@ -118,7 +119,7 @@ Link previews are on by default. A linked site sees the sidecar host's address a
 
 ## Web Push privacy
 
-Payloads are encrypted end to end to the browser (`aes128gcm`), but they pass through the push services run by browser vendors (and Google's for the Android app's Standard delivery, or the user's UnifiedPush distributor for Private delivery). By default a payload carries the sender, the conversation, and message ids, not the text. `push_preview = true` adds the first 200 characters of the message.
+Payloads are encrypted end to end to the browser (`aes128gcm`), but they pass through the push services run by browser vendors (and Google's for the Android app's Standard delivery, or the user's UnifiedPush distributor for Private delivery). By default a payload carries the sender, the conversation, and message ids, not the text. `push_preview = true` adds the first 200 characters of the message, except for an end-to-end encrypted DM, whose payload never carries text (it is marked `"encrypted": true`).
 
 ## Android app
 
@@ -127,9 +128,46 @@ Payloads are encrypted end to end to the browser (`aes128gcm`), but they pass th
 - The push bridge accepts messages only from the configured origin; the bearer token never crosses it.
 - `allowBackup="false"`.
 
+## End-to-end encrypted DMs
+
+Off unless the operator adds `[e2ee] enabled = true` to the sidecar config ([configuration.md](configuration.md#e2ee)). Then either person in a 1:1 DM can turn encryption on for it. Channels, group DMs, and DMs with encryption off stay plain. Design: [e2ee-design.md](e2ee-design.md).
+
+How it works, in short: each device makes its own P-256 keys with WebCrypto and keeps the private halves in IndexedDB. An account key, copied only between the account's own devices (encrypted to the new device during linking), signs the account's device list. The sidecar stores public keys, signed device lists, and opaque link answers, never a private key. A client encrypts each message to every device of both accounts, signs it with its device key, and sends it as an ordinary `PRIVMSG` tagged `+dsc/e2e=1`. dsc-ircd is not changed. Peers pin each other's account key on first use; a changed key pauses sending until the person accepts it, and a device list older than one already seen is refused.
+
+### What it protects
+
+When a DM message is encrypted, its **text** (and, for an edit, the new text) is readable only by devices that hold a key for it: the recipient's devices and the sender's own devices at the time it was sent. In particular, the text cannot be read from:
+
+- the event log, dsc-ircd's data directory, or the sidecar database and search index;
+- the operator's backups and archived event-log copies;
+- the browser vendors' push services;
+- someone who gets read access to the server (a stolen disk, a leaked backup, a database dump, a curious administrator).
+
+Because the server keeps only ciphertext, destroying the devices' keys also makes the server's copies unreadable, which no delete or retention setting can do today.
+
+### What it does not protect
+
+- **Metadata.** The server still sees, stores, and logs who sent a DM to whom, when, how long it was, whether it is a reply and to which msgid, edits and deletes and which messages they target, reaction emoji, read and unread state, typing indicators, push timing, profile and status text, IP addresses, and the list of each account's devices. This note does not try to hide any of it.
+- **Membership.** For a 1:1 DM the two accounts are the metadata. Channels are not encrypted at all in slice 1.
+- **The code the server serves.** The web client is JavaScript loaded from the operator's server, and the Android app loads that same client in a WebView. An operator who is willing to change the served code can make it send keys or text anywhere. End-to-end encryption in a web app protects against an operator who **reads** data. It does not protect against one who **changes the client**. This is the most important limit in this note, and the docs must say it in these words. A client whose code does not come from the server (an Android build with the web files bundled in, for example) is listed as later work.
+- **A compromised device.** Malware, a malicious browser extension, or someone at an unlocked laptop can read what that device can read.
+- **Key loss and key backup.** Slice 1 has no key backup. If every device of an account is lost or reset, that account's encrypted history is unreadable forever, by design. Nobody, including the operator, can recover it.
+- **The other person.** A recipient can copy, forward by hand, screenshot, or photograph a message. Encryption does nothing about that.
+- **Plain text that was already sent.** History from before encryption was turned on, and any plaintext message sent while it was on (section 6), stays readable by the server.
+- **Forward secrecy.** Slice 1 does not have it (section 3). Someone who later steals a device's private key **and** has a copy of the server's data can decrypt every message that was encrypted for that device.
+- **The server can always cause a warning.** It cannot silently read messages, but it can remove keys or substitute new ones. With the design below, clients then show "Bob's security key changed" and stop sending until the person accepts it. An operator who resets a person's keys is visible, not invisible.
+
+(The two lists above are section 2 of [e2ee-design.md](e2ee-design.md), unchanged; "section 6", "section 3", and "the design below" refer to that note.)
+
+In one sentence: encryption protects against someone reading the server's data. It cannot protect people if the operator changes the client the server serves.
+
+What the app tells people:
+
+> Encrypted messages can be read only on your devices and the other person's devices. The server stores them but cannot read them. The server can still see who you message and when. If you lose all your devices, you lose your encrypted messages. Encryption protects against someone reading the server's data. It cannot protect you if the server's operator changes the app itself.
+
 ## What Toight does not protect against
 
-- A compromised server host or a malicious operator.
+- A compromised server host or a malicious operator. End-to-end encrypted DMs keep their text from someone who only reads the server's data, but not from an operator who changes the client the server serves.
 - A compromised browser or device of a signed-in user.
 - Reading of messages by members of a channel the message was sent to, including members who join later and read history.
 - Metadata visible to push services (timing, and that a notification was sent).

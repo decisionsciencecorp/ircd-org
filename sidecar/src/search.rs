@@ -35,7 +35,9 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     store::once(conn, "search_backfill", |c| {
         c.execute(
             "INSERT INTO messages_fts (rowid, body)
-             SELECT seq, text FROM messages WHERE deleted = 0 AND text <> ''",
+             SELECT seq, text FROM messages
+             WHERE deleted = 0 AND text <> ''
+               AND instr(tags, '\"+dsc/e2e\"') = 0",
             [],
         )?;
         Ok(())
@@ -301,7 +303,13 @@ pub fn search(
 ) -> Result<(Vec<Hit>, bool)> {
     let me = me.to_ascii_lowercase();
     let mut args = vec![SqlValue::Text(me.clone())];
-    let mut tail = format!("m WHERE m.deleted = 0 AND {}", store::visible_sql("?1"));
+    // Encrypted messages (`+dsc/e2e`) are never results, even for a search
+    // with only modifiers: the server cannot read them.
+    let mut tail = format!(
+        "m WHERE m.deleted = 0 AND {} AND {}",
+        store::visible_sql("?1"),
+        crate::e2ee::PLAIN_SQL
+    );
     if !q.terms.is_empty() {
         let p = bind(&mut args, SqlValue::Text(q.fts_match()));
         tail.push_str(&format!(
@@ -493,7 +501,13 @@ mod tests {
         let q = parse_query(r#""has:file""#).unwrap();
         assert!(!q.has.any());
         assert_eq!(q.terms.len(), 1);
-        for bad in ["has:", "has:files", "has:image", "x has:nope", "has:pin has:bogus"] {
+        for bad in [
+            "has:",
+            "has:files",
+            "has:image",
+            "x has:nope",
+            "has:pin has:bogus",
+        ] {
             assert_eq!(parse_query(bad), Err(QueryError::BadModifier), "{bad}");
         }
         assert_eq!(has_sql(&Has::default()), "");
@@ -603,9 +617,23 @@ mod tests {
         }
         // An upload as the client posts it: the file's own URL as the text.
         let auto = format!("https://chat.example/api/v1/files/{a}");
-        fx.feed(rec("f1", "PRIVMSG", "alice", "#lab", &auto, json!({"+dsc/file": a})));
+        fx.feed(rec(
+            "f1",
+            "PRIVMSG",
+            "alice",
+            "#lab",
+            &auto,
+            json!({"+dsc/file": a}),
+        ));
         let both = format!("see HTTPS://docs.example/x https://chat.example/api/v1/files/{b}");
-        fx.feed(rec("f2", "PRIVMSG", "alice", "#lab", &both, json!({"+dsc/file": b})));
+        fx.feed(rec(
+            "f2",
+            "PRIVMSG",
+            "alice",
+            "#lab",
+            &both,
+            json!({"+dsc/file": b}),
+        ));
         fx.feed(rec(
             "l1",
             "PRIVMSG",
@@ -614,8 +642,22 @@ mod tests {
             "build log at Http://ci.example/42",
             json!({}),
         ));
-        fx.feed(rec("l2", "PRIVMSG", "bob", "alice", "https://secret.example", json!({})));
-        fx.feed(rec("l3", "PRIVMSG", "bob", "#ops", "https://ops.example/build", json!({})));
+        fx.feed(rec(
+            "l2",
+            "PRIVMSG",
+            "bob",
+            "alice",
+            "https://secret.example",
+            json!({}),
+        ));
+        fx.feed(rec(
+            "l3",
+            "PRIVMSG",
+            "bob",
+            "#ops",
+            "https://ops.example/build",
+            json!({}),
+        ));
         fx.feed(rec(
             "n1",
             "PRIVMSG",
@@ -661,10 +703,18 @@ mod tests {
                 .collect()
         };
         assert_eq!(find("alice", "has:file"), ["f2", "f1"]);
-        assert_eq!(find("alice", "has:link"), ["l2", "l1", "f2"], "no upload URL");
+        assert_eq!(
+            find("alice", "has:link"),
+            ["l2", "l1", "f2"],
+            "no upload URL"
+        );
         assert_eq!(find("alice", "has:pin"), ["c1"], "#ops pin is not visible");
         assert_eq!(find("alice", "has:reaction"), ["c0"]);
-        assert_eq!(find("bob", "has:pin"), Vec::<String>::new(), "bob is in no channel");
+        assert_eq!(
+            find("bob", "has:pin"),
+            Vec::<String>::new(),
+            "bob is in no channel"
+        );
         assert_eq!(find("carol", "has:link"), ["l1", "f2"], "no DM of others");
 
         // Combined with each other (AND), with text, and with modifiers.
@@ -673,8 +723,14 @@ mod tests {
         assert_eq!(find("alice", "has:link build"), ["l1"]);
         assert_eq!(find("alice", "has:link from:carol"), ["l1"]);
         assert_eq!(find("alice", "has:reaction on:2026-12-01"), ["c0"]);
-        assert_eq!(find("alice", "has:reaction after:2026-12-01"), Vec::<String>::new());
-        assert_eq!(find("alice", "has:link before:2026-12-01"), Vec::<String>::new());
+        assert_eq!(
+            find("alice", "has:reaction after:2026-12-01"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            find("alice", "has:link before:2026-12-01"),
+            Vec::<String>::new()
+        );
         let lab = Conv::channel("#lab");
         let q = parse_query("has:link").unwrap();
         let (hits, more) = search(&conn, "alice", &q, Some(&lab), 1, 1).unwrap();

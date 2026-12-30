@@ -240,9 +240,25 @@ fn apply_message(
         return Ok(Applied::Dropped);
     };
     let conv_key = conv.key();
+    // End-to-end encrypted (`+dsc/e2e`): the text is an envelope nobody here
+    // can read. Stored and served as is; kept out of search, mentions,
+    // keyword alerts, link previews, push text, and quotes.
+    let encrypted = crate::e2ee::is_encrypted(&rec.tags);
     if command == "PRIVMSG" {
         if let Some(target) = tag(&rec.tags, &[EDIT_TAG]).filter(|t| !t.is_empty()) {
-            return edits::apply_edit(conn, &rec.msgid, &conv_key, account, target, &rec.text);
+            // An edit keeps the message's encryption state (never plain text
+            // over an envelope, never an envelope over plain text).
+            if !crate::e2ee::edit_allowed(conn, target, encrypted)? {
+                return Ok(Applied::Dropped);
+            }
+            let applied =
+                edits::apply_edit(conn, &rec.msgid, &conv_key, account, target, &rec.text)?;
+            if applied == Applied::Edited && encrypted {
+                if let Some(r) = store::message_ref(conn, target)? {
+                    crate::search::unindex(conn, r.seq)?;
+                }
+            }
+            return Ok(applied);
         }
     }
     if !store::mark_seen(conn, &rec.msgid)? {
@@ -297,6 +313,9 @@ fn apply_message(
             broadcast,
         },
     )?;
+    if let (Some(seq), true) = (seq, encrypted) {
+        crate::search::unindex(conn, seq)?;
+    }
     if let (Some(seq), Some(source)) = (seq, quote) {
         quotes::attach(conn, seq, source)?;
     }
@@ -307,16 +326,16 @@ fn apply_message(
             }
         }
         unread::advance(conn, sender, &conv_key, seq)?;
+        if command == "PRIVMSG" {
+            if let Some(state) = tag(&rec.tags, &[crate::e2ee::STATE_TAG]) {
+                crate::e2ee::record_dm_state(conn, &conv, sender, state, &rec.msgid, &rec.ts)?;
+            }
+        }
+        // Nothing to parse in an envelope: no mentions, no keywords.
+        let words: &str = if encrypted { "" } else { &rec.text };
         // Before Activity: the follow rule reads this message's mentions,
         // and a reply re-follows a thread its sender had unfollowed.
-        threads::on_message(
-            conn,
-            &conv,
-            &rec.msgid,
-            sender,
-            &rec.text,
-            reply_to.as_deref(),
-        )?;
+        threads::on_message(conn, &conv, &rec.msgid, sender, words, reply_to.as_deref())?;
         let event = Event {
             conv: &conv,
             msgid: &rec.msgid,
@@ -327,7 +346,7 @@ fn apply_message(
         // Broadcast words (`@channel`, `@everyone`, `@here`) count in a
         // channel PRIVMSG only; a NOTICE never pages a whole channel.
         let broadcasts = command == "PRIVMSG";
-        activity::on_message(conn, &event, &rec.text, reply_to.as_deref(), broadcasts)?;
+        activity::on_message(conn, &event, words, reply_to.as_deref(), broadcasts)?;
         if command == "PRIVMSG" {
             push::on_message(
                 conn,
@@ -869,7 +888,10 @@ mod tests {
         assert_eq!(apply(&conn, &b), Applied::Reply);
         apply(
             &conn,
-            &with_tags(rec("c3", "PRIVMSG", Some("bob"), "#lab"), json!({"+draft/reply": "c1"})),
+            &with_tags(
+                rec("c3", "PRIVMSG", Some("bob"), "#lab"),
+                json!({"+draft/reply": "c1"}),
+            ),
         );
         // On a top-level message the tag means nothing and is not kept.
         let top = with_tags(
@@ -892,7 +914,8 @@ mod tests {
             .unwrap();
         let ids: Vec<&str> = page.messages.iter().map(|m| m.msgid.as_str()).collect();
         assert_eq!(ids, ["c1", "c2", "c4"]);
-        let tags = store::channel_tags(&conn, "#lab", &["c2".into(), "c3".into()], "alice").unwrap();
+        let tags =
+            store::channel_tags(&conn, "#lab", &["c2".into(), "c3".into()], "alice").unwrap();
         assert!(tags[0].broadcast);
         assert!(!tags[1].broadcast);
 
@@ -904,7 +927,10 @@ mod tests {
         edit["text"] = Value::from("fixed");
         assert_eq!(apply(&conn, &edit), Applied::Edited);
         let got = store::get_message(&conn, "c2").unwrap().unwrap();
-        assert_eq!((got.text.as_str(), got.edited, got.broadcast), ("fixed", true, true));
+        assert_eq!(
+            (got.text.as_str(), got.edited, got.broadcast),
+            ("fixed", true, true)
+        );
     }
 
     #[test]
@@ -1184,9 +1210,14 @@ mod tests {
             .unwrap();
         assert_eq!(jobs, ["m1"], "fresh, with a link, once");
         // The worker was woken (a stored permit).
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(1), wake.notified()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), wake.notified())
+                .await
+                .unwrap();
         });
     }
 
@@ -1227,7 +1258,10 @@ mod tests {
         assert!(change_hints(Applied::Joined, b"not json").is_empty());
         assert!(change_hints(Applied::Joined, br#"{"target":"bob"}"#).is_empty());
         // Without a hub nothing is collected.
-        let mut quiet = Tailer::new(log.clone(), store::open(&dir.path().join("q").join("h.sqlite3")).unwrap());
+        let mut quiet = Tailer::new(
+            log.clone(),
+            store::open(&dir.path().join("q").join("h.sqlite3")).unwrap(),
+        );
         assert_eq!(quiet.poll_once().unwrap().lines, 6);
     }
 

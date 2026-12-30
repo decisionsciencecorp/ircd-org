@@ -60,6 +60,8 @@ Notes:
 
 ## Results
 
+Encrypted direct messages are never searched; the results say "Encrypted messages are not searched." when encryption is available. See [Encrypted direct messages](encrypted-messages.md).
+
 Results are newest first. Each shows the author, the conversation, the time, and the text with your words highlighted. A thread reply is marked "(thread reply)". The top line says how many results there are (for example "25+ results for …"). Select **Load more** at the bottom for more.
 
 Select a result to open it. Toight opens the conversation, scrolls to the message, and highlights it; a thread reply opens in its thread. If the message is far back, a bar says "You are viewing older messages." with **Jump to latest**. On a phone, Back returns to your results.

@@ -500,6 +500,8 @@ export function reduce(state, action) {
         kind: a.kind || 'privmsg',
         replyTo: a.replyTo,
         fileId: a.fileId,
+        e2e: a.e2e,
+        e2eReason: a.e2eReason,
       });
       break;
     }
@@ -520,6 +522,7 @@ export function reduce(state, action) {
         file: a.file,
         fileId: a.fileId,
         quoteId: a.quoteId,
+        e2e: a.e2e,
       });
       break;
     }
@@ -535,6 +538,7 @@ export function reduce(state, action) {
         tags: a.tags,
         account: a.account,
         fileId: a.fileId,
+        e2e: a.e2e,
       });
       if (!hit) {
         a.result = addThreadAware(conv, {
@@ -547,6 +551,8 @@ export function reduce(state, action) {
           kind: a.kind || 'privmsg',
           replyTo: a.replyTo,
           fileId: a.fileId,
+          e2e: a.e2e,
+          e2eReason: a.e2eReason,
         });
       } else {
         a.result = { msg: hit, added: false };
@@ -566,7 +572,7 @@ export function reduce(state, action) {
 
     case 'edit': {
       const conv = getConversation(state, a.target);
-      if (conv) a.result = applyEdit(conv.log, a.msgid, a.text, { account: a.account, nick: a.nick });
+      if (conv) a.result = applyEdit(conv.log, a.msgid, a.text, { account: a.account, nick: a.nick }, 'e2e' in a ? { e2e: a.e2e } : {});
       break;
     }
 

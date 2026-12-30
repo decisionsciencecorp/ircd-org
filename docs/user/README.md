@@ -18,6 +18,7 @@ This guide is for people who use Toight. If you run a Toight server, see the [se
 | [Finding your way around](finding-your-way.md) | The rail, sidebar, header, panels, the phone layout, the **Jump to…** switcher |
 | [Channels](channels.md) | Browsing, joining, creating, private channels, inviting, leaving, topic, description, bookmarks, members, the Files and Pins tabs |
 | [Direct and group messages](direct-messages.md) | One-to-one messages, group messages, adding people, renaming, leaving |
+| [Encrypted direct messages](encrypted-messages.md) | Turning on encryption, the lock, security codes, linking devices, resetting, what it does not protect |
 | [Writing messages](writing-messages.md) | The message box, formatting, line breaks, emoji, mentions, typing indicator, drafts, scheduled messages |
 | [Working with messages](working-with-messages.md) | Threads, following, reactions, editing, deleting, pins, saving, marking unread, links, forwarding, reminders |
 | [Files and link previews](files-and-links.md) | Attaching files, images, downloads, the Files tab, link previews |
@@ -44,6 +45,7 @@ Your administrator decides which parts of Toight are turned on. If a feature in 
 | **Stay signed in**, and staying signed in after a page reload | Saved sign-in set up on the server. Without it, reloading the page returns you to the sign-in screen. |
 | **Schedule for later** (the clock button beside **Send**) | Scheduled sending set up on the server. |
 | Link previews | On by default. Your administrator can turn them off. |
+| **Encryption** in direct messages | Turned on by your administrator. Off by default. |
 | Largest file you can upload | Set by your administrator (20 MB unless they changed it). |
 | Group mentions such as `@oncall` | Groups defined by your administrator. |
 | Renaming and archiving channels, and sending long or multi-paragraph messages as one message | Features of the chat server that your administrator must have turned on. |

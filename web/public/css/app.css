@@ -1108,3 +1108,33 @@ mark.keyword-hit { background: var(--mention-self-bg); color: inherit; border-ra
   .link-previews { max-width: 100%; }
   .link-preview-thumb { width: 56px; height: 56px; }
 }
+
+/* ---------------------------------------------------------------- end-to-end encryption */
+.e2ee-button { display: inline-flex; align-items: center; gap: 4px; }
+.e2ee-button.on { border-color: #2e7d32; color: #2e7d32; }
+.e2ee-banner {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 0 16px 6px; padding: 6px 10px; border-radius: 6px;
+  background: #fff4e5; color: #7a4a00; font-size: 13px;
+}
+.e2ee-banner[hidden] { display: none; }
+.e2ee-banner #e2ee-banner-text { flex: 1; min-width: 12em; }
+.msg-e2e { display: inline-flex; align-items: center; color: #2e7d32; margin-left: 4px; }
+.msg-e2e-plain { font-size: 11px; margin-left: 6px; }
+.msg-e2e-fail { color: var(--muted); font-style: italic; }
+.e2ee-dialog { max-width: 520px; }
+.e2ee-body { display: flex; flex-direction: column; gap: 8px; }
+.e2ee-body p { margin: 0; }
+.e2ee-body h3 { margin: 8px 0 0; font-size: 14px; }
+.e2ee-section { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border, #ddd); }
+.e2ee-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 20px; letter-spacing: 0.08em; }
+.e2ee-warning { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 6px; background: #fdecea; color: #8a1c12; }
+.e2ee-devices, .e2ee-links { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.e2ee-device { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.e2ee-link { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; }
+.search-note { font-size: 12px; }
+@media (prefers-color-scheme: dark) {
+  .e2ee-banner { background: #3a2a10; color: #ffd8a0; }
+  .e2ee-warning { background: #3d1a16; color: #ffb4a8; }
+  .e2ee-button.on, .msg-e2e { color: #81c784; border-color: #81c784; }
+}

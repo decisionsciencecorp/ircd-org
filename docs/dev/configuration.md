@@ -9,6 +9,7 @@ Every setting Toight reads, taken from the code that reads it. dsc-ircd's own se
   - [Top-level keys](#top-level-keys)
   - [`[link_previews]`](#link_previews)
   - [`[[groups]]`](#groups)
+  - [`[e2ee]`](#e2ee)
   - [`[push]`](#push)
   - [Accounts file](#accounts-file)
   - [Validation and TOML layout](#validation-and-toml-layout)
@@ -82,6 +83,25 @@ User groups for `@handle` mentions, repeatable. Synced into the database at star
 
 A group mention notifies each member who can see the conversation. Group membership grants no access.
 
+### `[e2ee]`
+
+End-to-end encrypted 1:1 DMs. Off by default: without this table, or with `enabled = false`, every `/v1/e2ee` route answers `404` and the web client hides every encryption control. Unknown keys in this table are an error.
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `enabled` | boolean | `false` | Serve the key directory, so people can turn on encryption in their DMs. |
+| `max_devices` | integer | `10` | Most encrypted devices per account, `1` to `10`. A smaller number makes envelopes shorter; it cannot be larger, because one envelope must fit one IRC line. |
+
+```toml
+[e2ee]
+enabled = true
+max_devices = 10
+```
+
+The sidecar stores only public keys, signed device lists, and encrypted link answers. It never holds a private key. Encrypted messages are stored as ciphertext and skipped by search, link previews, mentions, keyword alerts, and forwarding; their pushes never carry text. Encryption protects against someone reading the server's data. It cannot protect people if the operator changes the client the server serves. What it covers: [security.md](security.md#end-to-end-encrypted-dms).
+
+Turning it off later hides the controls and the directory; messages already encrypted stay encrypted and can still be read on devices that hold the keys, through the same history routes.
+
 ### `[push]`
 
 Web Push. Without this table push is off and the `/v1/push` routes answer `404`.
@@ -90,7 +110,7 @@ Web Push. Without this table push is off and the `/v1/push` routes answer `404`.
 |-----|------|---------|---------|
 | `vapid_key_file` | path | **required** | VAPID private key (PEM, PKCS#8, P-256). Created `0600` on first start if missing. An existing file readable by group or others is refused. Replacing it invalidates every subscription. |
 | `subject` | string | **required** | Contact for push service operators: a `mailto:` or `https://` URL. |
-| `push_preview` | boolean | `false` | Include the first 200 characters of the message text (plus `…` when cut) in the encrypted payload. Off: only sender, conversation, and ids. |
+| `push_preview` | boolean | `false` | Include the first 200 characters of the message text (plus `…` when cut) in the encrypted payload. Off: only sender, conversation, and ids. Never applies to end-to-end encrypted DMs. |
 | `allow_insecure_endpoints` | boolean | `false` | Testing only: accept `http://` and loopback or private push endpoints, and ignore proxy environment variables. |
 
 ### Accounts file
@@ -109,7 +129,7 @@ The sidecar warns at startup when the file is readable by group or others, and w
 
 - The sidecar refuses to start on a parse error or a failed check above, and prints the reason.
 - Unknown **top-level** keys are ignored without a warning. Check spelling: a misspelled key silently keeps its default.
-- In TOML, every key after a `[table]` header belongs to that table. Put plain keys first, then `[link_previews]`, `[[groups]]`, and `[push]`, as in the example file.
+- In TOML, every key after a `[table]` header belongs to that table. Put plain keys first, then `[link_previews]`, `[[groups]]`, `[e2ee]`, and `[push]`, as in the example file.
 - `irc_upstream` is checked at startup: scheme, host, and (unless `irc_upstream_insecure`) TLS.
 
 ## Web client `/config.json`

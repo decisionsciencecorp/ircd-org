@@ -35,6 +35,7 @@ pub mod channel_meta;
 pub mod clock;
 pub mod config;
 pub mod drafts;
+pub mod e2ee;
 pub mod edits;
 pub mod emoji;
 pub mod files;
@@ -252,6 +253,10 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         groups: groups::Settings::from_config(cfg),
         changes: Arc::clone(&changes),
         link_previews: previews_on,
+        e2ee: cfg
+            .e2ee
+            .enabled
+            .then(|| Arc::new(e2ee::Directory::new(cfg.e2ee.max_devices))),
     });
     let state_tickets = state.tickets.is_some();
     let app = api::router(state);
@@ -271,6 +276,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         scheduled = scheduled_worker.is_some(),
         persist_sessions = cfg.persist_sessions,
         link_previews = previews_worker.is_some(),
+        e2ee = cfg.e2ee.enabled,
         "toight-sidecar listening"
     );
     Ok(Running {
@@ -448,6 +454,41 @@ mod tests {
         cfg.irc_upstream = Some("ircs://127.0.0.1:9".into());
         cfg.irc_ca_file = Some(dir.path().join("missing.pem"));
         assert!(start(&cfg).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn e2ee_directory_only_when_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg(dir.path());
+        let http = reqwest::Client::new();
+        for (on, want) in [(false, 404), (true, 200)] {
+            cfg.e2ee.enabled = on;
+            let running = start(&cfg).await.unwrap();
+            let base = format!("http://{}", running.addr());
+            let text = http
+                .post(format!("{base}/v1/session"))
+                .header("content-type", "application/json")
+                .body(r#"{"account":"alice","password":"pw"}"#)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            let login: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let status = http
+                .get(format!("{base}/v1/e2ee/keys/alice"))
+                .header(
+                    "authorization",
+                    format!("Bearer {}", login["token"].as_str().unwrap()),
+                )
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status.as_u16(), want, "enabled = {on}");
+            running.stop().await.unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

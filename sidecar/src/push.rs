@@ -15,7 +15,8 @@
 //! - A delivery task drains the outbox: payloads are encrypted with
 //!   `aes128gcm` (RFC 8291) and signed with VAPID (RFC 8292). A 404 or 410
 //!   from the push service deletes the subscription.
-//! - Message text goes in the payload only with `push_preview = true`.
+//! - Message text goes in the payload only with `push_preview = true`, and
+//!   never for an end-to-end encrypted message (`+dsc/e2e`).
 //! - [`crate::prefs::held_back`] then holds a push back when the recipient
 //!   muted the conversation (unless the mute keeps mentions and this one is
 //!   mention-like), is in do-not-disturb or quiet hours, or set
@@ -636,7 +637,11 @@ fn get_subscription(conn: &Connection, id: &str) -> Result<Option<Subscription>>
 /// Save a subscription for `account`. An endpoint already stored (the same
 /// browser) is updated in place and moves to `account`; whatever was queued
 /// for its previous account is dropped.
-pub fn subscribe(conn: &Connection, account: &str, new: &NewSubscription<'_>) -> Result<Subscribed> {
+pub fn subscribe(
+    conn: &Connection,
+    account: &str,
+    new: &NewSubscription<'_>,
+) -> Result<Subscribed> {
     let account = account.to_ascii_lowercase();
     let existing: Option<(String, String)> = conn
         .query_row(
@@ -1039,7 +1044,7 @@ pub fn due_jobs(conn: &Connection, now: i64, limit: usize, preview: bool) -> Res
     let mut stmt = conn.prepare(
         "SELECT o.id, o.sub_id, o.attempts, o.kind, o.conv, o.actor, o.msgid, o.ts,
                 s.account, s.endpoint, s.p256dh, s.auth, m.text, m.deleted, o.root,
-                o.reminder_id
+                o.reminder_id, m.tags
            FROM push_outbox o
            JOIN push_subscriptions s ON s.id = o.sub_id
            LEFT JOIN messages m ON m.msgid = o.msgid
@@ -1058,6 +1063,10 @@ pub fn due_jobs(conn: &Connection, now: i64, limit: usize, preview: bool) -> Res
             let deleted: Option<bool> = r.get(13)?;
             let root: Option<String> = r.get(14)?;
             let reminder: Option<i64> = r.get(15)?;
+            let tags: Option<String> = r.get(16)?;
+            // An encrypted message never puts text in a push, whatever
+            // `push_preview` says: "New message from <sender>" only.
+            let encrypted = tags.as_deref().is_some_and(crate::e2ee::tags_encrypted);
             let body = match (text, deleted) {
                 (Some(text), Some(false)) => {
                     let mut v = payload(
@@ -1067,8 +1076,11 @@ pub fn due_jobs(conn: &Connection, now: i64, limit: usize, preview: bool) -> Res
                         &msgid,
                         &ts,
                         &account,
-                        preview.then_some(text.as_str()),
+                        (preview && !encrypted).then_some(text.as_str()),
                     );
+                    if encrypted {
+                        v["encrypted"] = Value::from(true);
+                    }
                     // The thread a reply belongs to, so a click opens it.
                     if let Some(root) = root {
                         v["root"] = Value::from(root);
@@ -1180,7 +1192,12 @@ impl Push {
         )
     }
 
-    pub fn new(key: VapidKey, subject: String, preview: bool, allow_insecure: bool) -> Result<Self> {
+    pub fn new(
+        key: VapidKey,
+        subject: String,
+        preview: bool,
+        allow_insecure: bool,
+    ) -> Result<Self> {
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(SEND_TIMEOUT)
@@ -1276,7 +1293,10 @@ pub async fn run_once(push: &Push, conn: &Arc<Mutex<Connection>>) -> Result<usiz
             tracing::info!(subscription = %job.sub_id, "push subscription expired; removed");
         }
         let (id, sub, attempts) = (job.id, job.sub_id.clone(), job.attempts);
-        blocking(conn, move |c| finish(c, id, &sub, attempts, outcome, now_ms())).await?;
+        blocking(conn, move |c| {
+            finish(c, id, &sub, attempts, outcome, now_ms())
+        })
+        .await?;
     }
     Ok(jobs.len())
 }
@@ -1344,9 +1364,10 @@ pub fn routes() -> Router<Shared> {
 }
 
 fn configured(st: &Shared) -> ApiResult<Arc<Push>> {
-    st.push
-        .clone()
-        .ok_or(ApiError::new(StatusCode::NOT_FOUND, "push is not configured"))
+    st.push.clone().ok_or(ApiError::new(
+        StatusCode::NOT_FOUND,
+        "push is not configured",
+    ))
 }
 
 async fn vapid_public_key(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<Json<Value>> {
@@ -1453,7 +1474,15 @@ async fn list_route(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<J
 #[cfg(test)]
 pub(crate) fn test_push(dir: &Path, preview: bool, allow_insecure: bool) -> Arc<Push> {
     let key = VapidKey::load_or_create(&dir.join("push").join("vapid.pem")).unwrap();
-    Arc::new(Push::new(key, "mailto:ops@example.test".into(), preview, allow_insecure).unwrap())
+    Arc::new(
+        Push::new(
+            key,
+            "mailto:ops@example.test".into(),
+            preview,
+            allow_insecure,
+        )
+        .unwrap(),
+    )
 }
 
 #[cfg(test)]
@@ -1482,7 +1511,8 @@ mod tests {
     /// A browser-side subscription key pair and auth secret.
     fn ua_keys() -> (agreement::EphemeralPrivateKey, Vec<u8>, Vec<u8>) {
         let rng = SystemRandom::new();
-        let private = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng).unwrap();
+        let private =
+            agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng).unwrap();
         let public = private.compute_public_key().unwrap().as_ref().to_vec();
         let mut auth = vec![0u8; 16];
         rng.fill(&mut auth).unwrap();
@@ -1556,7 +1586,10 @@ mod tests {
     fn encrypt_round_trips_with_fresh_keys() {
         let (private, public, auth) = ua_keys();
         let body = encrypt(&public, &auth, b"{\"hello\":1}").unwrap();
-        assert_eq!(u32::from_be_bytes(body[16..20].try_into().unwrap()), RECORD_SIZE);
+        assert_eq!(
+            u32::from_be_bytes(body[16..20].try_into().unwrap()),
+            RECORD_SIZE
+        );
         assert_eq!(body[20], 65, "the key id is the sender's public key");
         assert_eq!(body[21], 4);
         assert_eq!(decrypt(private, &auth, &body).unwrap(), b"{\"hello\":1}");
@@ -1564,7 +1597,10 @@ mod tests {
         let again = encrypt(&public, &auth, b"{\"hello\":1}").unwrap();
         assert_ne!(body, again, "salt and sender key are fresh each time");
         let (other, _, _) = ua_keys();
-        assert!(decrypt(other, &auth, &again).is_err(), "only the subscriber can read it");
+        assert!(
+            decrypt(other, &auth, &again).is_err(),
+            "only the subscriber can read it"
+        );
 
         assert!(encrypt(&public[..64], &auth, b"x").is_err());
         assert!(encrypt(&public, &auth[..15], b"x").is_err());
@@ -1594,7 +1630,9 @@ mod tests {
         assert_eq!(again.public_key(), key.public_key());
 
         let url = Url::parse("https://push.example.net:8443/send/abc?x=1").unwrap();
-        let header = key.authorization(&url, "mailto:ops@example.test", 1_000).unwrap();
+        let header = key
+            .authorization(&url, "mailto:ops@example.test", 1_000)
+            .unwrap();
         let rest = header.strip_prefix("vapid t=").unwrap();
         let (jwt, k) = rest.split_once(", k=").unwrap();
         assert_eq!(k, key.public_key_b64());
@@ -1607,12 +1645,20 @@ mod tests {
             c,
             json!({"aud": "https://push.example.net:8443", "exp": 1_000 + JWT_TTL_SECS, "sub": "mailto:ops@example.test"})
         );
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, key.public_key())
-            .verify(input.as_bytes(), &d(sig))
-            .expect("ES256 signature verifies");
+        ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ECDSA_P256_SHA256_FIXED,
+            key.public_key(),
+        )
+        .verify(input.as_bytes(), &d(sig))
+        .expect("ES256 signature verifies");
         let default_port = Url::parse("https://fcm.googleapis.com:443/fcm/send/x").unwrap();
         let header = key.authorization(&default_port, "mailto:a@b", 0).unwrap();
-        let claims = header.strip_prefix("vapid t=").unwrap().split('.').nth(1).unwrap();
+        let claims = header
+            .strip_prefix("vapid t=")
+            .unwrap()
+            .split('.')
+            .nth(1)
+            .unwrap();
         let claims: Value = serde_json::from_slice(&d(claims)).unwrap();
         assert_eq!(claims["aud"], "https://fcm.googleapis.com");
     }
@@ -1698,7 +1744,10 @@ mod tests {
     #[test]
     fn previews_are_trimmed() {
         assert_eq!(preview_text("\u{2}bold\u{2} text\n"), "bold text");
-        assert_eq!(preview_text("first para  \n\n  second\r\nthird\u{2028}fourth"), "first para second third fourth");
+        assert_eq!(
+            preview_text("first para  \n\n  second\r\nthird\u{2028}fourth"),
+            "first para second third fourth"
+        );
         assert_eq!(preview_text("\n\nlead"), "lead");
         let long = "é".repeat(MAX_PREVIEW_CHARS + 5);
         let p = preview_text(&long);
@@ -1756,7 +1805,14 @@ mod tests {
         }
         fx.feed(rec("j9", "JOIN", "bob", "#side", "", json!({})));
         // Nobody subscribed yet: nothing is queued.
-        fx.feed(fresh(rec("m0", "PRIVMSG", "bob", "alice", "early", json!({}))));
+        fx.feed(fresh(rec(
+            "m0",
+            "PRIVMSG",
+            "bob",
+            "alice",
+            "early",
+            json!({}),
+        )));
         assert!(queued(&fx).is_empty());
 
         let a1 = sub(&fx, "alice", 1);
@@ -1769,24 +1825,87 @@ mod tests {
         assert_eq!(fx.feed(dm.clone()), Applied::Message);
         assert_eq!(fx.feed(dm), Applied::Duplicate);
         // Mentions in a channel; the actor and people without subscriptions are skipped.
-        fx.feed(fresh(rec("m2", "PRIVMSG", "bob", "#lab", "@alice @carol @bob look", json!({}))));
+        fx.feed(fresh(rec(
+            "m2",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "@alice @carol @bob look",
+            json!({}),
+        )));
         // A plain message, a stale one, a NOTICE, a note to self, and a mention
         // where alice cannot read the channel: none of these push.
-        fx.feed(fresh(rec("m3", "PRIVMSG", "bob", "#lab", "no mention here", json!({}))));
+        fx.feed(fresh(rec(
+            "m3",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "no mention here",
+            json!({}),
+        )));
         let mut stale = rec("m4", "PRIVMSG", "bob", "alice", "old news", json!({}));
         stale["ts"] = Value::from("2020-01-01T00:00:00.000Z");
         fx.feed(stale);
-        let mut future = rec("m4b", "PRIVMSG", "bob", "alice", "from the future", json!({}));
+        let mut future = rec(
+            "m4b",
+            "PRIVMSG",
+            "bob",
+            "alice",
+            "from the future",
+            json!({}),
+        );
         future["ts"] = Value::from(clock::format_ts(now_ms() + 2 * FRESH_MS));
         fx.feed(future);
-        fx.feed(fresh(rec("m5", "NOTICE", "bob", "alice", "@alice notice", json!({}))));
-        fx.feed(fresh(rec("m6", "PRIVMSG", "alice", "alice", "@alice memo", json!({}))));
-        fx.feed(fresh(rec("m7", "PRIVMSG", "bob", "#side", "@alice psst", json!({}))));
+        fx.feed(fresh(rec(
+            "m5",
+            "NOTICE",
+            "bob",
+            "alice",
+            "@alice notice",
+            json!({}),
+        )));
+        fx.feed(fresh(rec(
+            "m6",
+            "PRIVMSG",
+            "alice",
+            "alice",
+            "@alice memo",
+            json!({}),
+        )));
+        fx.feed(fresh(rec(
+            "m7",
+            "PRIVMSG",
+            "bob",
+            "#side",
+            "@alice psst",
+            json!({}),
+        )));
         // Alice writes to bob: bob's one subscription.
-        fx.feed(fresh(rec("m8", "PRIVMSG", "alice", "bob", "hey", json!({}))));
+        fx.feed(fresh(rec(
+            "m8",
+            "PRIVMSG",
+            "alice",
+            "bob",
+            "hey",
+            json!({}),
+        )));
         // A thread reply pushes to the root author, who follows the thread.
-        fx.feed(fresh(rec("m9", "PRIVMSG", "alice", "#lab", "root", json!({}))));
-        fx.feed(fresh(rec("m10", "PRIVMSG", "bob", "#lab", "reply", json!({"+draft/reply": "m9"}))));
+        fx.feed(fresh(rec(
+            "m9",
+            "PRIVMSG",
+            "alice",
+            "#lab",
+            "root",
+            json!({}),
+        )));
+        fx.feed(fresh(rec(
+            "m10",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "reply",
+            json!({"+draft/reply": "m9"}),
+        )));
 
         assert_eq!(
             queued(&fx),
@@ -1810,9 +1929,15 @@ mod tests {
             .unwrap();
         assert_eq!(root.as_deref(), Some("m9"));
         let jobs = due_jobs(&conn, now_ms(), BATCH, false).unwrap();
-        let reply = jobs.iter().filter_map(|j| j.payload.clone()).find(|p| p["kind"] == "reply");
+        let reply = jobs
+            .iter()
+            .filter_map(|j| j.payload.clone())
+            .find(|p| p["kind"] == "reply");
         let reply = reply.expect("a reply job");
-        assert_eq!((reply["msgid"].as_str(), reply["root"].as_str()), (Some("m10"), Some("m9")));
+        assert_eq!(
+            (reply["msgid"].as_str(), reply["root"].as_str()),
+            (Some("m10"), Some("m9"))
+        );
         let dm = jobs[0].payload.clone().unwrap();
         assert!(dm.get("root").is_none(), "only replies carry a root");
     }
@@ -1830,38 +1955,128 @@ mod tests {
         };
         let k = |i: AlertInput<'_>| alert_kind(&i);
         assert_eq!(k(base), None, "top-level at level mentions");
-        assert_eq!(k(AlertInput { level: "all", ..base }), Some(KIND_MESSAGE));
-        assert_eq!(k(AlertInput { mention: true, ..base }), Some(KIND_MENTION));
         assert_eq!(
-            k(AlertInput { mention: true, reply: true, follows: true, ..base }),
+            k(AlertInput {
+                level: "all",
+                ..base
+            }),
+            Some(KIND_MESSAGE)
+        );
+        assert_eq!(
+            k(AlertInput {
+                mention: true,
+                ..base
+            }),
+            Some(KIND_MENTION)
+        );
+        assert_eq!(
+            k(AlertInput {
+                mention: true,
+                reply: true,
+                follows: true,
+                ..base
+            }),
             Some(KIND_MENTION),
             "mentions beat replies"
         );
-        let reply = AlertInput { reply: true, ..base };
-        assert_eq!(k(AlertInput { follows: true, ..reply }), Some(KIND_REPLY));
-        assert_eq!(k(AlertInput { level: "all", ..reply }), None, "unfollowed replies never alert via all");
+        let reply = AlertInput {
+            reply: true,
+            ..base
+        };
         assert_eq!(
-            k(AlertInput { follows: true, notify_threads: false, level: "all", ..reply }),
+            k(AlertInput {
+                follows: true,
+                ..reply
+            }),
+            Some(KIND_REPLY)
+        );
+        assert_eq!(
+            k(AlertInput {
+                level: "all",
+                ..reply
+            }),
+            None,
+            "unfollowed replies never alert via all"
+        );
+        assert_eq!(
+            k(AlertInput {
+                follows: true,
+                notify_threads: false,
+                level: "all",
+                ..reply
+            }),
             None,
             "notify_threads off silences followed replies"
         );
         let dm = AlertInput { dm: true, ..base };
         assert_eq!(k(dm), Some(KIND_DM));
-        assert_eq!(k(AlertInput { reply: true, follows: true, ..dm }), Some(KIND_REPLY));
         assert_eq!(
-            k(AlertInput { reply: true, follows: true, notify_threads: false, ..dm }),
+            k(AlertInput {
+                reply: true,
+                follows: true,
+                ..dm
+            }),
+            Some(KIND_REPLY)
+        );
+        assert_eq!(
+            k(AlertInput {
+                reply: true,
+                follows: true,
+                notify_threads: false,
+                ..dm
+            }),
             Some(KIND_DM),
             "a followed 1:1 DM thread still alerts as a DM"
         );
-        assert_eq!(k(AlertInput { reply: true, ..dm }), None, "an unfollowed DM thread is quiet");
-        assert_eq!(k(AlertInput { reply: true, mention: true, ..dm }), Some(KIND_MENTION));
+        assert_eq!(
+            k(AlertInput { reply: true, ..dm }),
+            None,
+            "an unfollowed DM thread is quiet"
+        );
+        assert_eq!(
+            k(AlertInput {
+                reply: true,
+                mention: true,
+                ..dm
+            }),
+            Some(KIND_MENTION)
+        );
         // Also sent to the conversation: alerts like a top-level message, once.
-        let wide = AlertInput { broadcast: true, ..reply };
+        let wide = AlertInput {
+            broadcast: true,
+            ..reply
+        };
         assert_eq!(k(wide), None, "at level mentions");
-        assert_eq!(k(AlertInput { level: "all", ..wide }), Some(KIND_MESSAGE));
-        assert_eq!(k(AlertInput { level: "all", follows: true, ..wide }), Some(KIND_REPLY));
-        assert_eq!(k(AlertInput { level: "all", mention: true, ..wide }), Some(KIND_MENTION));
-        assert_eq!(k(AlertInput { broadcast: true, ..AlertInput { reply: true, ..dm } }), Some(KIND_DM));
+        assert_eq!(
+            k(AlertInput {
+                level: "all",
+                ..wide
+            }),
+            Some(KIND_MESSAGE)
+        );
+        assert_eq!(
+            k(AlertInput {
+                level: "all",
+                follows: true,
+                ..wide
+            }),
+            Some(KIND_REPLY)
+        );
+        assert_eq!(
+            k(AlertInput {
+                level: "all",
+                mention: true,
+                ..wide
+            }),
+            Some(KIND_MENTION)
+        );
+        assert_eq!(
+            k(AlertInput {
+                broadcast: true,
+                ..AlertInput { reply: true, ..dm }
+            }),
+            Some(KIND_DM)
+        );
     }
 
     #[test]
@@ -1873,7 +2088,14 @@ mod tests {
         }
         // A group DM is a `#gdm-` channel.
         for (i, who) in ["alice", "bob", "carol"].iter().enumerate() {
-            fx.feed(rec(&format!("g{i}"), "JOIN", who, "#gdm-trio", "", json!({})));
+            fx.feed(rec(
+                &format!("g{i}"),
+                "JOIN",
+                who,
+                "#gdm-trio",
+                "",
+                json!({}),
+            ));
         }
         let a1 = sub(&fx, "alice", 1);
         let b1 = sub(&fx, "bob", 1);
@@ -1893,34 +2115,85 @@ mod tests {
                 },
             )
             .unwrap();
-            put_prefs(&conn, "bob", &Prefs { notify_level: "all".into(), ..Prefs::default() })
-                .unwrap();
+            put_prefs(
+                &conn,
+                "bob",
+                &Prefs {
+                    notify_level: "all".into(),
+                    ..Prefs::default()
+                },
+            )
+            .unwrap();
             // bob turns the group DM down to mentions.
             set_level(&conn, "bob", &Conv::channel("#gdm-trio"), "mentions").unwrap();
         }
         // dave (no subscription) posts in #lab: alice (override) and bob
         // (notify_level all) get `message`; carol's keyword matches.
-        fx.feed(fresh(rec("m1", "PRIVMSG", "dave", "#lab", "The Release Train leaves", json!({}))));
+        fx.feed(fresh(rec(
+            "m1",
+            "PRIVMSG",
+            "dave",
+            "#lab",
+            "The Release Train leaves",
+            json!({}),
+        )));
         // A reply in m1's thread: dave follows (author, no subscription);
         // nobody else does, so level `all` does not reach them and carol's
         // keyword needs a followed thread.
-        fx.feed(fresh(rec("m2", "PRIVMSG", "bob", "#lab", "release train?", json!({"+draft/reply": "m1"}))));
+        fx.feed(fresh(rec(
+            "m2",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "release train?",
+            json!({"+draft/reply": "m1"}),
+        )));
         // carol follows m1 explicitly, but has notify_threads off: her
         // keyword still counts as a mention in a followed thread.
         {
             let conn = fx.state.db.lock().unwrap();
-            crate::threads::set_follow(&conn, "carol", "m1", true).unwrap().unwrap();
+            crate::threads::set_follow(&conn, "carol", "m1", true)
+                .unwrap()
+                .unwrap();
         }
-        fx.feed(fresh(rec("m3", "PRIVMSG", "dave", "#lab", "release train now", json!({"+draft/reply": "m1"}))));
+        fx.feed(fresh(rec(
+            "m3",
+            "PRIVMSG",
+            "dave",
+            "#lab",
+            "release train now",
+            json!({"+draft/reply": "m1"}),
+        )));
         // bob replied (m2), so he follows and gets `reply`; alice does not.
         // A group DM top-level message: carol (group DMs default to all),
         // not bob (override mentions), never the sender.
-        fx.feed(fresh(rec("m5", "PRIVMSG", "alice", "#gdm-trio", "lunch?", json!({}))));
+        fx.feed(fresh(rec(
+            "m5",
+            "PRIVMSG",
+            "alice",
+            "#gdm-trio",
+            "lunch?",
+            json!({}),
+        )));
         // A reply in the group DM thread from carol: alice follows (root
         // author) and gets `reply`; bob does not follow and stays quiet.
-        fx.feed(fresh(rec("m6", "PRIVMSG", "carol", "#gdm-trio", "sure", json!({"+draft/reply": "m5"}))));
+        fx.feed(fresh(rec(
+            "m6",
+            "PRIVMSG",
+            "carol",
+            "#gdm-trio",
+            "sure",
+            json!({"+draft/reply": "m5"}),
+        )));
         // A mention in the group DM reaches bob despite his override.
-        fx.feed(fresh(rec("m7", "PRIVMSG", "carol", "#gdm-trio", "@bob you too", json!({}))));
+        fx.feed(fresh(rec(
+            "m7",
+            "PRIVMSG",
+            "carol",
+            "#gdm-trio",
+            "@bob you too",
+            json!({}),
+        )));
         assert_eq!(
             queued(&fx),
             [
@@ -1941,18 +2214,69 @@ mod tests {
     fn unfollowed_dm_threads_are_quiet() {
         let fx = Fx::new();
         let a1 = sub(&fx, "alice", 1);
-        fx.feed(fresh(rec("d1", "PRIVMSG", "alice", "bob", "plan", json!({}))));
-        fx.feed(fresh(rec("d2", "PRIVMSG", "bob", "alice", "re", json!({"+draft/reply": "d1"}))));
+        fx.feed(fresh(rec(
+            "d1",
+            "PRIVMSG",
+            "alice",
+            "bob",
+            "plan",
+            json!({}),
+        )));
+        fx.feed(fresh(rec(
+            "d2",
+            "PRIVMSG",
+            "bob",
+            "alice",
+            "re",
+            json!({"+draft/reply": "d1"}),
+        )));
         {
             let conn = fx.state.db.lock().unwrap();
-            crate::threads::set_follow(&conn, "alice", "d1", false).unwrap().unwrap();
+            crate::threads::set_follow(&conn, "alice", "d1", false)
+                .unwrap()
+                .unwrap();
         }
-        fx.feed(fresh(rec("d3", "PRIVMSG", "bob", "alice", "re 2", json!({"+draft/reply": "d1"}))));
-        fx.feed(fresh(rec("d4", "PRIVMSG", "bob", "alice", "@alice ping", json!({"+draft/reply": "d1"}))));
-        fx.feed(fresh(rec("d5", "PRIVMSG", "bob", "alice", "new topic", json!({}))));
+        fx.feed(fresh(rec(
+            "d3",
+            "PRIVMSG",
+            "bob",
+            "alice",
+            "re 2",
+            json!({"+draft/reply": "d1"}),
+        )));
+        fx.feed(fresh(rec(
+            "d4",
+            "PRIVMSG",
+            "bob",
+            "alice",
+            "@alice ping",
+            json!({"+draft/reply": "d1"}),
+        )));
+        fx.feed(fresh(rec(
+            "d5",
+            "PRIVMSG",
+            "bob",
+            "alice",
+            "new topic",
+            json!({}),
+        )));
         // Replying again re-follows.
-        fx.feed(fresh(rec("d6", "PRIVMSG", "alice", "bob", "ok", json!({"+draft/reply": "d1"}))));
-        fx.feed(fresh(rec("d7", "PRIVMSG", "bob", "alice", "great", json!({"+draft/reply": "d1"}))));
+        fx.feed(fresh(rec(
+            "d6",
+            "PRIVMSG",
+            "alice",
+            "bob",
+            "ok",
+            json!({"+draft/reply": "d1"}),
+        )));
+        fx.feed(fresh(rec(
+            "d7",
+            "PRIVMSG",
+            "bob",
+            "alice",
+            "great",
+            json!({"+draft/reply": "d1"}),
+        )));
         assert_eq!(
             queued(&fx),
             [
@@ -1975,11 +2299,39 @@ mod tests {
         // carol is subscribed but not in #side.
         let c1 = sub(&fx, "carol", 1);
         fx.feed(rec("j9", "JOIN", "bob", "#side", "", json!({})));
-        fx.feed(fresh(rec("m1", "PRIVMSG", "bob", "#lab", "@channel deploy", json!({}))));
-        fx.feed(fresh(rec("m2", "PRIVMSG", "alice", "#lab", "@here standup", json!({}))));
-        fx.feed(fresh(rec("m3", "PRIVMSG", "bob", "#side", "@everyone hi", json!({}))));
+        fx.feed(fresh(rec(
+            "m1",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "@channel deploy",
+            json!({}),
+        )));
+        fx.feed(fresh(rec(
+            "m2",
+            "PRIVMSG",
+            "alice",
+            "#lab",
+            "@here standup",
+            json!({}),
+        )));
+        fx.feed(fresh(rec(
+            "m3",
+            "PRIVMSG",
+            "bob",
+            "#side",
+            "@everyone hi",
+            json!({}),
+        )));
         // A NOTICE never broadcasts.
-        fx.feed(fresh(rec("m4", "NOTICE", "bob", "#lab", "@channel", json!({}))));
+        fx.feed(fresh(rec(
+            "m4",
+            "NOTICE",
+            "bob",
+            "#lab",
+            "@channel",
+            json!({}),
+        )));
         assert_eq!(
             queued(&fx),
             [
@@ -2055,17 +2407,52 @@ mod tests {
             crate::prefs::set_mute(&conn, "alice", &Conv::channel("#lab"), false).unwrap();
         }
         // Muted: neither a mention nor a broadcast reaches alice; carol still gets both.
-        fx.feed(fresh(rec("m1", "PRIVMSG", "bob", "#lab", "@alice @carol look", json!({}))));
-        fx.feed(fresh(rec("m2", "PRIVMSG", "bob", "#lab", "@here standup", json!({}))));
+        fx.feed(fresh(rec(
+            "m1",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "@alice @carol look",
+            json!({}),
+        )));
+        fx.feed(fresh(rec(
+            "m2",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "@here standup",
+            json!({}),
+        )));
         // A DM is another conversation: it still pushes.
-        fx.feed(fresh(rec("m3", "PRIVMSG", "bob", "alice", "psst", json!({}))));
+        fx.feed(fresh(rec(
+            "m3",
+            "PRIVMSG",
+            "bob",
+            "alice",
+            "psst",
+            json!({}),
+        )));
         {
             let conn = fx.state.db.lock().unwrap();
             crate::prefs::set_mute(&conn, "alice", &Conv::channel("#lab"), true).unwrap();
         }
         // mute_mentions: mentions and broadcasts get through.
-        fx.feed(fresh(rec("m4", "PRIVMSG", "bob", "#lab", "@alice again", json!({}))));
-        fx.feed(fresh(rec("m5", "PRIVMSG", "bob", "#lab", "@channel deploy", json!({}))));
+        fx.feed(fresh(rec(
+            "m4",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "@alice again",
+            json!({}),
+        )));
+        fx.feed(fresh(rec(
+            "m5",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "@channel deploy",
+            json!({}),
+        )));
         {
             let conn = fx.state.db.lock().unwrap();
             let p = crate::prefs::Prefs {
@@ -2075,8 +2462,22 @@ mod tests {
             crate::prefs::put_prefs(&conn, "alice", &p).unwrap();
         }
         // Do-not-disturb: nothing for alice, not even a DM.
-        fx.feed(fresh(rec("m6", "PRIVMSG", "bob", "alice", "urgent?", json!({}))));
-        fx.feed(fresh(rec("m7", "PRIVMSG", "bob", "#lab", "@alice @carol hello", json!({}))));
+        fx.feed(fresh(rec(
+            "m6",
+            "PRIVMSG",
+            "bob",
+            "alice",
+            "urgent?",
+            json!({}),
+        )));
+        fx.feed(fresh(rec(
+            "m7",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "@alice @carol hello",
+            json!({}),
+        )));
         assert_eq!(
             queued(&fx),
             [
@@ -2097,37 +2498,123 @@ mod tests {
         fx.feed(rec("j1", "JOIN", "alice", "#lab", "", json!({})));
         fx.feed(rec("j2", "JOIN", "bob", "#lab", "", json!({})));
         let a1 = sub(&fx, "alice", 1);
-        fx.feed(fresh(rec("m1", "PRIVMSG", "bob", "alice", "secret launch codes", json!({}))));
-        fx.feed(fresh(rec("m2", "PRIVMSG", "bob", "#lab", "@alice \u{2}look\u{2}", json!({}))));
-        fx.feed(fresh(rec("m3", "PRIVMSG", "bob", "#lab", "@alice oops", json!({}))));
-        fx.feed(rec("x3", "TAGMSG", "bob", "#lab", "", json!({"+dsc/delete": "m3"})));
+        fx.feed(fresh(rec(
+            "m1",
+            "PRIVMSG",
+            "bob",
+            "alice",
+            "secret launch codes",
+            json!({}),
+        )));
+        fx.feed(fresh(rec(
+            "m2",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "@alice \u{2}look\u{2}",
+            json!({}),
+        )));
+        fx.feed(fresh(rec(
+            "m3",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "@alice oops",
+            json!({}),
+        )));
+        fx.feed(rec(
+            "x3",
+            "TAGMSG",
+            "bob",
+            "#lab",
+            "",
+            json!({"+dsc/delete": "m3"}),
+        ));
 
         let conn = fx.state.db.lock().unwrap();
         let now = now_ms();
         let jobs = due_jobs(&conn, now, BATCH, false).unwrap();
         assert_eq!(jobs.len(), 3);
         assert!(jobs.iter().all(|j| j.sub_id == a1 && j.attempts == 0));
-        assert!(jobs[0].endpoint.starts_with("https://push.example.com/alice/"));
+        assert!(jobs[0]
+            .endpoint
+            .starts_with("https://push.example.com/alice/"));
         let p = jobs[0].payload.clone().unwrap();
         assert_eq!(p["v"], 1);
         assert_eq!(p["kind"], "dm");
-        assert_eq!(p["conv"], "@bob", "the conversation as the recipient names it");
+        assert_eq!(
+            p["conv"], "@bob",
+            "the conversation as the recipient names it"
+        );
         assert_eq!(p["from"], "bob");
         assert_eq!(p["msgid"], "m1");
-        assert!(p.get("body").is_none(), "no message text without push_preview");
+        assert!(
+            p.get("body").is_none(),
+            "no message text without push_preview"
+        );
         assert!(!p.to_string().contains("secret"));
         let p = jobs[1].payload.clone().unwrap();
-        assert_eq!((p["kind"].as_str(), p["conv"].as_str()), (Some("mention"), Some("#lab")));
-        assert!(jobs[2].payload.is_none(), "deleted before delivery: nothing to send");
+        assert_eq!(
+            (p["kind"].as_str(), p["conv"].as_str()),
+            (Some("mention"), Some("#lab"))
+        );
+        assert!(
+            jobs[2].payload.is_none(),
+            "deleted before delivery: nothing to send"
+        );
 
         let jobs = due_jobs(&conn, now, 1, true).unwrap();
         assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].payload.as_ref().unwrap()["body"], "secret launch codes");
+        assert_eq!(
+            jobs[0].payload.as_ref().unwrap()["body"],
+            "secret launch codes"
+        );
         let jobs = due_jobs(&conn, now, BATCH, true).unwrap();
         assert_eq!(jobs[1].payload.as_ref().unwrap()["body"], "@alice look");
 
         // Too old to be worth sending: pruned.
-        assert!(due_jobs(&conn, now + MAX_QUEUE_MS + 1, BATCH, false).unwrap().is_empty());
+        assert!(due_jobs(&conn, now + MAX_QUEUE_MS + 1, BATCH, false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn encrypted_messages_never_carry_push_text() {
+        let fx = Fx::new();
+        let a1 = sub(&fx, "alice", 1);
+        let envelope = format!("{}AAAAsecret", crate::e2ee::ENVELOPE_PREFIX);
+        fx.feed(fresh(rec(
+            "e1",
+            "PRIVMSG",
+            "bob",
+            "alice",
+            &envelope,
+            json!({"+dsc/e2e": "1"}),
+        )));
+        fx.feed(fresh(rec(
+            "p1",
+            "PRIVMSG",
+            "bob",
+            "alice",
+            "plain hello",
+            json!({}),
+        )));
+        let conn = fx.state.db.lock().unwrap();
+        // push_preview = true: still no text for the encrypted one.
+        let jobs = due_jobs(&conn, now_ms(), BATCH, true).unwrap();
+        assert_eq!(jobs.len(), 2, "a DM is still notified");
+        assert!(jobs.iter().all(|j| j.sub_id == a1));
+        let p = jobs[0].payload.clone().unwrap();
+        assert_eq!(
+            (p["kind"].as_str(), p["from"].as_str(), p["msgid"].as_str()),
+            (Some("dm"), Some("bob"), Some("e1"))
+        );
+        assert!(p.get("body").is_none(), "{p}");
+        assert_eq!(p["encrypted"], true);
+        assert!(!p.to_string().contains("secret") && !p.to_string().contains("dsce1"));
+        let p = jobs[1].payload.clone().unwrap();
+        assert_eq!(p["body"], "plain hello");
+        assert!(p.get("encrypted").is_none());
     }
 
     #[test]
@@ -2136,14 +2623,24 @@ mod tests {
         let a1 = sub(&fx, "alice", 1);
         let a2 = sub(&fx, "alice", 2);
         for i in 0..3 {
-            fx.feed(fresh(rec(&format!("m{i}"), "PRIVMSG", "bob", "alice", "hi", json!({}))));
+            fx.feed(fresh(rec(
+                &format!("m{i}"),
+                "PRIVMSG",
+                "bob",
+                "alice",
+                "hi",
+                json!({}),
+            )));
         }
         let conn = fx.state.db.lock().unwrap();
         let now = now_ms();
         let jobs = due_jobs(&conn, now, BATCH, false).unwrap();
         assert_eq!(jobs.len(), 6);
         let (a1_job, a2_job) = (&jobs[0], &jobs[1]);
-        assert_eq!((a1_job.sub_id.as_str(), a2_job.sub_id.as_str()), (a1.as_str(), a2.as_str()));
+        assert_eq!(
+            (a1_job.sub_id.as_str(), a2_job.sub_id.as_str()),
+            (a1.as_str(), a2.as_str())
+        );
 
         // Sent: that push is done.
         finish(&conn, a1_job.id, &a1, 0, Outcome::Sent, now).unwrap();
@@ -2153,13 +2650,27 @@ mod tests {
         let retry = &jobs[2];
         finish(&conn, retry.id, &retry.sub_id, 0, Outcome::Retry, now).unwrap();
         let due = due_jobs(&conn, now, BATCH, false).unwrap();
-        assert!(due.iter().all(|j| j.id != retry.id), "not due during the backoff");
+        assert!(
+            due.iter().all(|j| j.id != retry.id),
+            "not due during the backoff"
+        );
         let later = due_jobs(&conn, now + RETRY_BASE_MS, BATCH, false).unwrap();
         let j = later.iter().find(|j| j.id == retry.id).unwrap();
         assert_eq!(j.attempts, 1);
-        finish(&conn, retry.id, &retry.sub_id, MAX_ATTEMPTS - 1, Outcome::Retry, now).unwrap();
+        finish(
+            &conn,
+            retry.id,
+            &retry.sub_id,
+            MAX_ATTEMPTS - 1,
+            Outcome::Retry,
+            now,
+        )
+        .unwrap();
         let far = due_jobs(&conn, now + 10 * RETRY_BASE_MS, BATCH, false).unwrap();
-        assert!(far.iter().all(|j| j.id != retry.id), "dropped after the last attempt");
+        assert!(
+            far.iter().all(|j| j.id != retry.id),
+            "dropped after the last attempt"
+        );
 
         // Gone (404/410): the subscription and everything queued for it go.
         finish(&conn, a2_job.id, &a2, 0, Outcome::Gone, now).unwrap();
@@ -2191,7 +2702,11 @@ mod tests {
             j
         };
         let local = with(&|j| j.endpoint = "https://127.0.0.1/x".into());
-        assert_eq!(push.deliver(&local).await, Outcome::Gone, "endpoint no longer allowed");
+        assert_eq!(
+            push.deliver(&local).await,
+            Outcome::Gone,
+            "endpoint no longer allowed"
+        );
         let bad_key = with(&|j| j.p256dh = "AAAA".into());
         assert_eq!(push.deliver(&bad_key).await, Outcome::Gone);
         let bad_b64 = with(&|j| j.auth = "!!".into());
@@ -2205,13 +2720,19 @@ mod tests {
         for (method, uri) in [
             ("GET", "/v1/push/vapid-public-key"),
             ("POST", "/v1/push/subscribe"),
-            ("DELETE", "/v1/push/subscribe/0123456789abcdef0123456789abcdef"),
+            (
+                "DELETE",
+                "/v1/push/subscribe/0123456789abcdef0123456789abcdef",
+            ),
             ("GET", "/v1/push/subscriptions"),
         ] {
             let (s, b) = fx.send(method, uri, Some(&alice), None).await;
             assert_eq!(s, StatusCode::NOT_FOUND, "{method} {uri}");
             assert_eq!(b["error"], "push is not configured");
-            assert_eq!(fx.send(method, uri, None, None).await.0, StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                fx.send(method, uri, None, None).await.0,
+                StatusCode::UNAUTHORIZED
+            );
         }
     }
 
@@ -2227,21 +2748,30 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["public_key"], push.key.public_key_b64());
         assert_eq!(d(b["public_key"].as_str().unwrap()).len(), 65);
-        assert_eq!(fx.get("/v1/push/vapid-public-key", None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            fx.get("/v1/push/vapid-public-key", None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
 
         let (_, public, auth) = ua_keys();
-        let body = |endpoint: &str| {
-            json!({"endpoint": endpoint, "p256dh": b64url(&public), "auth": b64url(&auth), "label": " Firefox on Android "})
-        };
+        let body = |endpoint: &str| json!({"endpoint": endpoint, "p256dh": b64url(&public), "auth": b64url(&auth), "label": " Firefox on Android "});
         let (s, b) = fx
-            .send("POST", "/v1/push/subscribe", Some(&alice), Some(body("https://push.example.com/a")))
+            .send(
+                "POST",
+                "/v1/push/subscribe",
+                Some(&alice),
+                Some(body("https://push.example.com/a")),
+            )
             .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let id = b["id"].as_str().unwrap().to_string();
         assert!(is_sub_id(&id));
         assert_eq!(b["label"], "Firefox on Android");
         assert_eq!(b["endpoint"], "https://push.example.com/a");
-        assert!(b.get("p256dh").is_none() && b.get("auth").is_none(), "keys are not echoed");
+        assert!(
+            b.get("p256dh").is_none() && b.get("auth").is_none(),
+            "keys are not echoed"
+        );
 
         // Bad input.
         let mut bad = vec![
@@ -2262,68 +2792,133 @@ mod tests {
         b5["label"] = Value::from("tab\there");
         bad.push(b5);
         for v in bad {
-            let (s, _) = fx.send("POST", "/v1/push/subscribe", Some(&alice), Some(v.clone())).await;
+            let (s, _) = fx
+                .send("POST", "/v1/push/subscribe", Some(&alice), Some(v.clone()))
+                .await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
         }
         let (s, _) = fx
-            .request("POST", "/v1/push/subscribe", Some(&alice), "{not json".into())
+            .request(
+                "POST",
+                "/v1/push/subscribe",
+                Some(&alice),
+                "{not json".into(),
+            )
             .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
 
         // Subscribing the same browser again updates it in place.
         let (s, b) = fx
-            .send("POST", "/v1/push/subscribe", Some(&alice), Some(body("https://push.example.com/a")))
+            .send(
+                "POST",
+                "/v1/push/subscribe",
+                Some(&alice),
+                Some(body("https://push.example.com/a")),
+            )
             .await;
-        assert_eq!((s, b["id"].as_str()), (StatusCode::CREATED, Some(id.as_str())));
+        assert_eq!(
+            (s, b["id"].as_str()),
+            (StatusCode::CREATED, Some(id.as_str()))
+        );
         let (_, l) = fx.get("/v1/push/subscriptions", Some(&alice)).await;
         assert_eq!(l["subscriptions"].as_array().unwrap().len(), 1);
 
         // Bob cannot delete it; a malformed id is a 400.
         let path = format!("/v1/push/subscribe/{id}");
-        assert_eq!(fx.send("DELETE", &path, Some(&bob), None).await.0, StatusCode::NOT_FOUND);
         assert_eq!(
-            fx.send("DELETE", "/v1/push/subscribe/nope", Some(&alice), None).await.0,
+            fx.send("DELETE", &path, Some(&bob), None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            fx.send("DELETE", "/v1/push/subscribe/nope", Some(&alice), None)
+                .await
+                .0,
             StatusCode::BAD_REQUEST
         );
 
         // Bob signs in on the same browser: it moves to him.
         let (s, b) = fx
-            .send("POST", "/v1/push/subscribe", Some(&bob), Some(body("https://push.example.com/a")))
+            .send(
+                "POST",
+                "/v1/push/subscribe",
+                Some(&bob),
+                Some(body("https://push.example.com/a")),
+            )
             .await;
-        assert_eq!((s, b["id"].as_str()), (StatusCode::CREATED, Some(id.as_str())));
+        assert_eq!(
+            (s, b["id"].as_str()),
+            (StatusCode::CREATED, Some(id.as_str()))
+        );
         let (_, l) = fx.get("/v1/push/subscriptions", Some(&alice)).await;
         assert!(l["subscriptions"].as_array().unwrap().is_empty());
-        assert_eq!(fx.send("DELETE", &path, Some(&alice), None).await.0, StatusCode::NOT_FOUND);
-        assert_eq!(fx.send("DELETE", &path, Some(&bob), None).await.0, StatusCode::NO_CONTENT);
-        assert_eq!(fx.send("DELETE", &path, Some(&bob), None).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            fx.send("DELETE", &path, Some(&alice), None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            fx.send("DELETE", &path, Some(&bob), None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            fx.send("DELETE", &path, Some(&bob), None).await.0,
+            StatusCode::NOT_FOUND
+        );
 
         // The per-account cap.
         for i in 0..MAX_SUBSCRIPTIONS {
             let (s, _) = fx
-                .send("POST", "/v1/push/subscribe", Some(&alice), Some(body(&format!("https://push.example.com/c{i}"))))
+                .send(
+                    "POST",
+                    "/v1/push/subscribe",
+                    Some(&alice),
+                    Some(body(&format!("https://push.example.com/c{i}"))),
+                )
                 .await;
             assert_eq!(s, StatusCode::CREATED);
         }
         let (s, b) = fx
-            .send("POST", "/v1/push/subscribe", Some(&alice), Some(body("https://push.example.com/full")))
+            .send(
+                "POST",
+                "/v1/push/subscribe",
+                Some(&alice),
+                Some(body("https://push.example.com/full")),
+            )
             .await;
         assert_eq!(s, StatusCode::CONFLICT);
         assert_eq!(b["error"], "too many push subscriptions");
         // Re-subscribing a browser alice already has still works when full.
         let (s, _) = fx
-            .send("POST", "/v1/push/subscribe", Some(&alice), Some(body("https://push.example.com/c0")))
+            .send(
+                "POST",
+                "/v1/push/subscribe",
+                Some(&alice),
+                Some(body("https://push.example.com/c0")),
+            )
             .await;
         assert_eq!(s, StatusCode::CREATED);
         // Moving one of hers to a full account is refused too.
         for i in 0..MAX_SUBSCRIPTIONS {
-            fx.send("POST", "/v1/push/subscribe", Some(&bob), Some(body(&format!("https://push.example.com/b{i}"))))
-                .await;
+            fx.send(
+                "POST",
+                "/v1/push/subscribe",
+                Some(&bob),
+                Some(body(&format!("https://push.example.com/b{i}"))),
+            )
+            .await;
         }
         let (s, _) = fx
-            .send("POST", "/v1/push/subscribe", Some(&bob), Some(body("https://push.example.com/c0")))
+            .send(
+                "POST",
+                "/v1/push/subscribe",
+                Some(&bob),
+                Some(body("https://push.example.com/c0")),
+            )
             .await;
         assert_eq!(s, StatusCode::CONFLICT);
         let (_, l) = fx.get("/v1/push/subscriptions", Some(&alice)).await;
-        assert_eq!(l["subscriptions"].as_array().unwrap().len() as i64, MAX_SUBSCRIPTIONS);
+        assert_eq!(
+            l["subscriptions"].as_array().unwrap().len() as i64,
+            MAX_SUBSCRIPTIONS
+        );
     }
 }

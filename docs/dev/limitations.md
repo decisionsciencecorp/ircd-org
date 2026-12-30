@@ -31,7 +31,7 @@ Current limits of Toight, as of this version. Each one follows from the code or 
 - **User group management** over the API is limited to accounts in `group_admins`; IRC channel operators get no extra rights there.
 - **Group DMs** hold 3 to 9 people (the creator plus 2 to 8 others).
 - **No voice, video, or screen sharing.**
-- **No end-to-end encryption.**
+- **End-to-end encryption covers 1:1 DMs only, and only when turned on.** The operator enables it with `[e2ee]`; then either person turns it on per DM. Channels, group DMs, and files are never encrypted. Encrypted DMs have no search, link previews, forwarding, file uploads, scheduled send, or push text. There is no key backup and no sharing of old messages with a new device: a device reads only what was encrypted after it was added, and losing every device loses the encrypted history. There is no forward secrecy. Reactions, reply structure, and other metadata are not hidden. Ordinary IRC clients see `[encrypted message, open Toight to read]` and a blob. Encryption protects against someone reading the server's data. It cannot protect people if the operator changes the client the server serves. See [security.md](security.md#end-to-end-encrypted-dms).
 - **No native desktop or iOS app.** iOS users can install the PWA where the browser supports it.
 
 ## Web client

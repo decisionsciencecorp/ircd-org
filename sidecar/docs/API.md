@@ -43,6 +43,7 @@ plain-text `413` when a body is over a route's size limit. Errors look like:
 - [Mutes and do-not-disturb](#mutes-and-do-not-disturb)
 - [Sidebar sections](#sidebar-sections)
 - [Web Push](#web-push)
+- [End-to-end encryption](#end-to-end-encryption)
 - [Change feed](#change-feed)
 - [Status codes](#status-codes)
 
@@ -52,8 +53,9 @@ Every route the sidecar serves, in the order documented below. All routes
 are always registered. Every route except `GET /health` and
 `POST /v1/session` needs a bearer token. Scheduled send routes answer `404`
 unless `irc_upstream` (with `session_secret_file`) is configured, push
-routes unless `[push]` is configured, and `POST /v1/session/irc-ticket`
-unless `session_secret_file` is configured.
+routes unless `[push]` is configured, `/v1/e2ee/...` routes unless
+`[e2ee] enabled = true`, and `POST /v1/session/irc-ticket` unless
+`session_secret_file` is configured.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -148,6 +150,15 @@ unless `session_secret_file` is configured.
 | `POST` | [`/v1/push/subscribe`](#post-v1pushsubscribe) | Add a push subscription (`[push]` only) |
 | `DELETE` | [`/v1/push/subscribe/{id}`](#delete-v1pushsubscribeid) | Remove a push subscription (`[push]` only) |
 | `GET` | [`/v1/push/subscriptions`](#get-v1pushsubscriptions) | Your push subscriptions (`[push]` only) |
+| `GET` | [`/v1/e2ee/keys/{account}`](#get-v1e2eekeysaccount) | An account's public encryption keys (`[e2ee]` only) |
+| `PUT` | [`/v1/e2ee/identity`](#put-v1e2eeidentity) | Publish your first account key, or reset (`[e2ee]` only) |
+| `POST` | [`/v1/e2ee/devices`](#post-v1e2eedevices) | Add a signed device (`[e2ee]` only) |
+| `POST` | [`/v1/e2ee/devices/{id}/revoke`](#post-v1e2eedevicesidrevoke) | Remove a device (`[e2ee]` only) |
+| `POST` | [`/v1/e2ee/links`](#post-v1e2eelinks) | Ask to link a new device (`[e2ee]` only) |
+| `GET` | [`/v1/e2ee/links`](#get-v1e2eelinks) | Your pending link requests (`[e2ee]` only) |
+| `POST` | [`/v1/e2ee/links/{id}/approve`](#post-v1e2eelinksidapprove) | Answer a link request (`[e2ee]` only) |
+| `GET` | [`/v1/e2ee/links/{id}`](#get-v1e2eelinksid) | One link request's state (`[e2ee]` only) |
+| `GET` | [`/v1/e2ee/dms/{peer}`](#get-v1e2eedmspeer) | A DM's encryption state (`[e2ee]` only) |
 | `GET` | [`/v1/changes`](#get-v1changessincecursorwaitsecsclientid) | Long poll for change hints |
 
 ## Transport
@@ -1114,7 +1125,8 @@ body over 64 KiB.
 
 Full-text search (SQLite FTS5, `unicode61` tokenizer with diacritics
 removed) over the current text of messages the caller can see, newest
-first. `limit` defaults to 50 and is clamped to 1..200.
+first. `limit` defaults to 50 and is clamped to 1..200. End-to-end
+[encrypted](#end-to-end-encryption) messages are never results.
 
 ```json
 {
@@ -1440,7 +1452,10 @@ These come from the event log, not from HTTP:
   (`+dsc/quote`), and link previews are removed. An edit keeps the quote.
 
 Anything else (another account, another conversation, an unknown or deleted
-target) is ignored. Reactions on a deleted message are ignored.
+target) is ignored. Reactions on a deleted message are ignored. An edit
+must keep the target's [encryption](#end-to-end-encryption) state: an
+encrypted message takes only an encrypted edit (its new envelope is stored
+and never indexed), a plain message only a plain one.
 
 ## Forwarded messages
 
@@ -2522,6 +2537,143 @@ The caller's subscriptions, oldest first. Keys are never returned.
                     "label": "laptop", "created": "2026-12-28T15:04:09.870Z"}]}
 ```
 
+## End-to-end encryption
+
+Encrypted 1:1 DMs ([design](../../docs/dev/e2ee-design.md), slice 1). Off
+unless the config has `[e2ee] enabled = true`; then every route below
+answers `404` (after the usual `401` without a token) and clients hide
+every encryption control.
+
+The sidecar is a **public key directory** and nothing more. It stores
+public keys, signed device lists, and opaque link blobs. It never holds a
+private key and cannot decrypt a message. Every write is scoped to the
+bearer's own account; anyone signed in may read anyone's public keys.
+
+Encodings: a public key is the base64url (no padding) of a 65-byte
+uncompressed P-256 point (WebCrypto `exportKey("raw")`). A signature is the
+base64url of a 64-byte ECDSA P-256 / SHA-256 signature (`r || s`, the
+WebCrypto format). A device id is 16 base64url characters. Account names
+in signed statements are lowercase.
+
+Signed statements (UTF-8, `\n` between lines, no trailing newline):
+
+```text
+toight-e2ee-device-v1        toight-e2ee-list-v1
+<account>                    <account>
+<generation>                 <generation>
+<device id>                  <list version>
+<device ECDH key>            <account key>
+<device ECDSA key>           <device ids, sorted, comma-separated>
+```
+
+The sidecar checks every signature against the account key for hygiene.
+Clients check them again against the account key they pinned, refuse a
+device list whose version is lower than one they have seen, and never rely
+on the sidecar's check.
+
+### Encrypted messages
+
+An encrypted DM is an ordinary `PRIVMSG` tagged `+dsc/e2e=1` whose text is
+`[encrypted message, open Toight to read] dsce1.<base64url envelope>`. The
+sidecar stores and serves it as is (DM pages, threads, `/v1/sent`, pins,
+saves) and otherwise:
+
+- never indexes it for [search](#search) (not even for a query with only
+  modifiers such as `from:`);
+- queues no [link preview](#link-previews), parses no mentions, and
+  matches no keywords;
+- sends its push without text, whatever `push_preview` says (the payload
+  carries `"encrypted": true`);
+- treats it as an unavailable [quote](#forwarded-messages) source;
+- accepts an [edit](#edits-and-deletes) of it only when the edit is also
+  tagged `+dsc/e2e` (the new envelope is stored), and an encrypted edit only
+  of an encrypted message. Anything else is dropped. Deletes are unchanged.
+
+A `PRIVMSG` in a 1:1 DM tagged `+dsc/e2e-state=on` or `=off` is the "turned
+encryption on / off" line. It is stored as an ordinary message, and the
+latest one per DM is what [`GET /v1/e2ee/dms/{peer}`](#get-v1e2eedmspeer)
+reports.
+
+### `GET /v1/e2ee/keys/{account}`
+
+The published keys of any account. An account without encryption answers
+`200` with `"account_key": null` and no devices.
+
+```json
+{"account": "alice", "account_key": "BG3...", "generation": 1,
+ "list_version": 2, "list_sig": "q8...", "max_devices": 10,
+ "devices": [{"id": "Zk3yQ0b1c2d3e4f5", "ecdh": "BA...", "sign": "BC...",
+              "sig": "Mx...", "label": "Laptop", "created_at": 1767020000}]}
+```
+
+`devices` lists active devices only; `list_sig` is the account key's
+signature over the list statement of exactly those ids.
+
+### `PUT /v1/e2ee/identity`
+
+Publish the account's first account key, with the first device:
+
+```json
+{"account_key": "BG3...", "generation": 1,
+ "device": {"id": "Zk3yQ0b1c2d3e4f5", "ecdh": "BA...", "sign": "BC...",
+            "label": "Laptop", "sig": "<device statement signature>"},
+ "list_sig": "<list statement signature, version 1, this device only>"}
+```
+
+`409` when the account already has a key, unless the body also says
+`"reset": true` with `generation` one higher than the current one. A reset
+replaces the account key, drops every device and pending link request of
+the account, and starts the list again at version 1. At most 3 resets per
+account per day (`429`). Answers with the new keys object.
+
+### `POST /v1/e2ee/devices`
+
+Add a device signed by the account key (from a device that holds it):
+`{"device": {...as above}, "list_version": N, "list_sig": "..."}` where `N`
+is the current version plus one and `list_sig` covers the current active
+ids plus the new one. Optional `"link": "<link id>"`: the device's keys must
+then match that link request. `409` for a stale version, a device id used
+before (even if revoked), no account key yet, or `max_devices` active
+devices; `400` for a bad key or signature. Answers with the keys object.
+
+### `POST /v1/e2ee/devices/{id}/revoke`
+
+Remove an active device: `{"list_version": N, "list_sig": "..."}` covering
+the remaining ids. `404` for an unknown or already revoked device, `409`
+for a stale version. Answers with the keys object.
+
+### `POST /v1/e2ee/links`
+
+A new device asks to be linked: `{"device_id", "ecdh", "sign", "label"}`.
+`201` with `{"id": "<32 hex>", "expires_in": 600}`. The request is gone
+after 10 minutes. `409` before the account has a key (set one up with
+`PUT /v1/e2ee/identity` instead). At most 3 pending and 10 new requests per
+account per hour (`429`).
+
+### `GET /v1/e2ee/links`
+
+`{"links": [{"id", "device_id", "ecdh", "sign", "label", "created_at",
+"expires_at"}]}`: the caller's own pending (unanswered, unexpired) requests.
+
+### `POST /v1/e2ee/links/{id}/approve`
+
+Answer a pending request of the caller's account with `{"blob": "..."}`, a
+base64url string of at most 4096 characters (the account private key,
+encrypted on the approving device to the new device's ECDH key; the sidecar
+cannot read it). `204`; `404` for an unknown, expired, already answered, or
+another account's request.
+
+### `GET /v1/e2ee/links/{id}`
+
+`{"id", "device_id", "state": "pending" | "approved", "expires_in", "blob"?}`
+for the caller's own request; `404` once expired.
+
+### `GET /v1/e2ee/dms/{peer}`
+
+`{"peer", "enabled", "by", "msgid", "ts"}`: the latest
+`+dsc/e2e-state` line of the caller's DM with `peer`
+(`"enabled": false` and nulls when there is none). `400` for a channel.
+
 ## Change feed
 
 A long poll that says *which* shared data changed, so a signed-in client
@@ -2595,6 +2747,8 @@ On shutdown every waiting poll answers at once with `"changes": []`.
 | `scheduled` | the account | no | `POST /v1/scheduled`, `PATCH` / `DELETE /v1/scheduled/{id}`; the worker recorded a delivery as sent or failed |
 | `reminders` | the account | no | `POST /v1/reminders`, `PATCH` / `DELETE /v1/reminders/{id}`; the reminder worker fired one (`pending` → `due`) |
 | `previews` | who can see `conv` | yes | the [link preview](#link-previews) worker finished a message's previews; `DELETE /v1/messages/{msgid}/previews` |
+| `e2ee-keys` | everybody | no | `PUT /v1/e2ee/identity`, `POST /v1/e2ee/devices`, `POST /v1/e2ee/devices/{id}/revoke` (refetch the keys of open encrypted DMs) |
+| `e2ee-links` | the account | no | `POST /v1/e2ee/links`, `POST /v1/e2ee/links/{id}/approve` |
 
 - Only successful (2xx) writes publish. Sessions, files, and push
   subscriptions publish nothing (files reach clients as messages).

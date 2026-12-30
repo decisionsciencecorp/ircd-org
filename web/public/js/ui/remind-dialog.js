@@ -16,7 +16,7 @@ import { h } from './dom.js';
 const TITLES = { message: 'Remind me about this', new: 'New reminder', reschedule: 'Reschedule reminder' };
 const SUBMITS = { message: 'Remind me', new: 'Add reminder', reschedule: 'Save' };
 
-export function createRemindDialog({ dialog, form, title, about, textInput, presets, when, errorEl, submit, now = () => Date.now() }) {
+export function createRemindDialog({ dialog, form, title, about, hintEl = null, textInput, presets, when, errorEl, submit, now = () => Date.now() }) {
   let current = null; // {resolve, onSubmit, mode}
   let busy = false;
 
@@ -101,13 +101,17 @@ export function createRemindDialog({ dialog, form, title, about, textInput, pres
 
   return {
     /** Open the picker. Resolves true when saved, false when closed. */
-    open({ mode = 'new', about: aboutText = '', text = '', dueAt = null, onSubmit }) {
+    open({ mode = 'new', about: aboutText = '', hint = '', text = '', dueAt = null, onSubmit }) {
       if (current) finish(false);
       const m = TITLES[mode] ? mode : 'new';
       const t = now();
       title.textContent = TITLES[m];
       about.textContent = aboutText;
       about.hidden = !aboutText;
+      if (hintEl) {
+        hintEl.textContent = hint;
+        hintEl.hidden = !hint;
+      }
       textInput.value = String(text ?? '');
       textInput.placeholder = m === 'message' ? 'Add a note (optional)' : 'What to be reminded about';
       renderPresets(t);

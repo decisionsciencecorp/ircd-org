@@ -85,6 +85,7 @@ All modules live in `sidecar/src/`. Most feature modules own their schema (`migr
 | `emoji.rs` | Custom emoji |
 | `previews.rs` | Link preview queue, fetcher, cache, image serving, per-account setting |
 | `push.rs` | Web Push: subscriptions, the alert rule, encryption, VAPID, delivery |
+| `e2ee.rs` | End-to-end encrypted DMs: the public key directory (accounts, signed device lists, link requests), each DM's encryption state, and the `+dsc/e2e` checks ingest, search, previews, quotes, and push use. Holds no private key. |
 | `changes.rs` | Change feed hub, the route-layer hook, and the rule table |
 | `testutil.rs` | Test fixtures (test builds only) |
 

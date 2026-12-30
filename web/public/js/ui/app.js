@@ -7,6 +7,8 @@ import { bookmarkHost } from '../core/bookmarks.js';
 import { createClient } from '../core/client.js';
 import { isBrandName, normalizeConfig, pageTitle } from '../core/config.js';
 import { createCustomEmoji, createRecents, searchEmoji } from '../core/emoji.js';
+import { indexedDbKeyStore } from '../core/e2ee.js';
+import { createE2ee, TEXT as E2EE_TEXT } from '../core/e2ee-session.js';
 import { createFeatures, NOTICES } from '../core/features.js';
 import { formatTime } from '../core/format.js';
 import { chosenTarget } from '../core/forward.js';
@@ -68,6 +70,7 @@ import {
 } from '../core/state.js';
 import { createComposer } from './composer.js';
 import { $, clear, h, setText } from './dom.js';
+import { createE2eeUi } from './e2ee-ui.js';
 import { createEmojiPicker } from './emoji-picker.js';
 import { hydrateIcons, icon } from './icons.js';
 import { renderMessages } from './messages-view.js';
@@ -127,6 +130,14 @@ function safeSessionStorage() {
   }
 }
 
+/** A short name for this device ("Firefox on Linux"), shown in the device list. */
+function deviceLabel(ua) {
+  const s = String(ua || '');
+  const browser = /Edg\//.test(s) ? 'Edge' : /Firefox\//.test(s) ? 'Firefox' : /Chrome\//.test(s) ? 'Chrome' : /Safari\//.test(s) ? 'Safari' : 'Browser';
+  const os = /Android/.test(s) ? 'Android' : /iPhone|iPad/.test(s) ? 'iOS' : /Mac OS X/.test(s) ? 'macOS' : /Windows/.test(s) ? 'Windows' : /Linux/.test(s) ? 'Linux' : '';
+  return os ? `${browser} on ${os}` : browser;
+}
+
 async function loadConfig() {
   try {
     const res = await fetch('/config.json', { cache: 'no-store', credentials: 'same-origin' });
@@ -154,6 +165,28 @@ async function main() {
     : null;
   // Web Push needs the sidecar and a secure context; createPush checks the rest.
   const push = api && window.isSecureContext ? createPush({ api }) : null;
+  // End-to-end encrypted DMs: WebCrypto keys kept in IndexedDB on this
+  // device. Off (every control hidden) when the sidecar answers 404.
+  const e2ee =
+    api && window.isSecureContext && globalThis.crypto?.subtle && globalThis.indexedDB
+      ? createE2ee({
+          api,
+          store: indexedDbKeyStore(),
+          subtle: globalThis.crypto.subtle,
+          label: deviceLabel(navigator.userAgent || ''),
+          onChange: () => {
+            e2eeUi?.refresh();
+            schedule();
+          },
+          logger: (...a) => console.debug('[e2ee]', ...a),
+        })
+      : null;
+  let e2eeUi = null;
+  if (e2ee) {
+    // Encrypted DM text in every sidecar answer is decrypted once, here.
+    api.setResponseHook((data) => e2ee.decryptTree(data));
+    client.setE2ee(e2ee);
+  }
   const features = createFeatures({
     client,
     api,
@@ -166,6 +199,7 @@ async function main() {
     Notification: typeof window.Notification === 'function' ? window.Notification : null,
     isHidden: () => document.hidden,
     focusWindow: () => window.focus(),
+    e2ee,
     onNotificationOpen: (target, opened) => {
       if (opened) {
         ui.tab = 'messages';
@@ -177,6 +211,8 @@ async function main() {
   });
   const { state } = client;
   const side = () => state.side;
+  if (e2ee) e2eeUi = createE2eeUi({ e2ee, client, $, confirmDialog, onChange: () => schedule() });
+  const e2eeOn = () => Boolean(e2ee && e2ee.available());
   // Scheduled send (sidecar /v1/scheduled; the sidecar posts due rows itself).
   const scheduled = api ? createScheduled({ api, onChange: () => schedule() }) : null;
   // Reminders (sidecar /v1/reminders; the sidecar fires them, this lists
@@ -214,6 +250,13 @@ async function main() {
   const scheduledRefresh = createRerunner(() => (scheduled && scheduled.loaded ? scheduled.refresh() : null));
   const remindersRefresh = createRerunner(() => (reminders && reminders.loaded ? reminders.refresh() : null));
   features.onChanges((groups) => {
+    // Someone's keys changed (a new device, a reset): check again.
+    if (e2ee && groups.has('e2ee-keys')) {
+      e2ee.refreshOwn().catch(() => {});
+      const peer = e2eeUi && activeConversation(state);
+      if (peer && peer.type === 'dm') e2ee.peer(peer.name, { force: true }).catch(() => {});
+    }
+    if (e2ee && groups.has('e2ee-links')) e2ee.refreshLinks().catch(() => {});
     if (groups.has('emoji')) emojiRefresh.run();
     if (groups.has('scheduled')) scheduledRefresh.run();
     if (groups.has('reminders')) remindersRefresh.run();
@@ -572,6 +615,14 @@ async function main() {
     notifySettings.open({ quiet });
   }
   $('user-menu-notifications').addEventListener('click', () => openNotifySettings());
+  $('user-menu-e2ee').addEventListener('click', () => {
+    userMenu.hidden = true;
+    e2eeUi?.openDevices();
+  });
+  $('e2ee-button').addEventListener('click', () => {
+    const conv = activeConversation(state);
+    if (e2eeUi && conv && conv.type === 'dm') e2eeUi.openDm(conv.name);
+  });
   $('dnd-resume').addEventListener('click', () => {
     $('user-menu').hidden = true;
     features.resumeNotifications();
@@ -627,8 +678,14 @@ async function main() {
     else client.setAway($('away-message').value || 'Away');
     userMenu.hidden = true;
   });
-  $('sign-out').addEventListener('click', () => {
+  $('sign-out').addEventListener('click', async () => {
     userMenu.hidden = true;
+    if (e2eeUi) {
+      // Keys stay on this device unless the person removes them.
+      const choice = await e2eeUi.askSignOut();
+      if (choice === 'cancel') return;
+      if (choice === 'remove') await e2ee.forget().catch(() => {});
+    }
     stopEdit();
     closePopover();
     ui.view = 'conversation';
@@ -970,6 +1027,11 @@ async function main() {
   /** Schedule for later from a composer. Resolves true once queued (the composer then clears). */
   function scheduleFrom(conv, text, replyTo = null, { broadcast = false, onScheduled = null } = {}) {
     if (!conv || !scheduleOn() || !features.moderation.allowed(conv)) return false;
+    if (conv.type === 'dm' && client.e2eeMode(conv.name) !== 'plain') {
+      // Scheduled messages are sent by the sidecar, which cannot encrypt.
+      client.toast(E2EE_TEXT.noSchedule, 'error');
+      return false;
+    }
     const label = convLabel(conv);
     const wide = Boolean(replyTo && broadcast);
     return scheduleDialog.open({
@@ -991,6 +1053,7 @@ async function main() {
     form: $('remind-form'),
     title: $('remind-title'),
     about: $('remind-about'),
+    hintEl: $('remind-hint'),
     textInput: $('remind-text'),
     presets: $('remind-presets'),
     when: $('remind-when'),
@@ -1005,6 +1068,7 @@ async function main() {
     return remindDialog.open({
       mode: 'message',
       about: `${preview} · ${features.title(conv)}`,
+      hint: msg.e2e === 'ok' || msg.e2e === 'fail' ? 'The reminder note is not encrypted.' : '',
       onSubmit: async ({ at, text }) => {
         const r = await reminders.add({ msgid: msg.msgid, text, at });
         if (r.ok) client.toast(`I'll remind you ${describeSendAt(at, Date.now()).replace(/^./, (c) => c.toLowerCase())}.`, 'info');
@@ -3124,6 +3188,8 @@ async function main() {
     setText($('conversation-title'), conv ? (conv.type === 'dm' && !group ? personName(features.title(conv)) : features.title(conv)) : '');
     $('conversation-title').title = info ? info.people.join(', ') : conv && conv.type === 'dm' && personName(conv.name) !== conv.name ? `@${conv.name}` : '';
     $('lock-icon').hidden = !(isChan && !group && conv.modes.has('i'));
+    if (e2eeUi) e2eeUi.renderHeader(conv);
+    else $('e2ee-button').hidden = true;
     const topicEl = $('conversation-topic');
     const editable = isChan && !group && canEditTopic(state, conv);
     let topicText = '';
@@ -3335,10 +3401,14 @@ async function main() {
     $('archived-unarchive').hidden = !(archived && features.moderation.canModerate(conv) && features.moderation.canArchive());
     if (archived) $('composer-error').hidden = true;
     $('uploads').hidden = !showList;
-    $('composer-attach').hidden = !features.enabled;
+    // An encrypted DM: no files and no scheduled send (both would be plain).
+    const sealed = Boolean(conv && conv.type === 'dm' && client.e2eeMode(conv.name) !== 'plain');
+    $('composer-attach').hidden = !features.enabled || sealed;
     composer.setEnabled(Boolean(conv) && client.isReady());
-    composer.setScheduleAvailable(Boolean(conv) && scheduleOn());
-    composer.setPlaceholder(conv ? `Message ${features.title(conv)}` : 'Message');
+    composer.setScheduleAvailable(Boolean(conv) && scheduleOn() && !sealed);
+    composer.setPlaceholder((e2eeUi && e2eeUi.placeholder(conv)) || (conv ? `Message ${features.title(conv)}` : 'Message'));
+    if (e2eeUi) e2eeUi.renderBanner(conv, showList);
+    else $('e2ee-banner').hidden = true;
     $('context-bar').hidden = !(showList && conv.contextView);
     renderPausedNote(conv, showList);
     renderUploads(conv);
@@ -3361,7 +3431,7 @@ async function main() {
       conv.key, conv.log.rev, state.self.nick, conv.log.loadingOlder, canOlder, hl?.seq, editingId,
       JSON.stringify(conv.divider), side().blobRev, features.threadsOn(), ctx?.anchor, ui.toolsFor, side().status,
       client.isReady(), features.title(conv), customEmoji?.rev, groupsSig(), state.self.account, archived,
-      features.moderation.canModerate(conv), side().profilesRev, side().previewsRev,
+      features.moderation.canModerate(conv), side().profilesRev, side().previewsRev, e2ee ? e2ee.state.rev : 0,
     ].join('|');
     if (sig === ui.renderedSig) return;
     const same = ui.renderedKey === conv.key;
@@ -3379,6 +3449,7 @@ async function main() {
       selfNick: state.self.nick,
       selfAccount: state.self.account,
       isChannel: conv.type === 'channel',
+      e2eDm: Boolean(e2ee && conv.type === 'dm' && e2ee.dmOn(conv.name)),
       groups: features.groupIndex(),
       keywords: features.keywords(),
       now: Date.now(),
@@ -3488,6 +3559,7 @@ async function main() {
       selfNick: state.self.nick,
       selfAccount: state.self.account,
       isChannel: conv.type === 'channel',
+      e2eDm: Boolean(e2ee && conv.type === 'dm' && e2ee.dmOn(conv.name)),
       groups: features.groupIndex(),
       keywords: features.keywords(),
       now: Date.now(),
@@ -3638,6 +3710,7 @@ async function main() {
         terms: highlightTerms(s.query),
         onJump: (r) => jump(r.conv, r.message.msgid),
         onMore: () => features.search(null, { more: true }),
+        note: e2eeOn() ? E2EE_TEXT.searchNote : null,
       });
     }
   }
@@ -3902,7 +3975,7 @@ async function main() {
       if (remindDialog.isOpen()) $('remind-dialog').close();
       ui.reminderNotices = [];
       // Moderation dialogs belong to the signed-in account.
-      for (const id of ['settings-dialog', 'moderate-dialog', 'bans-dialog', 'profile-dialog', 'status-dialog', 'notify-settings-dialog']) if ($(id).open) $(id).close();
+      for (const id of ['settings-dialog', 'moderate-dialog', 'bans-dialog', 'profile-dialog', 'status-dialog', 'notify-settings-dialog', 'e2ee-dialog']) if ($(id).open) $(id).close();
       // Profiles and avatar blob URLs belong to the signed-in session.
       if (profiles.loaded || profiles.avatarCount) profiles.reset();
       // The next sign-in starts with no switcher history.
@@ -3939,9 +4012,11 @@ async function main() {
       setView(v);
     }
     const conv = activeConversation(state);
+    $('user-menu-e2ee').hidden = !e2eeOn();
     if (state.activeKey !== lastActiveKey) {
       // Switching conversations ends an edit and any open toolbar.
       lastActiveKey = state.activeKey;
+      if (e2eeUi) e2eeUi.opened(conv);
       visits.visit(state.activeKey);
       ui.toolsFor = null;
       mainTyping.stop();

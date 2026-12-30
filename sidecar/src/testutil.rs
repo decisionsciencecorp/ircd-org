@@ -61,6 +61,17 @@ impl Fx {
         Self::build(ACCOUNTS, None, false, Default::default())
     }
 
+    /// Like [`Fx::new`], with `[e2ee]` on and `max_devices`.
+    pub fn with_e2ee(max_devices: u32) -> Self {
+        Self::build_with(
+            ACCOUNTS,
+            None,
+            false,
+            Default::default(),
+            Some(Arc::new(crate::e2ee::Directory::new(max_devices))),
+        )
+    }
+
     /// Like [`Fx::new`], with Web Push configured.
     pub fn with_push(push: Arc<crate::push::Push>) -> Self {
         Self::build(ACCOUNTS, Some(push), false, Default::default())
@@ -94,6 +105,16 @@ impl Fx {
         scheduled: bool,
         groups: crate::groups::Settings,
     ) -> Self {
+        Self::build_with(accounts, push, scheduled, groups, None)
+    }
+
+    fn build_with(
+        accounts: &str,
+        push: Option<Arc<crate::push::Push>>,
+        scheduled: bool,
+        groups: crate::groups::Settings,
+        e2ee: Option<Arc<crate::e2ee::Directory>>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let conn = store::open(&dir.path().join("db").join("h.sqlite3")).unwrap();
         let files_dir = dir.path().join("db").join("files");
@@ -118,6 +139,7 @@ impl Fx {
             groups,
             changes: Arc::new(crate::changes::Hub::new()),
             link_previews: true,
+            e2ee,
         });
         Self {
             _dir: dir,

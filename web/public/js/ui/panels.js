@@ -491,7 +491,7 @@ export function highlighted(text, terms) {
   return span;
 }
 
-export function renderSearch(container, search, { now, terms, onJump, onMore, title = convDisplay }) {
+export function renderSearch(container, search, { now, terms, onJump, onMore, title = convDisplay, note = null }) {
   const ul = h('ul', { class: 'view-list', dataset: { testid: 'search-results' } });
   for (const r of search.results) {
     const m = r.message || {};
@@ -532,7 +532,9 @@ export function renderSearch(container, search, { now, terms, onJump, onMore, ti
   else if (search.query) {
     head = h('p', { class: 'list-status muted', dataset: { testid: 'search-count' } }, `${search.results.length}${search.hasMore ? '+' : ''} result${search.results.length === 1 ? '' : 's'} for “${search.query}”`);
   }
-  container.replaceChildren(head || '', ul, moreButton({ hasMore: search.hasMore, loading: search.loading }, 'search-more', onMore) || '');
+  // `note`: a standing remark, e.g. that encrypted messages are not searched.
+  const noteEl = note && search.query ? h('p', { class: 'list-status muted search-note', dataset: { testid: 'search-note' } }, note) : null;
+  container.replaceChildren(head || '', noteEl || '', ul, moreButton({ hasMore: search.hasMore, loading: search.loading }, 'search-more', onMore) || '');
 }
 
 export function renderFiles(container, list, { now, selfAccount, onDownload, onDelete }) {

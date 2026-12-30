@@ -176,6 +176,7 @@ export function createFeatures({
   onNotificationOpen = null,
   appPush = globalThis.chatAppPush || null,
   clientId = newClientId(),
+  e2ee = null, // core/e2ee-session.js: encrypted DMs, when the sidecar has [e2ee]
 }) {
   const state = client.state;
   const config = client.config;
@@ -632,6 +633,9 @@ export function createFeatures({
       // Ticket mode: the password is gone from the API client; drop it from
       // the IRC client too and reconnect with fresh tickets instead.
       if (api.ticketMode) client.useTickets(() => api.ircTicket());
+      // Encryption keys first: messages loaded below are decrypted as they arrive.
+      if (e2ee) await e2ee.start(api.account || state.self.account);
+      if (gen !== session) return;
       // Change feed: the cursor comes first, so a change made while the
       // lists below load is still reported.
       if (changeFeed && !changeFeed.running && (await changeFeed.prime()) && gen === session) {
@@ -1293,6 +1297,12 @@ export function createFeatures({
     const text = e.text;
     // Too long for the sidecar: kept in this browser only.
     if (text && byteLength(text) > MAX_DRAFT_BYTES) return false;
+    // A draft for a DM with encryption on stays on this device; a copy the
+    // sidecar held from before is removed.
+    if (e2ee && typeof e.conv === 'string' && e.conv.startsWith('@') && e2ee.dmOn(e.conv.slice(1))) {
+      api.deleteDraft(e.conv, e.replyTo).catch(() => {});
+      return false;
+    }
     const gen = session;
     const acct = drafts.account;
     try {
@@ -2117,6 +2127,9 @@ export function createFeatures({
       const pushed = Boolean(push && state.side.push === 'on');
       stop();
       hasCreds = false;
+      // Encryption keys stay in this browser unless the person chose to
+      // remove them (app.js asks, then calls e2ee.forget()).
+      if (e2ee) e2ee.stop();
       // Drafts the sidecar holds leave this browser; unsent ones wait for the next sign-in.
       drafts.forgetSynced();
       mutate((s) => {
@@ -2490,7 +2503,9 @@ export function createFeatures({
         const key = casefold(name);
         if (key !== me && !state.conversations.has(key)) convs.push({ type: 'dm', name });
       }
-      return forwardTargets(convs, { query, title: (c) => features.title(c) });
+      // A DM with encryption on takes no forwards yet (the copy would be plain).
+      const open = convs.filter((c) => !(c.type === 'dm' && client.e2eeMode && client.e2eeMode(c.name) !== 'plain'));
+      return forwardTargets(open, { query, title: (c) => features.title(c) });
     },
 
     /**
@@ -3149,6 +3164,11 @@ export function createFeatures({
     async uploadFiles(convName, files) {
       const conv = getConversation(state, convName);
       if (!conv || !moderation.allowed(conv) || !needApi()) return [];
+      if (client.e2eeMode && client.e2eeMode(conv.name) !== 'plain') {
+        // Files are not encrypted yet: never upload one into an encrypted DM.
+        client.apply({ type: 'toast', text: 'Files cannot be sent encrypted yet.' });
+        return [];
+      }
       const out = [];
       for (const f of files || []) out.push(await uploadOne(conv, f));
       return out;

@@ -106,6 +106,8 @@ export function fromApiMessage(m, { detached = false } = {}) {
     quoted: m.deleted ? null : normalizeQuoted(m.quoted),
     previews: m.deleted ? [] : normalizePreviews(m.previews),
     detached,
+    e2e: m.e2e === 'ok' || m.e2e === 'fail' ? m.e2e : null,
+    e2eReason: m.e2e === 'fail' ? m.e2e_reason || 'damaged' : null,
   };
 }
 
@@ -142,6 +144,11 @@ export function applyInfo(msg, info, { fullText = false } = {}) {
   // Link previews: only an entry that carries them (partial updates such as
   // pin marks or quotes leave them alone).
   if (Array.isArray(info.previews)) msg.previews = normalizePreviews(info.previews);
+  // Encryption state: set by core/e2ee-session.js when it decrypted `text`.
+  if (info.e2e === 'ok' || info.e2e === 'fail') {
+    msg.e2e = info.e2e;
+    msg.e2eReason = info.e2e === 'fail' ? info.e2e_reason || 'damaged' : null;
+  }
   if (msg.deleted) {
     msg.text = '';
     msg.reactions = [];
@@ -221,9 +228,16 @@ export function isAuthor(msg, { account = null, nick = null } = {}) {
 }
 
 /** Apply an edit from `sender`. Returns the target, or null when ignored. */
-export function applyEdit(log, msgid, text, sender) {
+export function applyEdit(log, msgid, text, sender, { e2e = undefined } = {}) {
   const m = log.byMsgid.get(msgid);
   if (!m || m.deleted || !isAuthor(m, sender)) return null;
+  // An edit keeps the message's encryption state: an encrypted message is
+  // only replaced by an encrypted edit, a plain one by a plain edit.
+  if (e2e !== undefined && Boolean(e2e) !== Boolean(m.e2e)) return null;
+  if (e2e === 'fail') {
+    m.e2e = 'fail';
+    m.e2eReason = 'damaged';
+  }
   m.text = m.kind === 'action' ? lineText(text).text : String(text);
   m.edited = true;
   // The links may have changed: the sidecar fetches again and says so.

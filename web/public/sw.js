@@ -43,6 +43,8 @@ const SHELL = [
   '/js/core/client.js',
   '/js/core/config.js',
   '/js/core/drafts.js',
+  '/js/core/e2ee-session.js',
+  '/js/core/e2ee.js',
   '/js/core/emoji.js',
   '/js/core/features.js',
   '/js/core/files.js',
@@ -78,6 +80,7 @@ const SHELL = [
   '/js/ui/app.js',
   '/js/ui/composer.js',
   '/js/ui/dom.js',
+  '/js/ui/e2ee-ui.js',
   '/js/ui/emoji-picker.js',
   '/js/ui/icons.js',
   '/js/ui/messages-view.js',
@@ -186,7 +189,9 @@ function notificationFor(payload) {
   const title = dm || !conv || conv.startsWith('@') ? from : `${from} in ${where}`;
   // Message text is only there when the operator turned previews on.
   const fallback = KIND_TEXT[d.kind] || KIND_TEXT.mention;
-  const body = typeof d.body === 'string' && d.body ? d.body : fallback;
+  // An encrypted DM never has text here (the sidecar cannot read it); a
+  // body on one is ignored.
+  const body = d.encrypted !== true && typeof d.body === 'string' && d.body ? d.body : fallback;
   const root = typeof d.root === 'string' && MSGID_RE.test(d.root) ? d.root : '';
   return {
     title,

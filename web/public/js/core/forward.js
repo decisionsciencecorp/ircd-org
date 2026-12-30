@@ -43,6 +43,9 @@ export function canForwardMessage(msg) {
       !msg.deleted &&
       !msg.pending &&
       !msg.failed &&
+      // Encrypted messages are never forwarded: the copy would be readable
+      // by the server (and the source is unavailable as a quote anyway).
+      !msg.e2e &&
       (msg.kind === 'privmsg' || msg.kind === 'action' || msg.kind === 'notice'),
   );
 }

@@ -75,7 +75,16 @@ export function makeMessage(fields) {
     // Link previews (core/previews.js view entries); the sidecar adds them later.
     previews: quotes && Array.isArray(fields.previews) ? fields.previews : [],
     detached: Boolean(fields.detached),
+    // End-to-end encryption: 'ok' (decrypted here), 'fail' (cannot be read
+    // here, `e2eReason` says why), or null (a plain message).
+    e2e: e2eOf(fields.e2e),
+    e2eReason: e2eOf(fields.e2e) === 'fail' ? String(fields.e2eReason || 'damaged') : null,
   };
+}
+
+/** A message's encryption state: 'ok', 'fail', or null. */
+export function e2eOf(v) {
+  return v === 'ok' || v === 'fail' ? v : null;
 }
 
 export function createLog() {
@@ -192,8 +201,9 @@ export function addPending(log, { author, account = null, text, time }) {
  * Reconcile an echo-message copy of our own line with the oldest pending
  * message with the same text (FIFO). Returns the reconciled message or null.
  */
-export function reconcileEcho(log, { text, msgid = null, time = null, tags = {}, account = null, fileId = null }) {
-  const target = log.items.find((m) => m.pending && m.text === text);
+export function reconcileEcho(log, { text, msgid = null, time = null, tags = {}, account = null, fileId = null, e2e = undefined }) {
+  // An encrypted echo only settles an encrypted local copy (and plain, plain).
+  const target = log.items.find((m) => m.pending && m.text === text && (e2e === undefined || Boolean(m.e2e) === Boolean(e2eOf(e2e))));
   if (!target) return null;
   if (msgid && log.byMsgid.has(msgid)) {
     // A copy already arrived (e.g. via history); drop the pending duplicate.

@@ -10,10 +10,17 @@
 // With IRC session tickets (useTickets, or signIn with `refresh`) the SASL
 // secret is a short-lived ticket: it is dropped once sent, and every
 // reconnect asks `refresh()` for a fresh one, so no password is kept.
+//
+// End-to-end encrypted DMs (core/e2ee-session.js, injected as `e2ee`): a
+// send to a DM with encryption on is sealed before it is queued, or refused
+// with the reason (never sent plain). Incoming envelopes are decrypted in
+// order: later lines wait while one is opened.
 
 import { applyAck, chooseCaps, createCapLsCollector, saslSupportsPlain, WANTED_CAPS } from './caps.js';
 import { credentialsAllowed, normalizeConfig, resolveIrcUrl } from './config.js';
 import { createHistoryQueue, HISTORY_PAGE } from './history.js';
+import { E2E_TAG, isEnvelopeText, STATE_TAG } from './e2ee.js';
+import { TEXT as E2EE_TEXT } from './e2ee-session.js';
 import {
   byteLength,
   casefold,
@@ -119,6 +126,7 @@ export function createClient({
   random = Math.random,
   pacing = {},
   logger = null,
+  e2ee: e2eeIn = null,
 }) {
   const config = normalizeConfig(rawConfig);
   const state = createState();
@@ -155,6 +163,12 @@ export function createClient({
   let whoSeen = []; // nicks listed by the WHO reply in progress
   const pendingPrivate = new Set();
   const opAction = new Map(); // channel key -> 'topic' | 'mode' | 'invite' | 'kick' | 'op' | 'ban' | 'archive'
+  let e2ee = e2eeIn; // core/e2ee-session.js controller, or null
+  // Incoming lines wait here, in order, while an encrypted one is opened.
+  let inQueue = [];
+  let inBusy = false;
+  let inEpoch = 0;
+  let sealChain = Promise.resolve(); // encrypted sends leave in composer order
 
   // Recent DM sends per nick, in wire order, so a 401 answering a typing
   // TAGMSG is not reported as a failed message.
@@ -273,6 +287,9 @@ export function createClient({
     history.reset();
     multiline.reset();
     lastBatch = null;
+    inEpoch += 1;
+    inQueue = [];
+    inBusy = false;
     if (s) {
       s.onopen = s.onmessage = s.onclose = s.onerror = null;
       try {
@@ -330,7 +347,7 @@ export function createClient({
       for (const line of splitFrame(ev.data)) {
         if (socket !== s) break; // dropped while handling an earlier line
         try {
-          handleLine(line);
+          feedLine(line);
         } catch (e) {
           log('line handler error', e, line);
         }
@@ -571,6 +588,8 @@ export function createClient({
       kind,
       replyTo: priv ? replyTag(msg.tags) : null,
       fileId: priv ? msg.tags[TAGS.file] || null : null,
+      e2e: msg.e2e ? (msg.e2e.ok ? 'ok' : 'fail') : null,
+      e2eReason: msg.e2e && !msg.e2e.ok ? msg.e2e.reason : null,
     };
   }
 
@@ -604,9 +623,20 @@ export function createClient({
     const channel = isChannelName(target);
     const convName = channel || self ? target : msg.nick;
     if (self && !channel && msg.command === 'PRIVMSG') settleDmSend(target, false);
+    const stateTag = msg.command === 'PRIVMSG' && !channel && !msg.e2e ? msg.tags[STATE_TAG] : undefined;
+    if (e2ee && (stateTag === 'on' || stateTag === 'off')) {
+      // A person turned encryption on or off for this DM. The line itself
+      // is shown as it is (plain words).
+      Promise.resolve(e2ee.noteDmState(convName, stateTag === 'on', { by: msg.tags.account || msg.nick, ts: msg.tags.time || null }))
+        .catch((e) => log('e2ee state', e))
+        .then(() => emit({ type: 'e2eeState', target: convName }));
+    }
     const editOf = msg.command === 'PRIVMSG' ? msg.tags[TAGS.edit] : null;
     if (editOf) {
       // An edit replaces the target's text; it is never a message of its own.
+      // An encrypted edit must name the message it replaces inside the
+      // encryption (its root id); anything else is dropped.
+      if (msg.e2e && msg.e2e.ok && !(e2ee && e2ee.innerOf(editOf) && e2ee.innerOf(editOf) === msg.e2e.payload?.e)) return;
       const action = {
         type: 'edit',
         target: convName,
@@ -614,6 +644,7 @@ export function createClient({
         text: msg.params[1] ?? '',
         account: msg.tags.account || null,
         nick: msg.nick,
+        e2e: msg.e2e ? (msg.e2e.ok ? 'ok' : 'fail') : null,
       };
       dispatch(action);
       return;
@@ -812,9 +843,89 @@ export function createClient({
     dispatch({ type: 'toast', text: `${from} is now called ${to}.`, level: 'info' });
   }
 
-  function handleLine(raw) {
-    let msg = parseLine(raw);
+  /** Whether `msg` carries an encrypted DM that must be opened first. */
+  function needsOpen(msg) {
+    if (!e2ee || (msg.command !== 'PRIVMSG' && msg.command !== 'NOTICE')) return false;
+    const target = msg.params[0] || '';
+    if (!target || isChannelName(target)) return false;
+    return msg.tags[E2E_TAG] !== undefined || isEnvelopeText(msg.params[1]);
+  }
+
+  /**
+   * Open an encrypted line in place: its text becomes the plain text ('' when
+   * it cannot be read) and `msg.e2e` holds {ok, reason, payload}.
+   */
+  async function openLine(msg) {
+    const text = msg.params[1] ?? '';
+    const sender = msg.tags.account || msg.nick || '';
+    const recipient = msg.params[0] || '';
+    let r;
+    if (!isEnvelopeText(text)) {
+      // Tagged encrypted but not an envelope: never shown as if it were.
+      r = { ok: false, reason: 'damaged' };
+    } else {
+      try {
+        r = await e2ee.openFor({ text, sender, recipient, msgid: msg.tags[TAGS.edit] ? null : msg.tags.msgid || null });
+      } catch (e) {
+        log('e2ee open', e);
+        r = { ok: false, reason: 'damaged' };
+      }
+    }
+    msg.e2e = r.ok ? { ok: true, payload: r.payload } : { ok: false, reason: r.reason || 'damaged' };
+    msg.params[1] = r.ok ? r.text : '';
+  }
+
+  /** Take a raw line in order; encrypted ones are opened before anything after them. */
+  function feedLine(raw) {
+    if (inBusy || inQueue.length) {
+      inQueue.push(raw);
+      return;
+    }
+    processLine(raw);
+  }
+
+  function processLine(raw) {
+    const msg = parseLine(raw);
     if (!msg) return;
+    if (!needsOpen(msg)) {
+      handleMsg(msg);
+      return;
+    }
+    inBusy = true;
+    const epoch = inEpoch;
+    openLine(msg).then(
+      () => {
+        if (epoch !== inEpoch) return;
+        inBusy = false;
+        try {
+          handleMsg(msg);
+        } catch (e) {
+          log('line handler error', e);
+        }
+        drainLines();
+      },
+      (e) => {
+        log('e2ee open failed', e);
+        if (epoch !== inEpoch) return;
+        inBusy = false;
+        drainLines();
+      },
+    );
+  }
+
+  function drainLines() {
+    while (!inBusy && inQueue.length) {
+      const raw = inQueue.shift();
+      try {
+        processLine(raw);
+      } catch (e) {
+        log('line handler error', e, raw);
+      }
+    }
+  }
+
+  function handleMsg(parsed) {
+    let msg = parsed;
     // A draft/multiline batch (live, or nested in CHATHISTORY) becomes one
     // PRIVMSG/NOTICE once it closes; its lines are never messages of their own.
     const ml = multiline.feed(msg);
@@ -1183,6 +1294,85 @@ export function createClient({
     return { account: state.self.account, nick: state.self.nick };
   }
 
+  // ------------------------------------------------------------ encrypted DMs
+
+  /** 'plain' | 'encrypt' | {blocked: words}: how a new message to `target` goes. */
+  function e2eeMode(target) {
+    if (!e2ee || !target || isChannelName(target) || isGroupDmName(target)) return 'plain';
+    return e2ee.modeFor(target);
+  }
+
+  /** A local copy that never left: mark it failed, with the reason. */
+  function failLocal(target, id, reason) {
+    dispatch({
+      type: 'mutate',
+      fn: (st) => {
+        const conv = getConversation(st, target);
+        const m = conv && conv.log.items.find((x) => x.id === id);
+        if (m && !m.msgid) {
+          m.pending = false;
+          m.failed = true;
+          conv.log.rev++;
+        }
+      },
+    });
+    if (reason) dispatch({ type: 'toast', text: reason });
+  }
+
+  /**
+   * Seal `body` for the DM with `target` and queue one tagged PRIVMSG. Sends
+   * leave in the order they were made; a failure marks `localId` failed and
+   * says why. Nothing is ever sent plain instead.
+   */
+  function queueSealed(target, body, tags, { localId = null, replaces = null, onFail = null } = {}) {
+    const epochAt = inEpoch;
+    sealChain = sealChain
+      .then(async () => {
+        const sealed = await e2ee.sealFor(target, body, { replaces });
+        if (!ready() || epochAt !== inEpoch) throw new Error(MESSAGES.notConnected);
+        sendLine(serializeLine('PRIVMSG', [target, sealed.text], { [E2E_TAG]: '1', ...(tags || {}) }, { trailing: true }));
+      })
+      .catch((e) => {
+        log('encrypted send failed', e);
+        const why = (e && e.message) || E2EE_TEXT.tryLater;
+        if (localId) failLocal(target, localId, why);
+        else dispatch({ type: 'toast', text: why });
+        if (onFail) onFail(e);
+      });
+    return sealChain;
+  }
+
+  function blockedText(mode) {
+    return mode && typeof mode === 'object' ? mode.blocked : null;
+  }
+
+  /** Send composer text (or a /me action) encrypted. Returns 1 when queued, else 0. */
+  function sendEncrypted(target, text, { replyTo = null, broadcast = false, action = false } = {}) {
+    const mode = e2eeMode(target);
+    if (blockedText(mode)) {
+      dispatch({ type: 'toast', text: blockedText(mode) });
+      return 0;
+    }
+    if (!requireReady() || !requireTags()) return 0;
+    // One envelope holds the whole text, line breaks included.
+    const value = action ? composerLines(text).join(' ').trim() : normalizeMultiline(text);
+    if (!value) return 0;
+    const body = action ? `\u0001ACTION ${value}\u0001` : value;
+    if (!e2ee.checkLength(body)) {
+      dispatch({ type: 'toast', text: E2EE_TEXT.tooLong });
+      return 0;
+    }
+    const wide = Boolean(replyTo && broadcast);
+    localSeq += 1;
+    const id = `local-${localSeq}`;
+    const local = { type: 'localEcho', id, target, text: value, time: now(), pending: hasCap('echo-message'), replyTo, broadcast: wide, e2e: 'ok' };
+    reduce(state, local);
+    if (action && local.result && local.result.msg) local.result.msg.kind = 'action';
+    emit();
+    queueSealed(target, body, replyTagsFor(replyTo, wide), { localId: id });
+    return 1;
+  }
+
   const api = {
     state,
     config,
@@ -1300,6 +1490,7 @@ export function createClient({
      */
     sendMessage(target, text, { replyTo = null, broadcast = false } = {}) {
       if (!target) return 0;
+      if (e2eeMode(target) !== 'plain') return sendEncrypted(target, text, { replyTo, broadcast });
       if (!requireReady()) return 0;
       if (replyTo && !requireTags()) return 0;
       const out = outgoing(target, text, (single) => outgoingMessages(text, single));
@@ -1333,6 +1524,7 @@ export function createClient({
      */
     sendAction(target, text, { replyTo = null, broadcast = false } = {}) {
       if (!target) return 0;
+      if (e2eeMode(target) !== 'plain') return sendEncrypted(target, text, { replyTo, broadcast, action: true });
       const body = composerLines(text).join(' ').trim();
       if (!body) return 0;
       if (!requireReady()) return 0;
@@ -1414,6 +1606,10 @@ export function createClient({
     /** Post an uploaded file: a PRIVMSG whose text is `url`, tagged with the file id. */
     sendFile(target, file, url, { replyTo = null, broadcast = false } = {}) {
       if (!target || !file || !file.id) return false;
+      if (e2eeMode(target) !== 'plain') {
+        dispatch({ type: 'toast', text: E2EE_TEXT.noFiles });
+        return false;
+      }
       if (!requireReady() || !requireTags()) return false;
       const wide = Boolean(replyTo && broadcast);
       const tags = { [TAGS.file]: file.id, ...replyTagsFor(replyTo, wide) };
@@ -1443,6 +1639,10 @@ export function createClient({
      */
     sendForward(target, quoteId, note = '') {
       if (!target || !isQuoteId(quoteId)) return false;
+      if (e2eeMode(target) !== 'plain') {
+        dispatch({ type: 'toast', text: E2EE_TEXT.noForwardInto });
+        return false;
+      }
       if (!requireReady() || !requireTags()) return false;
       const text = normalizeMultiline(note) ? String(note) : FORWARD_PLACEHOLDER;
       const out = outgoing(target, text, (single) => [splitByBytes(forwardBody(note), single)[0]]);
@@ -1477,6 +1677,14 @@ export function createClient({
      */
     editMessage(target, msgid, text) {
       if (!target || !msgid) return false;
+      const conv = getConversation(state, target);
+      const old = conv && conv.log.byMsgid.get(msgid);
+      if (old && old.e2e) return api.editEncrypted(target, msgid, text);
+      if (e2eeMode(target) !== 'plain') {
+        // Encryption is on: a plain edit would let the server read the new text.
+        dispatch({ type: 'toast', text: E2EE_TEXT.plainEdit });
+        return false;
+      }
       const out = outgoing(target, text, (single) => {
         const lines = composerLines(text);
         return lines.length ? [splitByBytes(lines.join(' '), single)[0]] : [];
@@ -1488,7 +1696,7 @@ export function createClient({
         return false;
       }
       const body = out.plan ? out.plan.text : out.parts[0];
-      const action = { type: 'edit', target, msgid, text: body, ...selfSender() };
+      const action = { type: 'edit', target, msgid, text: body, ...selfSender(), e2e: null };
       dispatch(action);
       if (!action.result) return false;
       if (out.plan) sendBatch(target, out.plan, { [TAGS.edit]: msgid }, 'edit');
@@ -1497,11 +1705,80 @@ export function createClient({
     },
 
     /**
+     * Edit an encrypted message: the new text is sealed with the original's
+     * root id inside, so only a real edit of that message is accepted.
+     */
+    editEncrypted(target, msgid, text) {
+      const conv = getConversation(state, target);
+      const old = conv && conv.log.byMsgid.get(msgid);
+      if (!old || old.e2e !== 'ok' || !e2ee) return false;
+      const root = e2ee.innerOf(msgid);
+      if (!root) {
+        dispatch({ type: 'toast', text: E2EE_TEXT.tryLater });
+        return false;
+      }
+      const value = old.kind === 'action' ? composerLines(text).join(' ').trim() : normalizeMultiline(text);
+      if (!value) return false;
+      if (!requireReady() || !requireTags()) return false;
+      const body = old.kind === 'action' ? `\u0001ACTION ${value}\u0001` : value;
+      if (!e2ee.checkLength(body, { replaces: root })) {
+        dispatch({ type: 'toast', text: E2EE_TEXT.tooLong });
+        return false;
+      }
+      const before = old.text;
+      const action = { type: 'edit', target, msgid, text: body, ...selfSender(), e2e: 'ok' };
+      dispatch(action);
+      if (!action.result) return false;
+      queueSealed(target, body, { [TAGS.edit]: msgid }, {
+        replaces: root,
+        onFail: () => {
+          // Not sent: put the old text back.
+          dispatch({ type: 'edit', target, msgid, text: old.kind === 'action' ? `\u0001ACTION ${before}\u0001` : before, ...selfSender(), e2e: 'ok' });
+        },
+      });
+      return true;
+    },
+
+    /** The end-to-end encryption controller (core/e2ee-session.js), or null. */
+    setE2ee(controller) {
+      e2ee = controller || null;
+    },
+
+    /** How a new message to `target` goes: 'plain' | 'encrypt' | {blocked}. */
+    e2eeMode,
+
+    /**
+     * Turn encryption on or off for the DM with `peer`: one plain PRIVMSG
+     * tagged `+dsc/e2e-state` that both sides (and the sidecar) record.
+     * Resolves {ok} or {ok: false, error}.
+     */
+    async setDmEncryption(peer, on) {
+      if (!e2ee || !peer || isChannelName(peer) || isGroupDmName(peer)) return { ok: false, error: 'Encryption is only for direct messages.' };
+      if (!ready() || !hasCap('message-tags')) return { ok: false, error: MESSAGES.notConnected };
+      const check = await e2ee.canSet(peer, on);
+      if (!check.ok) return check;
+      const me = state.self.account || state.self.nick;
+      const words = on
+        ? `${me} turned on end-to-end encryption. New messages here can be read only on ${me}'s and ${peer}'s devices.`
+        : `${me} turned off end-to-end encryption. New messages here can be read by the server.`;
+      await e2ee.noteDmState(peer, on, { by: me });
+      localSeq += 1;
+      dispatch({ type: 'localEcho', id: `local-${localSeq}`, target: peer, text: words, time: now(), pending: hasCap('echo-message') });
+      sendLine(serializeLine('PRIVMSG', [peer, words], { [STATE_TAG]: on ? 'on' : 'off' }, { trailing: true }));
+      emit({ type: 'e2eeState', target: peer });
+      return { ok: true };
+    },
+
+    /**
      * Would `text` go to `target` as it stands? {ok: true}, or {ok: false,
      * error} when it is over the server's multiline limits (the composer
      * keeps the text and shows `error`). Never sends anything.
      */
     checkMessage(target, text) {
+      if (e2eeMode(target) !== 'plain') {
+        // One encrypted envelope, line breaks included.
+        return e2ee.checkLength(normalizeMultiline(text)) ? { ok: true } : { ok: false, error: E2EE_TEXT.tooLong };
+      }
       const out = outgoing(target || '*', text, () => []);
       return out.error ? { ok: false, error: out.error } : { ok: true };
     },

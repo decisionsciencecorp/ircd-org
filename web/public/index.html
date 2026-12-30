@@ -173,6 +173,10 @@
                 <input id="link-previews-toggle" type="checkbox" data-testid="link-previews-toggle" checked>
                 <span>Show link previews</span>
               </label>
+              <button id="user-menu-e2ee" type="button" class="btn btn-quiet user-menu-item" data-testid="user-menu-e2ee" aria-haspopup="dialog" hidden>
+                <span class="user-menu-glyph" data-icon="lock" data-icon-size="16"></span>
+                <span>Encryption and devices</span>
+              </button>
               <button id="sign-out" class="btn btn-quiet" data-testid="sign-out">Sign out</button>
             </div>
           </footer>
@@ -191,6 +195,7 @@
           </div>
           <div class="conv-actions">
             <button id="header-search" class="icon-btn narrow-only" data-testid="header-search" title="Search" aria-label="Search" data-icon="search" hidden></button>
+            <button id="e2ee-button" class="btn btn-small e2ee-button" data-testid="e2ee-button" aria-haspopup="dialog" aria-pressed="false" hidden><span class="e2ee-button-glyph" data-icon="lock" data-icon-size="14"></span><span id="e2ee-button-label">Encryption</span></button>
             <button id="rename-button" class="btn btn-small wide-only" data-testid="rename-button" hidden>Rename</button>
             <button id="invite-button" class="btn btn-small wide-only" data-testid="invite-button" hidden>Invite</button>
             <button id="notify-button" class="btn btn-small wide-only" data-testid="notify-button" aria-haspopup="menu" hidden>Notifications</button>
@@ -236,6 +241,11 @@
         <div id="paused-note" class="paused-note" data-testid="paused-note" role="status" hidden>
           <span class="paused-moon" aria-hidden="true" data-icon="moon" data-icon-size="14"></span>
           <span id="paused-note-text" data-testid="paused-note-text"></span>
+        </div>
+        <div id="e2ee-banner" class="e2ee-banner" data-testid="e2ee-banner" role="status" hidden>
+          <span class="e2ee-banner-glyph" aria-hidden="true" data-icon="lock" data-icon-size="14"></span>
+          <span id="e2ee-banner-text" data-testid="e2ee-banner-text"></span>
+          <button id="e2ee-banner-action" type="button" class="btn btn-small" data-testid="e2ee-banner-action" hidden></button>
         </div>
         <div id="composer-error" class="composer-error" data-testid="composer-error" role="alert" hidden></div>
         <form id="composer" class="composer" data-testid="composer" autocomplete="off">
@@ -543,6 +553,7 @@
     <form id="remind-form" class="dialog-body">
       <header class="dialog-head"><h2 id="remind-title" data-testid="remind-title">Remind me about this</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
       <p id="remind-about" class="muted remind-about" data-testid="remind-about" hidden></p>
+      <p id="remind-hint" class="muted" data-testid="remind-hint" hidden></p>
       <label for="remind-text">Note</label>
       <textarea id="remind-text" data-testid="remind-text" rows="2" maxlength="1000"></textarea>
       <div id="remind-presets" class="schedule-presets" data-testid="remind-presets"></div>
@@ -615,6 +626,27 @@
       <p id="bans-empty" class="muted" data-testid="bans-empty" hidden>No one is banned from this channel.</p>
       <ul id="bans-list" class="bans-list" data-testid="bans-list"></ul>
     </div>
+  </dialog>
+
+  <dialog id="e2ee-dialog" class="dialog e2ee-dialog" data-testid="e2ee-dialog" aria-labelledby="e2ee-title">
+    <div class="dialog-body">
+      <header class="dialog-head"><h2 id="e2ee-title" data-testid="e2ee-title">Encryption</h2><button type="button" class="icon-btn" data-close aria-label="Close" data-icon="close"></button></header>
+      <div id="e2ee-body" class="e2ee-body" data-testid="e2ee-body"></div>
+      <p id="e2ee-error" class="login-error" data-testid="e2ee-error" role="alert" hidden></p>
+    </div>
+  </dialog>
+
+  <dialog id="signout-dialog" class="dialog" data-testid="signout-dialog" aria-labelledby="signout-title">
+    <form id="signout-form" method="dialog" class="dialog-body">
+      <header class="dialog-head"><h2 id="signout-title">Sign out</h2></header>
+      <p>This device holds your encryption keys. Keep them to read your encrypted messages here after you sign in again, or remove them from this device.</p>
+      <p class="muted dialog-hint">If you remove them and have no other device, you lose your encrypted messages.</p>
+      <footer class="dialog-foot">
+        <button type="submit" value="cancel" class="btn" data-testid="signout-cancel">Cancel</button>
+        <button type="submit" value="remove" class="btn btn-danger" data-testid="signout-remove">Remove keys and sign out</button>
+        <button type="submit" value="keep" class="btn btn-primary" data-testid="signout-keep">Keep keys and sign out</button>
+      </footer>
+    </form>
   </dialog>
 
   <dialog id="confirm-dialog" class="dialog" data-testid="confirm-dialog">

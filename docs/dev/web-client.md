@@ -149,6 +149,16 @@ The UI subscribes with `client.subscribe(fn)` and schedules one render per anima
 - **Blobs.** Files, avatars, custom emoji, and preview images are fetched with the token and shown as `blob:` URLs.
 - **Change feed id.** Once the change feed runs, writes carry `X-Dsc-Client` so the tab does not refetch its own changes.
 - **Errors.** `ApiError` carries `status` and the sidecar's `error` text; `errorText()` turns it into a user message.
+- **Response hook.** `setResponseHook(fn)` runs on every JSON answer except `/v1/e2ee/...`. The app uses it to decrypt encrypted DM text once, for every caller.
+
+## End-to-end encrypted DMs
+
+Off unless the sidecar has `[e2ee]` (the directory answers `404` otherwise and every control stays hidden). Design: [e2ee-design.md](e2ee-design.md); threat model: [security.md](security.md#end-to-end-encrypted-dms).
+
+- `core/e2ee.js`: WebCrypto only (P-256 ECDH and ECDSA, HKDF-SHA-256, AES-256-GCM). Device and account keys, signed statements, device-list checks, pinning (`checkPin`), the envelope (`seal`, `open`), link answers, security and link codes, and the IndexedDB key store (`toight-e2ee`, records per account). Device private keys are not extractable; the account key is, so linking can copy it to a new device encrypted to that device.
+- `core/e2ee-session.js` `createE2ee({api, store, subtle})`: one signed-in account. Finds or creates this device's keys on sign-in, fetches and pins peers' keys (refetched when older than a day), keeps each DM's on/off state, decides `modeFor(target)` (`plain`, `encrypt`, or `{blocked}`), seals and opens messages, decrypts sidecar answers in place (`decryptTree`), and runs linking, removal, reset, and forgetting keys on sign-out.
+- `core/client.js`: a send to a DM with encryption on is sealed (in order) and sent as one `PRIVMSG` tagged `+dsc/e2e=1`, or refused with the reason; it is never sent plain. Incoming envelopes are opened before any later line is handled. An encrypted edit must carry the edited message's inner root id. Files, forwards, and plain edits are refused in such a DM. `setDmEncryption(peer, on)` sends the `+dsc/e2e-state` line.
+- `ui/e2ee-ui.js`: the header button, the banner above the composer (key change, not set up, no devices), the DM dialog (on/off, security code), **Encryption and devices**, and the sign-out choice.
 
 `core/changes.js` runs one long poll to `GET /v1/changes` while signed in, paused while the page is hidden, and retries after 1, 2, 5, 15, then 30 s on errors. On `reset` it asks the features layer to reload everything.
 

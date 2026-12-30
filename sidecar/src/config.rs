@@ -96,6 +96,37 @@ pub struct Config {
     /// Link previews (`[link_previews]`). On by default.
     #[serde(default)]
     pub link_previews: LinkPreviewsConfig,
+    /// End-to-end encrypted 1:1 DMs (`[e2ee]`). Off by default: the key
+    /// directory routes answer 404 and clients hide every encryption control.
+    #[serde(default)]
+    pub e2ee: E2eeConfig,
+}
+
+/// `[e2ee]`: the public key directory for encrypted 1:1 DMs. See
+/// `config.example.toml` and `docs/dev/e2ee-design.md`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct E2eeConfig {
+    /// Serve the key directory. Off: `/v1/e2ee/...` answers 404.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Most active devices per account, 1 to 10 (one envelope must fit in
+    /// one IRC line with both accounts' devices).
+    #[serde(default = "default_max_devices")]
+    pub max_devices: u32,
+}
+
+impl Default for E2eeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_devices: crate::e2ee::MAX_DEVICES,
+        }
+    }
+}
+
+fn default_max_devices() -> u32 {
+    crate::e2ee::MAX_DEVICES
 }
 
 /// `[link_previews]`: server-side link previews. See `config.example.toml`.
@@ -297,7 +328,17 @@ impl Config {
             }
             handles.push(handle);
         }
-        if self.irc_ca_file.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+        if self.e2ee.max_devices == 0 || self.e2ee.max_devices > crate::e2ee::MAX_DEVICES {
+            bail!(
+                "e2ee.max_devices must be between 1 and {}",
+                crate::e2ee::MAX_DEVICES
+            );
+        }
+        if self
+            .irc_ca_file
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
             bail!("irc_ca_file must not be empty");
         }
         if self
@@ -347,11 +388,17 @@ mod tests {
         assert_eq!(cfg.emoji_dir(), PathBuf::from("emoji"));
         assert_eq!(cfg.avatars_dir(), PathBuf::from("avatars"));
         assert!(cfg.push.is_none(), "push is off unless configured");
-        assert!(cfg.session_secret_file.is_none(), "tickets are off unless configured");
+        assert!(
+            cfg.session_secret_file.is_none(),
+            "tickets are off unless configured"
+        );
         assert!(!cfg.persist_sessions, "sessions are memory-only by default");
         assert_eq!(cfg.remember_ttl_secs, DEFAULT_REMEMBER_TTL);
         assert_eq!(cfg.irc_ticket_ttl_secs, DEFAULT_IRC_TICKET_TTL);
-        assert!(cfg.irc_upstream.is_none(), "scheduled send is off unless configured");
+        assert!(
+            cfg.irc_upstream.is_none(),
+            "scheduled send is off unless configured"
+        );
         assert!(!cfg.irc_upstream_insecure);
         assert!(cfg.link_previews.enabled, "link previews are on by default");
         assert!(!cfg.link_previews.allow_private);
@@ -361,9 +408,28 @@ mod tests {
     fn link_preview_settings() {
         let cfg = Config::from_toml(&format!("{MIN}[link_previews]\nenabled = false\n")).unwrap();
         assert!(!cfg.link_previews.enabled);
-        let cfg = Config::from_toml(&format!("{MIN}[link_previews]\nallow_private = true\n")).unwrap();
+        let cfg =
+            Config::from_toml(&format!("{MIN}[link_previews]\nallow_private = true\n")).unwrap();
         assert!(cfg.link_previews.enabled && cfg.link_previews.allow_private);
         assert!(Config::from_toml(&format!("{MIN}[link_previews]\nproxy = \"x\"\n")).is_err());
+    }
+
+    #[test]
+    fn e2ee_settings() {
+        let cfg = Config::from_toml(MIN).unwrap();
+        assert!(!cfg.e2ee.enabled, "encryption is off unless configured");
+        assert_eq!(cfg.e2ee.max_devices, 10);
+        let cfg =
+            Config::from_toml(&format!("{MIN}[e2ee]\nenabled = true\nmax_devices = 4\n")).unwrap();
+        assert!(cfg.e2ee.enabled);
+        assert_eq!(cfg.e2ee.max_devices, 4);
+        for bad in [
+            "[e2ee]\nmax_devices = 0\n",
+            "[e2ee]\nmax_devices = 11\n",
+            "[e2ee]\nenabled = true\nkey_backup = true\n",
+        ] {
+            assert!(Config::from_toml(&format!("{MIN}{bad}")).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -380,8 +446,10 @@ mod tests {
             Some(Path::new("/etc/dsc-ircd/certs/cert.pem"))
         );
         assert_eq!(cfg.irc_tls_name.as_deref(), Some("localhost"));
-        Config::from_toml(&format!("{MIN}{secret}irc_upstream = \"ircs://irc.example.com:6697\"\n"))
-            .unwrap();
+        Config::from_toml(&format!(
+            "{MIN}{secret}irc_upstream = \"ircs://irc.example.com:6697\"\n"
+        ))
+        .unwrap();
         Config::from_toml(&format!(
             "{MIN}{secret}irc_upstream = \"irc://127.0.0.1:6667\"\nirc_upstream_insecure = true\n"
         ))
@@ -390,7 +458,9 @@ mod tests {
             // Tickets are required: the worker never holds a password.
             "irc_upstream = \"ircs://irc.example.com\"\n".to_string(),
             format!("{secret}irc_upstream = \"irc://127.0.0.1:6667\"\n"),
-            format!("{secret}irc_upstream = \"irc://irc.example.com\"\nirc_upstream_insecure = true\n"),
+            format!(
+                "{secret}irc_upstream = \"irc://irc.example.com\"\nirc_upstream_insecure = true\n"
+            ),
             format!("{secret}irc_upstream = \"https://irc.example.com\"\n"),
             format!("{secret}irc_upstream = \"ircs://user:pw@irc.example.com\"\n"),
             format!("{secret}irc_upstream = \"\"\n"),

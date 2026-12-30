@@ -4,6 +4,7 @@
 // names stay as typed. Code spans and blocks are never touched.
 
 import { customReactionName, splitCustomEmoji } from '../core/emoji.js';
+import { cannotReadText, reasonText as e2eReasonText } from '../core/e2ee-session.js';
 import { formatSize, isInlineImage } from '../core/files.js';
 import { quoteView, showsBody } from '../core/forward.js';
 import { buildRows, formatFull, formatTime, initials, nickHue } from '../core/format.js';
@@ -362,6 +363,13 @@ export function messageNode(msg, header, opts) {
     textNode = h('div', { class: 'msg-text', dataset: { testid: 'message-text' } }, msg.text);
   } else if (msg.deleted) {
     textNode = h('div', { class: 'msg-text msg-deleted', dataset: { testid: 'message-deleted' } }, 'This message was deleted.');
+  } else if (msg.e2e === 'fail') {
+    // An encrypted message this device cannot open: never any other text.
+    textNode = h(
+      'div',
+      { class: 'msg-text msg-e2e-fail', title: e2eReasonText(msg.e2eReason), dataset: { testid: 'message-e2e-fail', reason: msg.e2eReason || 'damaged' } },
+      cannotReadText(msg.e2eReason),
+    );
   } else if (editing) {
     textNode = opts.editor;
   } else if (!showsBody(msg)) {
@@ -409,6 +417,19 @@ export function messageNode(msg, header, opts) {
     : msg.failed
       ? h('span', { class: 'msg-state', dataset: { testid: 'message-state' } }, 'Not delivered')
       : null;
+
+  // End-to-end encryption: a lock on encrypted messages; in a DM with
+  // encryption on (opts.e2eDm), "Not encrypted" on plain ones.
+  let e2eNote = null;
+  if (msg.e2e === 'ok' && !msg.deleted) {
+    e2eNote = h(
+      'span',
+      { class: 'msg-e2e', title: 'End-to-end encrypted', 'aria-label': 'End-to-end encrypted', dataset: { testid: 'message-e2e' } },
+      icon('lock', { size: 11 }),
+    );
+  } else if (!msg.e2e && opts.e2eDm && !msg.deleted && (kind === 'privmsg' || kind === 'action')) {
+    e2eNote = h('span', { class: 'msg-e2e-plain muted', title: 'The server can read this message', dataset: { testid: 'message-plain' } }, 'Not encrypted');
+  }
 
   const showHeader = header && kind !== 'system';
   // Profiles (opts.profiles: {view, open(msg, anchor), now}): the avatar
@@ -505,10 +526,12 @@ export function messageNode(msg, header, opts) {
             : h('span', { class: 'msg-author', dataset: { testid: 'message-author' } }, shown),
           prof && prof.view && msg.author ? statusBadge(prof.view, who, { where: 'message', customEmoji: opts.customEmoji || null, now: prof.now || Date.now() }) : null,
           time,
+          e2eNote,
           state,
         )
       : null,
     textNode,
+    !showHeader && e2eNote ? e2eNote : null,
     quote,
     attachment,
     previews,
@@ -536,6 +559,7 @@ export function messageNode(msg, header, opts) {
         replyCount: String(msg.replyCount),
         forward: msg.quoteId && !msg.deleted ? 'true' : 'false',
         highlighted: String(highlighted),
+        e2e: msg.e2e || 'none',
       },
     },
     left,

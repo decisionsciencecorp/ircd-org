@@ -12,6 +12,7 @@ Symptoms, likely causes, and checks. Start with the browser's developer console 
 - [Notifications](#notifications)
 - [Scheduled send](#scheduled-send)
 - [Link previews](#link-previews)
+- [Encrypted DMs](#encrypted-dms)
 - [Gateway](#gateway)
 - [Android app](#android-app)
 
@@ -94,7 +95,7 @@ A misspelled top-level key is not an error: it is ignored and the default applie
 | Notifications enabled but none arrive | Check the sidecar log for push errors. The recipient may have muted the conversation, be in do-not-disturb or quiet hours, or have the level set to mentions only. Messages older than 10 minutes when ingested are never pushed. |
 | Notifications stopped for everyone | The VAPID key changed. Each client must subscribe again (it does so when it syncs push with permission already granted). |
 | "full" when enabling | The account has 10 subscriptions. Sign out on old devices, or they are removed when their push service answers `404` or `410`. |
-| Notifications show no message text | Expected: `push_preview` is off by default. |
+| Notifications show no message text | Expected: `push_preview` is off by default. Notifications for end-to-end encrypted DMs never show text, even with `push_preview = true`. |
 
 ## Scheduled send
 
@@ -113,6 +114,20 @@ A misspelled top-level key is not an error: it is ignored and the default applie
 | No previews at all | `[link_previews] enabled = false`, the person turned previews off for themselves, or the sidecar host cannot reach the sites (outbound firewall, DNS). |
 | No preview for an internal site | By design: only public addresses on ports 80 and 443 are fetched. |
 | No preview for a link | At most three links per message are previewed, links inside code are skipped, and a page with neither a title nor a description produces no card. Failures are cached for an hour. |
+
+## Encrypted DMs
+
+| Symptom | Cause and fix |
+|---------|---------------|
+| No **Encryption** button in DMs | `[e2ee]` is missing or `enabled = false` (`/v1/e2ee/keys/{account}` answers `404`), the table sits under another table in the TOML file, or the page is not on HTTPS (WebCrypto and IndexedDB need a secure context). Group DMs and channels never show it. |
+| "<name> has not set up encryption yet" | That person has not signed in to Toight since encryption was turned on. Their first sign-in creates their keys. |
+| "Encryption is not set up on this device yet" | The account already has keys from another device. In **Encryption and devices**, choose **Link this device** and approve it from the other device, after checking the codes match. No other device: **Reset encryption**. |
+| "<name>'s security key changed" | They reset encryption, or lost all devices, or someone changed the directory. Ask them in person or on a call; then **Review and continue**. |
+| "…device list is older than one this device already saw" | A sidecar database was restored from an older backup, or the directory was changed. The person should reset or re-link; the client will not accept the older list. |
+| "🔒 This message cannot be read on this device" | The device was added after the message was sent, was removed, or the message was damaged or failed its signature check. The reason is in the message's tooltip. Old messages are never shared with a new device. |
+| Encrypted DMs fail to send after a sidecar outage | A device list older than a day is fetched again before sending. Bring the sidecar back. |
+| Link requests or resets answer `429` | Rate limits: 3 pending link requests and 10 per hour per account; 3 resets per day. Wait, or restart the sidecar (the counters are in memory). |
+| An IRC client shows `[encrypted message, open Toight to read] dsce1.…` | Expected. Only Toight clients can read encrypted DMs. |
 
 ## Gateway
 

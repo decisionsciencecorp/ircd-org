@@ -14,6 +14,7 @@ Running Toight in production: service units, TLS and reverse proxies, accounts, 
 - [Accounts](#accounts)
 - [Backup](#backup)
 - [Restore](#restore)
+- [End-to-end encrypted DMs](#end-to-end-encrypted-dms)
 - [Upgrades](#upgrades)
 - [Event log growth](#event-log-growth)
 - [Monitoring](#monitoring)
@@ -234,7 +235,7 @@ chmod 600 /var/backups/toight/history.sqlite3
 
 Take the database backup and the upload directories close together. A file row without its bytes, or bytes without a row, is the result of a gap.
 
-Every backup contains direct messages and secrets. Encrypt it and restrict access.
+Every backup contains direct messages and secrets. Encrypt it and restrict access. With `[e2ee]` on, encrypted DMs are in the backup only as ciphertext, and the encryption tables (`e2ee_accounts`, `e2ee_devices`, `e2ee_links`, `e2ee_dm_state`) hold only public keys, signed device lists, and encrypted link answers. No backup can restore someone's ability to read their encrypted messages: the keys are only on their devices.
 
 ## Restore
 
@@ -245,6 +246,20 @@ Every backup contains direct messages and secrets. Encrypt it and restrict acces
 What the sidecar does next: it resumes reading the event log from the offset stored in the restored database and skips records it already has by `msgid`. If the event log was replaced or truncated after the backup (new inode or shorter file), it reads the current log from the start; records that were only in the old log are not recovered.
 
 **If the sidecar database is lost** but the event log is intact, start the sidecar with an empty database. It replays the whole log and rebuilds messages, DMs, threads, reactions, edits, deletes, memberships, operator and archive state, renames, unread markers, Activity, and the search index. It does not rebuild what never went through the log: uploads, pins, saves, bookmarks, drafts, scheduled messages, reminders, profiles, custom emoji, API-made user groups, preferences, mutes, sidebar sections, group-DM names, channel descriptions, push subscriptions, and link previews. Replayed messages older than 10 minutes do not trigger pushes or preview fetches.
+
+## End-to-end encrypted DMs
+
+Turn it on with `[e2ee] enabled = true` in the sidecar config and restart the sidecar ([configuration.md](configuration.md#e2ee)). Nothing changes in dsc-ircd. People then see an **Encryption** button in 1:1 DMs and **Encryption and devices** in their menu. Tell them the honest limit before they rely on it: encryption protects against someone reading the server's data. It cannot protect people if the operator changes the client the server serves. Hosting the web files where nobody can change them unnoticed matters more once encryption is on.
+
+What an operator can and cannot do:
+
+- **Read encrypted text:** no. Not from the database, the event log, backups, or push payloads.
+- **Recover someone's encrypted messages** after they lose every device: no. There is no key backup. They choose **Reset encryption** on a new device and start over; older encrypted messages stay unreadable.
+- **Reset someone's keys:** only by changing the directory rows (for example deleting the account's rows from `e2ee_accounts` and `e2ee_devices` while the sidecar is stopped). This is visible, not silent: that person's devices stop working for encrypted messages until they set up again, and everyone they talk to sees "<name>'s security key changed" and must accept the change before sending to them.
+- **Restore an older sidecar backup:** device lists may go back in time. Clients refuse a device list older than one they already saw and pause sending to that person, so after such a restore people may need to reset or re-link devices. Prefer restoring the newest backup.
+- **Turn it off again:** set `enabled = false` (or remove the table) and restart. The controls disappear and the directory routes answer `404`; messages already encrypted stay encrypted. A DM that had encryption on cannot be checked against fresh keys, so its sends pause rather than go out plain.
+
+The directory's rate limits (link requests and resets) are kept in memory and reset on a sidecar restart.
 
 ## Upgrades
 

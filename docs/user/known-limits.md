@@ -17,6 +17,7 @@ What Toight does not do, and the fixed limits you may run into. Limits marked "s
 - No automatic away: you are away only when you set it.
 - `@here` notifies everyone in the channel, not only people who are active.
 - No voice or video calls.
+- Only one-to-one direct messages can be encrypted end to end, and only if your administrator turned it on. Channels, group messages, and files are never encrypted, there is no backup of encryption keys, and a new device cannot read encrypted messages sent before it was added. Encryption protects against someone reading the server's data. It cannot protect people if the operator changes the client the server serves. See [Encrypted direct messages](encrypted-messages.md).
 - Channels cannot be deleted (only archived), and cannot be switched between private and public after they are created.
 - There is no control to let everyone change a channel's topic.
 - You can edit and delete only your own messages.

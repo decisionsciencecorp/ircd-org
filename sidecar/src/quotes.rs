@@ -14,6 +14,7 @@
 //! - Search, mentions, Activity, and Web Push read only the forwarding
 //!   message's own text (the note or a fixed placeholder), so quoted text is
 //!   never indexed or notified.
+//! - An end-to-end encrypted source (`+dsc/e2e`) is always unavailable.
 //! - `GET /v1/quotes?msgids=a,b` resolves the quotes of a few live messages
 //!   (the web client's echo and incoming lines).
 
@@ -92,16 +93,29 @@ impl Quoted {
 
 /// Resolve `source` for `viewer`, checking visibility now.
 pub fn resolve(conn: &Connection, source: &str, viewer: &str) -> Result<Quoted> {
-    let row: Option<(String, Option<String>, String, String, bool)> = conn
+    let row: Option<(String, Option<String>, String, String, bool, String)> = conn
         .query_row(
-            "SELECT conv, account, ts, text, deleted FROM messages WHERE msgid = ?1",
+            "SELECT conv, account, ts, text, deleted, tags FROM messages WHERE msgid = ?1",
             params![source],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((conv_key, account, ts, text, deleted)) = row else {
+    let Some((conv_key, account, ts, text, deleted, tags)) = row else {
         return Ok(Quoted::unavailable(source));
     };
+    // An encrypted source is never quoted: neither its envelope nor any text.
+    if crate::e2ee::tags_encrypted(&tags) {
+        return Ok(Quoted::unavailable(source));
+    }
     let Some(conv) = Conv::from_key(&conv_key) else {
         return Ok(Quoted::unavailable(source));
     };
@@ -212,8 +226,19 @@ mod tests {
     const SECRETS: [&str; 4] = ["dmsecret", "opssecret", "gdmsecret", "leftsecret"];
 
     fn fwd(id: &str, who: &str, target: &str, source: &str, note: &str) -> Value {
-        let text = if note.is_empty() { "Forwarded a message" } else { note };
-        rec(id, "PRIVMSG", who, target, text, json!({ "+dsc/quote": source }))
+        let text = if note.is_empty() {
+            "Forwarded a message"
+        } else {
+            note
+        };
+        rec(
+            id,
+            "PRIVMSG",
+            who,
+            target,
+            text,
+            json!({ "+dsc/quote": source }),
+        )
     }
 
     /// alice and bob in #lab; bob alone in #ops (+i); bob and carol in a
@@ -232,11 +257,46 @@ mod tests {
         ] {
             fx.feed(rec(id, "JOIN", who, ch, "", json!({})));
         }
-        fx.feed(rec("s-pub", "PRIVMSG", "alice", "#lab", "public words", json!({})));
-        fx.feed(rec("s-dm", "PRIVMSG", "bob", "carol", "dmsecret", json!({})));
-        fx.feed(rec("s-ops", "PRIVMSG", "bob", "#ops", "opssecret", json!({})));
-        fx.feed(rec("s-gdm", "PRIVMSG", "carol", GDM, "gdmsecret", json!({})));
-        fx.feed(rec("s-old", "PRIVMSG", "bob", "#old", "leftsecret", json!({})));
+        fx.feed(rec(
+            "s-pub",
+            "PRIVMSG",
+            "alice",
+            "#lab",
+            "public words",
+            json!({}),
+        ));
+        fx.feed(rec(
+            "s-dm",
+            "PRIVMSG",
+            "bob",
+            "carol",
+            "dmsecret",
+            json!({}),
+        ));
+        fx.feed(rec(
+            "s-ops",
+            "PRIVMSG",
+            "bob",
+            "#ops",
+            "opssecret",
+            json!({}),
+        ));
+        fx.feed(rec(
+            "s-gdm",
+            "PRIVMSG",
+            "carol",
+            GDM,
+            "gdmsecret",
+            json!({}),
+        ));
+        fx.feed(rec(
+            "s-old",
+            "PRIVMSG",
+            "bob",
+            "#old",
+            "leftsecret",
+            json!({}),
+        ));
         fx.feed(rec("p1", "PART", "carol", "#old", "", json!({})));
         fx.feed(fwd("f-pub", "bob", "#lab", "s-pub", "look"));
         fx.feed(fwd("f-dm", "bob", "#lab", "s-dm", ""));
@@ -268,7 +328,12 @@ mod tests {
     fn msgid_format() {
         let max = "x".repeat(128);
         let over = "x".repeat(129);
-        for ok in ["dsc123", "dse-1798470000000-12", "a.b:c+d/e=f~g_h", max.as_str()] {
+        for ok in [
+            "dsc123",
+            "dse-1798470000000-12",
+            "a.b:c+d/e=f~g_h",
+            max.as_str(),
+        ] {
             assert!(valid_msgid(ok), "{ok}");
         }
         for bad in ["", "a b", "a,b", "a\u{1}", "é", "<x>", over.as_str()] {
@@ -297,8 +362,14 @@ mod tests {
         assert_eq!(q("f-none").as_deref(), Some("s-unknown"));
         assert_eq!(q("s-pub"), None);
         drop(conn);
-        assert_eq!(fx.feed(fwd("f-bad", "bob", "#lab", "a b", "")), Applied::Message);
-        assert_eq!(fx.feed(fwd("f-self", "bob", "#lab", "f-self", "")), Applied::Message);
+        assert_eq!(
+            fx.feed(fwd("f-bad", "bob", "#lab", "a b", "")),
+            Applied::Message
+        );
+        assert_eq!(
+            fx.feed(fwd("f-self", "bob", "#lab", "f-self", "")),
+            Applied::Message
+        );
         let mut notice = fwd("f-notice", "bob", "#lab", "s-pub", "");
         notice["command"] = Value::from("NOTICE");
         fx.feed(notice);
@@ -339,10 +410,10 @@ mod tests {
         );
         assert_eq!(by_id(m, "f-pub")["text"], "look");
         for (f, src) in [
-            ("f-dm", "s-dm"),      // a third party's DM
-            ("f-ops", "s-ops"),    // private channel, not a member
-            ("f-gdm", "s-gdm"),    // group DM, not a member
-            ("f-old", "s-old"),    // never a member
+            ("f-dm", "s-dm"),        // a third party's DM
+            ("f-ops", "s-ops"),      // private channel, not a member
+            ("f-gdm", "s-gdm"),      // group DM, not a member
+            ("f-old", "s-old"),      // never a member
             ("f-none", "s-unknown"), // unknown id: same shape
         ] {
             assert_eq!(by_id(m, f)["quoted"], unavailable(src), "{f}");
@@ -357,9 +428,16 @@ mod tests {
         assert_eq!(by_id(m, "f-dm")["quoted"]["conv"], "@bob");
         assert_eq!(by_id(m, "f-gdm")["quoted"]["conv"], GDM);
         assert_eq!(by_id(m, "f-ops")["quoted"], unavailable("s-ops"));
-        assert_eq!(by_id(m, "f-old")["quoted"], unavailable("s-old"), "member who left");
+        assert_eq!(
+            by_id(m, "f-old")["quoted"],
+            unavailable("s-old"),
+            "member who left"
+        );
         let text = b.to_string();
-        assert!(!text.contains("opssecret") && !text.contains("leftsecret"), "{text}");
+        assert!(
+            !text.contains("opssecret") && !text.contains("leftsecret"),
+            "{text}"
+        );
 
         // bob sees all of his own sources.
         let (_, b) = fx.get(uri, Some(&bob)).await;
@@ -371,7 +449,10 @@ mod tests {
         // Visibility is checked at response time: bob leaves #ops.
         fx.feed(rec("p2", "PART", "bob", "#ops", "", json!({})));
         let (_, b) = fx.get(uri, Some(&bob)).await;
-        assert_eq!(by_id(&b["messages"], "f-ops")["quoted"], unavailable("s-ops"));
+        assert_eq!(
+            by_id(&b["messages"], "f-ops")["quoted"],
+            unavailable("s-ops")
+        );
     }
 
     #[tokio::test]
@@ -390,8 +471,16 @@ mod tests {
         ));
         let alice = fx.login("alice").await;
         let bob = fx.login("bob").await;
-        assert_eq!(fx.send("PUT", "/v1/pins/f-dm", Some(&alice), None).await.0, StatusCode::OK);
-        assert_eq!(fx.send("PUT", "/v1/saves/f-ops", Some(&alice), None).await.0, StatusCode::OK);
+        assert_eq!(
+            fx.send("PUT", "/v1/pins/f-dm", Some(&alice), None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            fx.send("PUT", "/v1/saves/f-ops", Some(&alice), None)
+                .await
+                .0,
+            StatusCode::OK
+        );
 
         let routes = [
             "/v1/messages?conv=%23lab",
@@ -418,9 +507,14 @@ mod tests {
         let (_, b) = fx
             .get("/v1/channels/%23lab/tags?msgids=f-ops,s-pub", Some(&bob))
             .await;
-        assert_eq!(by_id(&b["messages"], "f-ops")["quoted"]["text"], "opssecret");
+        assert_eq!(
+            by_id(&b["messages"], "f-ops")["quoted"]["text"],
+            "opssecret"
+        );
         assert!(by_id(&b["messages"], "s-pub").get("quoted").is_none());
-        let (_, b) = fx.get("/v1/channels/%23lab/tags?msgids=f-ops", Some(&alice)).await;
+        let (_, b) = fx
+            .get("/v1/channels/%23lab/tags?msgids=f-ops", Some(&alice))
+            .await;
         assert_eq!(b["messages"][0]["quoted"], unavailable("s-ops"));
         let (_, b) = fx.get("/v1/pins?conv=%23lab", Some(&bob)).await;
         assert_eq!(b["pins"][0]["message"]["quoted"]["text"], "dmsecret");
@@ -429,7 +523,10 @@ mod tests {
         // Sent: bob's own forwards, resolved for bob.
         let (_, b) = fx.get("/v1/sent", Some(&bob)).await;
         let sent = b["sent"].as_array().unwrap();
-        let row = sent.iter().find(|r| r["message"]["msgid"] == "f-ops").unwrap();
+        let row = sent
+            .iter()
+            .find(|r| r["message"]["msgid"] == "f-ops")
+            .unwrap();
         assert_eq!(row["message"]["quoted"]["text"], "opssecret");
         let (_, b) = fx.get("/v1/sent", Some(&alice)).await;
         assert_no_secret(&b.to_string());
@@ -446,7 +543,12 @@ mod tests {
         assert_eq!(hits, ["s-dm"], "only the source itself");
         // The mention item carries the note only.
         let (_, b) = fx.get("/v1/activity", Some(&alice)).await;
-        let item = b["items"].as_array().unwrap().iter().find(|i| i["msgid"] == "f-reply").unwrap();
+        let item = b["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["msgid"] == "f-reply")
+            .unwrap();
         assert_eq!(item["text"], "@alice see this");
     }
 
@@ -459,18 +561,30 @@ mod tests {
         let alice = fx.login("alice").await;
         let carol = fx.login("carol").await;
         let (_, b) = fx.get("/v1/dms/bob/messages", Some(&alice)).await;
-        assert_eq!(by_id(&b["messages"], "f-dm2")["quoted"], unavailable("s-ops"));
+        assert_eq!(
+            by_id(&b["messages"], "f-dm2")["quoted"],
+            unavailable("s-ops")
+        );
         let (_, b) = fx.get("/v1/dms", Some(&alice)).await;
         assert_no_secret(&b.to_string());
 
         let (s, b) = fx
-            .get("/v1/quotes?msgids=f-pub,f-dm2,s-pub,f-dm,f-dm2,zz", Some(&alice))
+            .get(
+                "/v1/quotes?msgids=f-pub,f-dm2,s-pub,f-dm,f-dm2,zz",
+                Some(&alice),
+            )
             .await;
         assert_eq!(s, StatusCode::OK, "{b}");
         let list = b["messages"].as_array().unwrap();
         assert_eq!(list.len(), 4, "unknown ids omitted, duplicates once: {b}");
-        assert_eq!(by_id(&b["messages"], "f-pub")["quoted"]["text"], "public words");
-        assert_eq!(by_id(&b["messages"], "f-dm2")["quoted"], unavailable("s-ops"));
+        assert_eq!(
+            by_id(&b["messages"], "f-pub")["quoted"]["text"],
+            "public words"
+        );
+        assert_eq!(
+            by_id(&b["messages"], "f-dm2")["quoted"],
+            unavailable("s-ops")
+        );
         assert_eq!(by_id(&b["messages"], "s-pub")["quoted"], Value::Null);
         // carol cannot see the alice/bob DM at all: the forward is omitted.
         let (_, b) = fx.get("/v1/quotes?msgids=f-dm2", Some(&carol)).await;
@@ -482,11 +596,16 @@ mod tests {
         assert_eq!(b, json!({"messages": []}));
         let many: Vec<String> = (0..=MAX_TAG_IDS).map(|i| format!("m{i}")).collect();
         let (s, _) = fx
-            .get(&format!("/v1/quotes?msgids={}", many.join(",")), Some(&alice))
+            .get(
+                &format!("/v1/quotes?msgids={}", many.join(",")),
+                Some(&alice),
+            )
             .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         let long = "a".repeat(300);
-        let (s, _) = fx.get(&format!("/v1/quotes?msgids={long}"), Some(&alice)).await;
+        let (s, _) = fx
+            .get(&format!("/v1/quotes?msgids={long}"), Some(&alice))
+            .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
     }
 
@@ -497,15 +616,34 @@ mod tests {
         let bob = fx.login("bob").await;
         let alice = fx.login("alice").await;
         // Edit the note: the quote stays.
-        let edit = rec("e1", "PRIVMSG", "bob", "#lab", "new note", json!({"+dsc/edit": "f-pub"}));
+        let edit = rec(
+            "e1",
+            "PRIVMSG",
+            "bob",
+            "#lab",
+            "new note",
+            json!({"+dsc/edit": "f-pub"}),
+        );
         assert_eq!(fx.feed(edit), Applied::Edited);
-        let (_, b) = fx.get("/v1/messages/f-pub/context?limit=1", Some(&alice)).await;
+        let (_, b) = fx
+            .get("/v1/messages/f-pub/context?limit=1", Some(&alice))
+            .await;
         let m = by_id(&b["messages"], "f-pub");
-        assert_eq!((m["text"].as_str(), m["edited"].as_bool()), (Some("new note"), Some(true)));
+        assert_eq!(
+            (m["text"].as_str(), m["edited"].as_bool()),
+            (Some("new note"), Some(true))
+        );
         assert_eq!(m["quoted"]["msgid"], "s-pub");
 
         // The source is deleted: visible viewers get deleted + empty text.
-        let del = rec("x1", "TAGMSG", "alice", "#lab", "", json!({"+dsc/delete": "s-pub"}));
+        let del = rec(
+            "x1",
+            "TAGMSG",
+            "alice",
+            "#lab",
+            "",
+            json!({"+dsc/delete": "s-pub"}),
+        );
         assert_eq!(fx.feed(del), Applied::Deleted);
         let (_, b) = fx.get("/v1/quotes?msgids=f-pub", Some(&bob)).await;
         assert_eq!(
@@ -515,7 +653,14 @@ mod tests {
         );
 
         // Deleting the forwarding message drops the quote everywhere.
-        let del = rec("x2", "TAGMSG", "bob", "#lab", "", json!({"+dsc/delete": "f-ops"}));
+        let del = rec(
+            "x2",
+            "TAGMSG",
+            "bob",
+            "#lab",
+            "",
+            json!({"+dsc/delete": "f-ops"}),
+        );
         assert_eq!(fx.feed(del), Applied::Deleted);
         let (_, b) = fx.get("/v1/messages?conv=%23lab", Some(&bob)).await;
         let m = by_id(&b["messages"], "f-ops");
@@ -524,7 +669,11 @@ mod tests {
         assert!(!b.to_string().contains("opssecret"), "{b}");
         let conn = fx.state.db.lock().unwrap();
         let q: Option<String> = conn
-            .query_row("SELECT quote_msgid FROM messages WHERE msgid = 'f-ops'", [], |r| r.get(0))
+            .query_row(
+                "SELECT quote_msgid FROM messages WHERE msgid = 'f-ops'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(q, None);
     }
@@ -534,14 +683,28 @@ mod tests {
         let fx = Fx::new();
         seed(&fx);
         let conn = fx.state.db.lock().unwrap();
-        assert_eq!(resolve(&conn, "s-pub", "").unwrap(), Quoted::unavailable("s-pub"));
-        conn.execute("UPDATE messages SET conv = 'x:bad' WHERE msgid = 's-pub'", [])
-            .unwrap();
-        assert_eq!(resolve(&conn, "s-pub", "alice").unwrap(), Quoted::unavailable("s-pub"));
+        assert_eq!(
+            resolve(&conn, "s-pub", "").unwrap(),
+            Quoted::unavailable("s-pub")
+        );
+        conn.execute(
+            "UPDATE messages SET conv = 'x:bad' WHERE msgid = 's-pub'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            resolve(&conn, "s-pub", "alice").unwrap(),
+            Quoted::unavailable("s-pub")
+        );
         assert_eq!(decorate(&conn, Some("s-dm"), true, "bob").unwrap(), None);
         assert_eq!(decorate(&conn, None, false, "bob").unwrap(), None);
-        conn.execute("UPDATE messages SET conv = 'x:bad' WHERE msgid = 'f-dm'", [])
-            .unwrap();
-        assert!(lookup(&conn, "bob", &["f-dm".to_string()]).unwrap().is_empty());
+        conn.execute(
+            "UPDATE messages SET conv = 'x:bad' WHERE msgid = 'f-dm'",
+            [],
+        )
+        .unwrap();
+        assert!(lookup(&conn, "bob", &["f-dm".to_string()])
+            .unwrap()
+            .is_empty());
     }
 }

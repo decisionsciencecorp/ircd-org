@@ -36,6 +36,8 @@ This directory is part of [Toight](../README.md). Install steps are in [docs/INS
 | `TAGMSG` with `+draft/react` (or `+react`) and a reply tag | A reaction on the parent, if it is in the same conversation (at most 32 bytes, at most 20 distinct values per message) |
 | `TAGMSG` with `+draft/unreact` (or `+unreact`) and a reply tag | Removes that sender's reaction (all of them if the value is empty) |
 | `TAGMSG` with `+dsc/delete=<msgid>` | Deletes the target if the sender wrote it, in the same conversation |
+| DM `PRIVMSG` with `+dsc/e2e` | An end-to-end encrypted message: stored as the envelope it carries, but never indexed for search, previewed, parsed for mentions or keywords, used as a quote source, or pushed with text. An edit must match its target's state (encrypted edits only for encrypted messages, plain for plain). |
+| DM `PRIVMSG` with `+dsc/e2e-state=on` or `off` | Also records that DM's encryption state (`GET /v1/e2ee/dms/{peer}`); the line itself is an ordinary message |
 | `TAGMSG` with only `+typing` or other tags | Dropped. Typing is never stored. |
 | `JOIN` | Grants channel membership (durable across disconnects). The first `JOIN` marks existing history read. The server-set `dsc/op` tag sets operator status. |
 | `PART`, `KICK` | Revokes channel membership and operator status |
@@ -92,6 +94,7 @@ Upgrading an existing database is automatic and idempotent: new tables and colum
 - A DM is visible only to its two accounts. Channel messages, tags, threads, search hits, files, pins, bookmarks, saves, Activity, and group-DM metadata are visible only to current members. Removing someone else's bookmark needs channel operator status, read from org-mode `JOIN` (`dsc/op`) and `OP` / `DEOP` records; so does editing a channel description. A channel archived on IRC (`MODE +A`, logged as `ARCHIVE` / `UNARCHIVE`) is read-only here too: uploads, file deletes, pins, bookmarks, and new scheduled messages answer `403 channel is archived`; reads keep working. Search applies visibility inside the SQL query.
 - A channel renamed on IRC (org-mode `RENAME` record) keeps everything: ingest moves every channel-keyed row to the new name in one transaction, and the old names stay aliases that resolve for the channel's current members only (`GET /v1/channels/renames`, `in:#old`, old links).
 - Link previews are fetched by the sidecar behind an SSRF guard, and preview images are served by the sidecar, so browsers never contact linked sites.
+- End-to-end encrypted DMs are off unless `[e2ee]` is set. The `/v1/e2ee` directory then stores public keys, device lists signed by each account's key (checked on write), and opaque link answers; it never holds a private key. Every write is scoped to the caller's own account; link requests and resets are rate limited. Encryption protects against someone reading the server's data. It cannot protect people if the operator changes the client the server serves.
 
 The full model: [docs/dev/security.md](../docs/dev/security.md).
 
