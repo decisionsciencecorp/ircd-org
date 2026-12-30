@@ -1,4 +1,4 @@
-// An in-memory stand-in for the ircd-history API, served through a fake
+// An in-memory stand-in for the toight-sidecar API, served through a fake
 // fetch(). Routes return {status, body} (or a bare body for 200). Tests add
 // or override routes with on(method, pathRegexSource, fn).
 

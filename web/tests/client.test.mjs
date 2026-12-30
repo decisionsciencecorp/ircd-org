@@ -19,7 +19,7 @@ function makeClient(opts = {}) {
   const storage = opts.storage || memoryStorage();
   const events = [];
   const client = createClient({
-    config: { workspace: 'Org chat', ircUrl: '/irc', defaultChannels: ['#general'], allowInsecure: false, ...opts.config },
+    config: { workspace: 'Toight', ircUrl: '/irc', defaultChannels: ['#general'], allowInsecure: false, ...opts.config },
     location: opts.location || HTTPS,
     createSocket: sf.create,
     storage,
@@ -491,7 +491,7 @@ test('first connection failure returns to login with a message', () => {
 
 test('channels: create private, invite, accept invite, topic, part, kick, list', () => {
   const { sf, client, state, storage } = makeClient();
-  storage.setItem('ircd-chat:v1:channels:alice', JSON.stringify(['#remembered']));
+  storage.setItem('toight:v1:channels:alice', JSON.stringify(['#remembered']));
   client.signIn('alice', 'pw');
   const s = sf.sockets[0];
   register(s);
@@ -590,7 +590,7 @@ test('channels: create private, invite, accept invite, topic, part, kick, list',
   // Kicked: memory forgets the channel.
   s.recv(':bob!bob@dsc.local KICK #Secret-Plans alice :bye');
   assert.equal(getConversation(state, '#secret-plans').joined, false);
-  assert.ok(!JSON.parse(storage.getItem('ircd-chat:v1:channels:alice')).includes('#Secret-Plans'));
+  assert.ok(!JSON.parse(storage.getItem('toight:v1:channels:alice')).includes('#Secret-Plans'));
   client.leave('#Secret-Plans'); // not joined: just closes locally
   assert.equal(getConversation(state, '#secret-plans'), null);
 
@@ -606,7 +606,7 @@ test('channels: create private, invite, accept invite, topic, part, kick, list',
   assert.equal(s.last(), 'PART #general');
   s.recv(':alice!alice@dsc.local PART #general');
   assert.equal(getConversation(state, '#general'), null);
-  assert.ok(!JSON.parse(storage.getItem('ircd-chat:v1:channels:alice')).includes('#general'));
+  assert.ok(!JSON.parse(storage.getItem('toight:v1:channels:alice')).includes('#general'));
   client.leave('#nothing');
 
   // DMs close locally.
@@ -678,7 +678,7 @@ test('actions require a live connection', () => {
   client.dismissToast(state.toasts[0].id);
   assert.equal(client.isReady(), false);
   assert.equal(sf.sockets.length, 0);
-  assert.equal(client.config.workspace, 'Org chat');
+  assert.equal(client.config.workspace, 'Toight');
 });
 
 test('helpers: backoff and JOIN packing', () => {

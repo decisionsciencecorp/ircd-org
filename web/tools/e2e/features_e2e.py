@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Browser end-to-end test for slices 5-9 (sidecar features), Playwright sync API.
 
-Local mode (default) starts dsc-ircd in org mode, the ircd-history sidecar, and
+Local mode (default) starts dsc-ircd in org mode, the toight-sidecar sidecar, and
 the gateway with --api-upstream, in a temp dir on ephemeral ports:
 
-    IRCD_BIN=/path/to/ircd IRCD_HISTORY_BIN=/path/to/ircd-history \\
+    IRCD_BIN=/path/to/ircd TOIGHT_SIDECAR_BIN=/path/to/toight-sidecar \\
         python3 tools/e2e/features_e2e.py --shots e2e-shots
 
   * ircd: [org] enabled, history and event_log on, a plaintext listener (for
     the SASL seeder) and a WSS listener, raised flood limits, accounts
     alice/bob/carol with random passwords.
-  * sidecar: `ircd-history --config FILE` with accounts_file = the ircd
+  * sidecar: `toight-sidecar --config FILE` with accounts_file = the ircd
     config, poll_ms = 50, and a small max_upload_bytes for the 413 check.
   * gateway: TLS in front of the WSS listener, --api-upstream to the sidecar.
 
@@ -84,7 +84,7 @@ MOBILE = {"width": 390, "height": 844}
 
 
 class FeatureStack(Stack):
-    """ircd (org mode) + ircd-history + gateway in a temp dir."""
+    """ircd (org mode) + toight-sidecar + gateway in a temp dir."""
 
     def __init__(self, ircd_bin, history_bin, keep=False):
         super().__init__(ircd_bin, keep=keep)
@@ -217,11 +217,11 @@ max_upload_bytes = {MAX_UPLOAD}
             )
         if self.link_previews_allow_private:
             sidecar_cfg += "\n[link_previews]\nenabled = true\nallow_private = true\n"
-        path = os.path.join(self.tmp, "ircd-history.toml")
+        path = os.path.join(self.tmp, "toight-sidecar.toml")
         with open(path, "w") as f:
             f.write(sidecar_cfg)
-        api = self.spawn("ircd-history", [self.history_bin, "--config", path])
-        self.wait_port(self.api_port, "ircd-history", api)
+        api = self.spawn("toight-sidecar", [self.history_bin, "--config", path])
+        self.wait_port(self.api_port, "toight-sidecar", api)
 
         gw = self.spawn("gateway", [
             sys.executable, GATEWAY, "--listen", f"127.0.0.1:{self.gw_port}",
@@ -232,7 +232,7 @@ max_upload_bytes = {MAX_UPLOAD}
             "--workspace", "E2E features", "--default-channel", "#general",
         ])
         self.wait_port(self.gw_port, "gateway", gw)
-        log(f"ircd (org), ircd-history, and gateway up in {self.tmp}")
+        log(f"ircd (org), toight-sidecar, and gateway up in {self.tmp}")
 
     def seed_as(self, account, channel, lines):
         """Post lines as `account` over the plaintext listener with SASL PLAIN.
@@ -1120,12 +1120,12 @@ def main():
             return 2
     else:
         ircd_bin = os.environ.get("IRCD_BIN")
-        hist_bin = os.environ.get("IRCD_HISTORY_BIN")
+        hist_bin = os.environ.get("TOIGHT_SIDECAR_BIN")
         if not ircd_bin or not os.access(ircd_bin, os.X_OK):
             print("set IRCD_BIN to an executable dsc-ircd binary (or pass --url)", file=sys.stderr)
             return 2
         if not hist_bin or not os.access(hist_bin, os.X_OK):
-            print("set IRCD_HISTORY_BIN to an executable ircd-history binary (or pass --url)", file=sys.stderr)
+            print("set TOIGHT_SIDECAR_BIN to an executable toight-sidecar binary (or pass --url)", file=sys.stderr)
             return 2
         stack = FeatureStack(ircd_bin, hist_bin, keep=args.keep or os.environ.get("KEEP_TMP") == "1")
 

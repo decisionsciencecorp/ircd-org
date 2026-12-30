@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Browser end-to-end test for the ircd-chat shell (Playwright, sync API).
+"""Browser end-to-end test for the toight shell (Playwright, sync API).
 
 Local mode (default) starts everything in a temp dir on ephemeral ports:
 
@@ -75,7 +75,7 @@ class Stack:
         self.keep = keep
         self.procs = []
         self.logs = {}
-        self.tmp = tempfile.mkdtemp(prefix="ircd-chat-e2e-")
+        self.tmp = tempfile.mkdtemp(prefix="toight-e2e-")
         self.accounts = {
             "alice": secrets.token_urlsafe(18),
             "bob": secrets.token_urlsafe(18),

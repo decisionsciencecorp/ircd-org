@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Slice 21 e2e: live updates, reminders, broadcast replies, link previews.
 
-    IRCD_BIN=... IRCD_HISTORY_BIN=... python3 tools/e2e/slice21_e2e.py --shots dir
+    IRCD_BIN=... TOIGHT_SIDECAR_BIN=... python3 tools/e2e/slice21_e2e.py --shots dir
 
 The harness runs the sidecar with `[link_previews] allow_private = true` and
 starts a small local HTTP site (OpenGraph HTML and a PNG) on 127.0.0.1.

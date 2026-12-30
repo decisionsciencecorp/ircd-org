@@ -13,7 +13,7 @@ export const CUSTOM_NAME_RE = /^[a-z0-9_-]{2,32}$/;
 /** Sidecar limit on one reaction value, in bytes. */
 export const MAX_REACTION_BYTES = 32;
 /** localStorage key for recently used emoji (values only; no credentials). */
-export const RECENT_KEY = 'ircd-chat.emoji-recent';
+export const RECENT_KEY = 'toight.emoji-recent';
 export const RECENT_MAX = 24;
 
 export const CATEGORIES = Object.freeze([

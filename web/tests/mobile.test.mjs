@@ -127,7 +127,7 @@ test('action sheet: react, reply, edit/delete, pin, save, mark unread, copy link
     }
   }
   for (const [forward, list] of combos) {
-    // Forward (#9051) appears exactly when the caller offers it (the sidecar is up).
+    // Forward appears exactly when the caller offers it (the sidecar is up).
     assert.equal(list.filter((a) => a.id === 'forward').length, forward ? 1 : 0);
     for (const a of list) assert.doesNotMatch(a.id, /share/i);
     // Every message, in either place, offers Copy link.

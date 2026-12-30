@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Adaptive icon foreground: a speech bubble inside the 66dp safe zone. -->
+<!-- Adaptive icon foreground: the Toight "T" inside the 66dp safe zone. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
@@ -7,5 +7,5 @@
     android:viewportHeight="108">
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M34,34h40a6,6 0,0 1,6 6v22a6,6 0,0 1,-6 6H50l-12,10v-10h-4a6,6 0,0 1,-6 -6V40a6,6 0,0 1,6 -6z" />
+        android:pathData="M36,36h36v9H58.5v27h-9V45H36z" />
 </vector>

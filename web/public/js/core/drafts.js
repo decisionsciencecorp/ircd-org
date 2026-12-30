@@ -20,7 +20,7 @@ import { casefold } from './irc.js';
 /** Quiet period before a draft is sent to the sidecar. */
 export const DRAFT_SYNC_MS = 800;
 /** Web Storage key prefix; the casefolded account name follows. */
-export const DRAFTS_KEY_PREFIX = 'ircd-chat.drafts.';
+export const DRAFTS_KEY_PREFIX = 'toight.drafts.';
 /** Sidecar limit on draft text, in UTF-8 bytes. */
 export const MAX_DRAFT_BYTES = 16 * 1024;
 /** Most drafts kept per account (the sidecar keeps 500). */

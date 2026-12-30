@@ -1,6 +1,6 @@
-# Android app
+# Toight Android app
 
-A thin native wrapper around the web client (`web/public/`) for Android 8.0
+A thin native wrapper around the Toight web client (`web/public/`) for Android 8.0
 (API 26) and later. It adds what a browser tab cannot do on a phone:
 notifications while the app is closed, and a tap that opens the
 conversation or thread. Notifications use Google push by default, with
@@ -12,7 +12,7 @@ conversation or thread. Notifications use Google push by default, with
 - Chat, history, threads, search, and uploads are the web client's own. File
   inputs open the system picker, with the camera app as an extra choice; the
   page uploads what is picked through its usual path (`POST /v1/files`).
-- Push is the sidecar's Web Push (`[push]`, sidecar `docs/API.md`). The
+- Push is the sidecar's Web Push (`[push]`, [sidecar API, "Web Push"](../sidecar/docs/API.md#web-push)). The
   app's push endpoint is registered at `POST /v1/push/subscribe` by
   the page itself, with the page's own bearer token.
 - No native iOS, no TWA. (A TWA could not hand pushes to the app.)
@@ -51,7 +51,7 @@ origin-restricted `addWebMessageListener` bridge:
    sidecar and unregisters from the distributor.
 
 The bearer token never leaves the page. When the operator has enabled
-session tickets (`/v1/session/irc-ticket`, `docs/INSTALL.md`), the web client
+session tickets (`/v1/session/irc-ticket`, [docs/INSTALL.md](../docs/INSTALL.md#reload-safe-sign-in-optional)), the web client
 keeps its revocable token in the WebView's DOM storage exactly as it does in
 a browser. With **Stay signed in** checked, that token survives Android
 killing the process. Without session tickets the session lives in memory
@@ -64,7 +64,7 @@ endpoint while the page is open, the app posts the service worker's
 ## Notification taps
 
 A tap starts `MainActivity` with action
-`chat.ircd.android.action.OPEN_CONVERSATION` with extras `conv` (`#channel`
+`com.decisionsciencecorp.toight.action.OPEN_CONVERSATION` with extras `conv` (`#channel`
 or `@peer`) and `msgid`, both from the push payload. `DeepLink.kt` validates
 them. Anything without a valid label, including intents from other apps,
 opens the start page.
@@ -83,7 +83,7 @@ opens instead.
 ## Runtime config
 
 Java properties, UTF-8, at most 16 KiB. See
-[org-chat.properties.example](org-chat.properties.example).
+[toight.properties.example](toight.properties.example).
 
 | Key | Required | Meaning |
 | --- | --- | --- |
@@ -95,14 +95,14 @@ app reads none, and the user signs in on the page.
 
 The app looks in two places, first match wins:
 
-1. `/sdcard/Android/data/<applicationId>/files/org-chat.properties`, which
+1. `/sdcard/Android/data/<applicationId>/files/toight.properties`, which
    is `Context.getExternalFilesDir(null)`. The default `applicationId` is
-   `chat.ircd.android`. Write it with adb (the directory exists after the
+   `com.decisionsciencecorp.toight`. Write it with adb (the directory exists after the
    app's first start):
 
    ```bash
-   adb shell am start -n chat.ircd.android/.MainActivity   # creates the directory
-   adb push org-chat.properties /sdcard/Android/data/chat.ircd.android/files/org-chat.properties
+   adb shell am start -n com.decisionsciencecorp.toight/.MainActivity   # creates the directory
+   adb push toight.properties /sdcard/Android/data/com.decisionsciencecorp.toight/files/toight.properties
    ```
 
    Or have an MDM write it there.
@@ -118,20 +118,20 @@ only, with no user CAs and no cleartext.
 
 ## Notification delivery
 
-Decided in Doc #2144. In the app, **Notification settings** (user menu) has a
+In the app, **Notification settings** (user menu) has a
 **Notification delivery** choice. Browsers never show it.
 
 - **Standard (Google push)**, the default. The normal build bundles
   UnifiedPush's embedded FCM distributor
   (`org.unifiedpush.android:embedded-fcm-distributor` 3.1.0,
-  `orgChat.fcm=true`). Because the sidecar signs with VAPID, the endpoint is
+  `toight.fcm=true`). Because the sidecar signs with VAPID, the endpoint is
   Google's FCM Web Push endpoint (`https://fcm.googleapis.com/...`) and no
   gateway is involved. The library does not read `google-services.json`, so
   the build needs no Firebase project and no file from the operator.
   `.gitignore` blocks `google-services.json` anyway. Never commit one, or any
   key. Standard always uses the embedded distributor, even when a
   UnifiedPush app is installed. It needs Google Play services. Without them
-  (or in a `-PorgChat.fcm=false` build) the setting says Standard is
+  (or in a `-Ptoight.fcm=false` build) the setting says Standard is
   unavailable and offers Private.
 - **Private (UnifiedPush)**, opt-in. The user installs a UnifiedPush
   distributor app, for example ntfy. With exactly one installed, the app uses
@@ -165,20 +165,20 @@ here do not cover Google's or a distributor's servers.
 Requires JDK 17 or later and the Android SDK (platform 36, build-tools for AGP 8.13).
 Versions are pinned: AGP 8.13.2, Kotlin 2.2.21, Gradle 8.14.3.
 
-The Gradle wrapper is not committed. Generate it once with a local Gradle
-8.14.x:
+The Gradle wrapper is committed (`gradlew`, `gradle/wrapper/`). It downloads
+Gradle 8.14.3 and checks the distribution's SHA-256 checksum:
 
 ```bash
 cd android
-gradle wrapper --gradle-version 8.14.3 \
-  --gradle-distribution-sha256-sum bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531
 ./gradlew :app:testDebugUnitTest :app:assembleDebug
 # APK: app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Flags (`-P...` or `gradle.properties`): `orgChat.fcm` (default `true`;
+There is no `gradlew.bat` for Windows.
+
+Flags (`-P...` or `gradle.properties`): `toight.fcm` (default `true`;
 `false` builds without Google code, leaving only Private delivery), and
-`orgChat.applicationId=<id>` to rebrand the package. The config path follows
+`toight.applicationId=<id>` to rebrand the package. The config path follows
 the id. The debug APK is signed with the host's debug key. Release signing is
 the operator's, and no keystore lives here.
 
@@ -217,11 +217,11 @@ notifications, taps, camera upload.
 ```
 android/
   settings.gradle.kts, build.gradle.kts, gradle.properties
-  org-chat.properties.example
+  toight.properties.example
   app/build.gradle.kts
   app/src/main/AndroidManifest.xml
   app/src/main/assets/webpush-shim.js       Push API shim for push.js
-  app/src/main/java/chat/ircd/android/
+  app/src/main/java/com/decisionsciencecorp/toight/
     MainActivity.kt     WebView, navigation policy, file inputs, taps
     ChatConfig.kt       runtime config parsing (pure JVM)
     ConfigFiles.kt      where the config file lives, import
@@ -237,3 +237,5 @@ android/
   app/src/test/java/...  JVM unit tests
   app/src/test/js/...    shim test (node)
 ```
+
+How the pieces fit together: [docs/dev/android.md](../docs/dev/android.md). Install steps for operators: [docs/INSTALL.md](../docs/INSTALL.md#6-android-app-optional).

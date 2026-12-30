@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end check against a real dsc-ircd binary.
 #
-#   IRCD_BIN=/path/to/ircd [SIDECAR_BIN=target/debug/ircd-history] tools/ircd_e2e.sh
+#   IRCD_BIN=/path/to/ircd [SIDECAR_BIN=target/debug/toight-sidecar] tools/ircd_e2e.sh
 #
 # Writes a temporary ircd config with event_log enabled and three lab accounts
 # (alice, bob, carol), starts ircd and the sidecar, drives two IRC clients with
@@ -12,7 +12,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 : "${IRCD_BIN:?set IRCD_BIN to a dsc-ircd binary}"
-SIDECAR_BIN="${SIDECAR_BIN:-$here/target/debug/ircd-history}"
+SIDECAR_BIN="${SIDECAR_BIN:-$here/target/debug/toight-sidecar}"
 [[ -x "$IRCD_BIN" ]] || { echo "IRCD_BIN not executable: $IRCD_BIN" >&2; exit 2; }
 [[ -x "$SIDECAR_BIN" ]] || {
     echo "sidecar binary not found: $SIDECAR_BIN (build it with: cargo build)" >&2
@@ -89,7 +89,7 @@ chmod 600 "$tmp/ircd.toml"
 cat >"$tmp/sidecar.toml" <<EOF
 bind = "127.0.0.1:$http_port"
 event_log = "$tmp/ircd-data/events.ndjson"
-db = "$tmp/history/ircd-history.sqlite3"
+db = "$tmp/history/toight-sidecar.sqlite3"
 accounts_file = "$tmp/ircd.toml"
 poll_ms = 50
 session_ttl_secs = 600

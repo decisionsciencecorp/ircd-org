@@ -1,4 +1,4 @@
-//! ircd-history: a history sidecar for dsc-ircd.
+//! toight-sidecar: the Toight service that runs beside dsc-ircd.
 //!
 //! It tails dsc-ircd's local NDJSON event log (`docs/EVENT-LOG.md` in the
 //! ircd repository), keeps DMs, thread replies, reactions, and channel
@@ -271,7 +271,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         scheduled = scheduled_worker.is_some(),
         persist_sessions = cfg.persist_sessions,
         link_previews = previews_worker.is_some(),
-        "ircd-history listening"
+        "toight-sidecar listening"
     );
     Ok(Running {
         addr,

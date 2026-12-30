@@ -1,17 +1,17 @@
 [package]
-name = "ircd-history"
+name = "toight-sidecar"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "History sidecar for dsc-ircd: DM archive, threads, and reactions from the event log"
+description = "Toight sidecar: history, search, files, and notifications beside dsc-ircd"
 publish = false
 
 [lib]
-name = "ircd_history"
+name = "toight_sidecar"
 path = "src/lib.rs"
 
 [[bin]]
-name = "ircd-history"
+name = "toight-sidecar"
 path = "src/main.rs"
 
 [dependencies]

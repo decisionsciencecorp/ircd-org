@@ -7,9 +7,10 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
-  <meta name="apple-mobile-web-app-title" content="Chat">
+  <meta name="apple-mobile-web-app-title" content="Toight">
+  <meta name="application-name" content="Toight">
   <meta name="referrer" content="no-referrer">
-  <title>Chat</title>
+  <title>Toight</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
   <link rel="manifest" href="/manifest.webmanifest">
@@ -17,13 +18,14 @@
   <script type="module" src="/js/ui/app.js"></script>
 </head>
 <body>
-  <noscript>This chat needs JavaScript.</noscript>
+  <noscript>Toight needs JavaScript.</noscript>
 
   <!-- Sign in -->
   <div id="login" class="login" data-testid="login-screen" hidden>
     <form id="login-form" class="login-card" data-testid="login-form" autocomplete="on" novalidate>
-      <h1 id="login-workspace" data-testid="login-workspace">Chat</h1>
-      <p class="login-sub">Sign in with your chat account.</p>
+      <div class="brand" data-testid="brand"><img src="/favicon.svg" alt="" width="32" height="32"><span id="brand-name">Toight</span></div>
+      <h1 id="login-workspace" data-testid="login-workspace">Toight</h1>
+      <p class="login-sub">Sign in with your Toight account.</p>
       <label for="login-account">Account</label>
       <input id="login-account" name="username" data-testid="login-account" autocomplete="username"
              autocapitalize="none" spellcheck="false" maxlength="64" required>
@@ -74,7 +76,8 @@
         </nav>
         <aside class="sidebar" data-testid="sidebar" aria-label="Conversations">
           <header class="sidebar-head">
-            <h1 id="workspace-name" data-testid="workspace-name">Chat</h1>
+            <img class="brand-mark" src="/favicon.svg" alt="Toight" title="Toight" width="26" height="26">
+            <h1 id="workspace-name" data-testid="workspace-name">Toight</h1>
             <button id="drawer-search" class="icon-btn drawer-search" data-testid="drawer-search" title="Search"
                     aria-label="Search" data-icon="search" hidden></button>
           </header>

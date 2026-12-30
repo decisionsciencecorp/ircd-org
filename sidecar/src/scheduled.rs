@@ -1359,7 +1359,7 @@ impl Link {
         let req = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
              Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\
-             Sec-WebSocket-Protocol: irc\r\nUser-Agent: ircd-history-scheduler\r\n\r\n",
+             Sec-WebSocket-Protocol: irc\r\nUser-Agent: toight-sidecar-scheduler\r\n\r\n",
             url.path,
             url.host_header()
         );

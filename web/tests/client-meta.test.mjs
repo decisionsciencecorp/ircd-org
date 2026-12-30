@@ -17,7 +17,7 @@ function makeClient({ ls = FULL_LS } = {}) {
   const sf = socketFactory();
   const events = [];
   const client = createClient({
-    config: { workspace: 'Org chat', ircUrl: '/irc', defaultChannels: [], allowInsecure: false },
+    config: { workspace: 'Toight', ircUrl: '/irc', defaultChannels: [], allowInsecure: false },
     location: { protocol: 'https:', host: 'chat.test' },
     createSocket: sf.create,
     storage: memoryStorage(),

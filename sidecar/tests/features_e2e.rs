@@ -15,8 +15,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ircd_history::push::{b64url, b64url_decode, decrypt, now_ms};
-use ircd_history::{clock, start, Config};
+use toight_sidecar::push::{b64url, b64url_decode, decrypt, now_ms};
+use toight_sidecar::{clock, start, Config};
 use ring::agreement::{EphemeralPrivateKey, ECDH_P256};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
@@ -256,7 +256,7 @@ async fn search(addr: SocketAddr, token: &str, q: &str) -> (u16, Value) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn org_chat_features_survive_restart() {
+async fn toight_features_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("ircd-data").join("events.ndjson");
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();

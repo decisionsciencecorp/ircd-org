@@ -202,7 +202,7 @@ function signedIn({ ls = ML_LS, nick = 'alice' } = {}) {
   const clock = createFakeClock();
   const sf = socketFactory();
   const client = createClient({
-    config: { workspace: 'Org chat', ircUrl: '/irc', defaultChannels: [], allowInsecure: false },
+    config: { workspace: 'Toight', ircUrl: '/irc', defaultChannels: [], allowInsecure: false },
     location: HTTPS,
     createSocket: sf.create,
     storage: memoryStorage(),
@@ -428,7 +428,7 @@ test('CAP NAK retry drops draft/multiline with echo-message', () => {
   const clock = createFakeClock();
   const sf = socketFactory();
   const client = createClient({
-    config: { workspace: 'Org chat', ircUrl: '/irc', defaultChannels: [], allowInsecure: false },
+    config: { workspace: 'Toight', ircUrl: '/irc', defaultChannels: [], allowInsecure: false },
     location: HTTPS,
     createSocket: sf.create,
     storage: memoryStorage(),

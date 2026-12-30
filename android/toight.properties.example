@@ -1,0 +1,12 @@
+# Android app runtime config (Java properties). Copy to toight.properties,
+# edit, and put it on the device (README.md, "Runtime config"). Do not commit
+# the real file.
+
+# Required. The HTTPS origin that serves web/public/ and /config.json: scheme,
+# host, and port if not 443. No path. The app loads nothing else in its view.
+origin=https://chat.example.com
+
+# Optional. Package name of the UnifiedPush distributor to use for Private
+# delivery when the user has not picked one yet. Without it the app uses the only installed
+# distributor, or asks.
+#unifiedpush_distributor=io.heckel.ntfy

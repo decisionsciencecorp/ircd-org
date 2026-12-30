@@ -335,13 +335,13 @@ test('service worker: install caches the shell; activate drops old shell caches 
   const w = loadWorker();
   await w.fire('install');
   assert.equal(w.skipped, true);
-  const cache = w.stores.get('chat-shell-v1');
+  const cache = w.stores.get('toight-shell-v1');
   assert.equal(cache.size, w.shell.length);
-  w.stores.set('chat-shell-v0', new Map());
-  w.stores.set('someone-else', new Map());
+  w.stores.set('toight-shell-v0', new Map());
+  w.stores.set('zz-other', new Map());
   await w.fire('activate');
   assert.equal(w.claimed, true);
-  assert.deepEqual([...w.stores.keys()].sort(), ['chat-shell-v1', 'someone-else']);
+  assert.deepEqual([...w.stores.keys()].sort(), ['toight-shell-v1', 'zz-other']);
 });
 
 test('service worker: handles shell GETs only; API, IRC, config, files go to the network untouched', async () => {
@@ -370,14 +370,14 @@ test('service worker: network first, cache as the offline fallback', async () =>
   // Online: fresh copy, and the cache is refreshed.
   const res = await w.fire('fetch', { request: w.request('/css/app.css') });
   assert.equal((await res).body, 'fresh /css/app.css');
-  assert.equal(w.stores.get('chat-shell-v1').get('/css/app.css').body, 'fresh /css/app.css');
+  assert.equal(w.stores.get('toight-shell-v1').get('/css/app.css').body, 'fresh /css/app.css');
   // Offline: the cached copy; a navigation to / gets the cached index.html.
   w.net.online = false;
   assert.equal((await w.fire('fetch', { request: w.request('/css/app.css') })).body, 'fresh /css/app.css');
   assert.equal((await w.fire('fetch', { request: w.request('/', { mode: 'navigate' }) })).body, 'cached /index.html');
   // Offline with nothing cached: the network error comes through.
-  w.stores.get('chat-shell-v1').delete('/index.html');
-  w.stores.get('chat-shell-v1').delete('/');
+  w.stores.get('toight-shell-v1').delete('/index.html');
+  w.stores.get('toight-shell-v1').delete('/');
   await assert.rejects(w.fire('fetch', { request: w.request('/', { mode: 'navigate' }) }), /Failed to fetch/);
 });
 
@@ -387,7 +387,7 @@ test('service worker: an error response is passed through but not cached', async
   w.net.ok = false;
   const res = await w.fire('fetch', { request: w.request('/js/ui/app.js') });
   assert.equal((await res).ok, false);
-  assert.equal(w.stores.get('chat-shell-v1').get('/js/ui/app.js').body, 'cached /js/ui/app.js');
+  assert.equal(w.stores.get('toight-shell-v1').get('/js/ui/app.js').body, 'cached /js/ui/app.js');
 });
 
 // ---------------------------------------------------------------- repo-wide guards
@@ -401,7 +401,7 @@ test('no innerHTML (or other HTML-string sinks) anywhere in the client', () => {
   }
 });
 
-test('Forward (#9051): the dialog and its test ids exist, wired through app.js', () => {
+test('Forward: the dialog and its test ids exist, wired through app.js', () => {
   const html = readFileSync(join(pub, 'index.html'), 'utf8');
   for (const id of ['forward-dialog', 'forward-filter', 'forward-targets', 'forward-note', 'forward-send', 'forward-cancel', 'forward-error']) {
     assert.match(html, new RegExp(`data-testid="${id}"`), id);

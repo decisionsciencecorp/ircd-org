@@ -1,4 +1,4 @@
-// Forward / share a message (#9051): core/forward.js, the quote fields of
+// Forward / share a message: core/forward.js, the quote fields of
 // messages.js and meta.js, client.sendForward, features.js wiring (targets,
 // sending, live quote resolution), and the quote card in messages-view.js.
 
@@ -384,7 +384,7 @@ async function boot({ setup = null, apiEnabled = true } = {}) {
   const api = createApi({ baseUrl: '/api', fetch: sc.fetch, setTimeout: clock.setTimeout });
   const sf = socketFactory();
   const client = createClient({
-    config: { workspace: 'Org chat', ircUrl: '/irc', apiUrl: '/api', defaultChannels: [], allowInsecure: false, apiEnabled },
+    config: { workspace: 'Toight', ircUrl: '/irc', apiUrl: '/api', defaultChannels: [], allowInsecure: false, apiEnabled },
     location: { protocol: 'https:', host: 'chat.test' },
     createSocket: sf.create,
     storage: memoryStorage(),

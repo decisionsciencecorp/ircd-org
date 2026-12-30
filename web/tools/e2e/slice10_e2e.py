@@ -4,7 +4,7 @@
 Local mode starts the same org-mode stack as features_e2e.py, with sidecar
 `[push]` pointed at a loopback mock push service:
 
-    IRCD_BIN=/path/to/ircd IRCD_HISTORY_BIN=/path/to/ircd-history \\
+    IRCD_BIN=/path/to/ircd TOIGHT_SIDECAR_BIN=/path/to/toight-sidecar \\
         python3 tools/e2e/slice10_e2e.py --shots e2e-shots
 
 Checks:
@@ -464,12 +464,12 @@ def main():
     args = ap.parse_args()
 
     ircd_bin = os.environ.get("IRCD_BIN")
-    hist_bin = os.environ.get("IRCD_HISTORY_BIN")
+    hist_bin = os.environ.get("TOIGHT_SIDECAR_BIN")
     if not ircd_bin or not os.access(ircd_bin, os.X_OK):
         print("set IRCD_BIN to an executable dsc-ircd binary", file=sys.stderr)
         return 2
     if not hist_bin or not os.access(hist_bin, os.X_OK):
-        print("set IRCD_HISTORY_BIN to an executable ircd-history binary", file=sys.stderr)
+        print("set TOIGHT_SIDECAR_BIN to an executable toight-sidecar binary", file=sys.stderr)
         return 2
 
     mock = MockPush()

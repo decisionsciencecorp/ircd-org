@@ -3,7 +3,7 @@
 import { normalizeChannelName } from './text.js';
 
 export const DEFAULT_CONFIG = Object.freeze({
-  workspace: 'Chat',
+  workspace: 'Toight',
   ircUrl: '/irc',
   apiUrl: '/api',
   defaultChannels: ['#general'],
@@ -28,6 +28,19 @@ export function normalizeConfig(raw) {
     // Lines per 10 s; keep below ircd's flood_lines_per_window.
     sendLimit: Number.isInteger(c.sendLimit) && c.sendLimit >= 5 && c.sendLimit <= 1000 ? c.sendLimit : DEFAULT_CONFIG.sendLimit,
   };
+}
+
+export const BRAND = 'Toight';
+
+/** True when the workspace name already is the product name. */
+export function isBrandName(workspace) {
+  return workspace.toLowerCase() === BRAND.toLowerCase();
+}
+
+/** Browser tab title: the workspace, then the product name. */
+export function pageTitle(workspace, alert = false) {
+  const name = isBrandName(workspace) ? BRAND : `${workspace} · ${BRAND}`;
+  return alert ? `● ${name}` : name;
 }
 
 /**

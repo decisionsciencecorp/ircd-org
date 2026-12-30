@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Slice 20 e2e: long and multi-paragraph messages stay one message.
 
-    IRCD_BIN=... IRCD_HISTORY_BIN=... python3 tools/e2e/slice20_e2e.py --shots dir
+    IRCD_BIN=... TOIGHT_SIDECAR_BIN=... python3 tools/e2e/slice20_e2e.py --shots dir
 
 Needs an org-mode ircd that offers `batch` and `draft/multiline` (the
 harness starts one). Checks:

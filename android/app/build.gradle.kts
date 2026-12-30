@@ -6,13 +6,13 @@ plugins {
 }
 
 // Standard notification delivery (Google push) bundles the embedded FCM
-// distributor; on by default. -PorgChat.fcm=false builds without it: only
+// distributor; on by default. -Ptoight.fcm=false builds without it: only
 // Private (UnifiedPush) delivery then (see README.md).
-val withFcm = providers.gradleProperty("orgChat.fcm").map { it != "false" }.getOrElse(true)
-val appId = providers.gradleProperty("orgChat.applicationId").getOrElse("chat.ircd.android")
+val withFcm = providers.gradleProperty("toight.fcm").map { it != "false" }.getOrElse(true)
+val appId = providers.gradleProperty("toight.applicationId").getOrElse("com.decisionsciencecorp.toight")
 
 android {
-    namespace = "chat.ircd.android"
+    namespace = "com.decisionsciencecorp.toight"
     compileSdk = 36
 
     defaultConfig {

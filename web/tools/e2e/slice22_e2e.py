@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Slice 22 e2e: rename a channel and keep its history and settings.
 
-    IRCD_BIN=... IRCD_HISTORY_BIN=... python3 tools/e2e/slice22_e2e.py --shots dir
+    IRCD_BIN=... TOIGHT_SIDECAR_BIN=... python3 tools/e2e/slice22_e2e.py --shots dir
 
 1. Setup: Alice creates a channel (operator), Bob joins it. Alice posts;
    Bob adds a bookmark, mutes the channel, and leaves a half-typed draft.

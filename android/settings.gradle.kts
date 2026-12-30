@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "org-chat-android"
+rootProject.name = "toight-android"
 include(":app")

@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use ircd_history::{start, Config};
+use toight_sidecar::{start, Config};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -525,7 +525,7 @@ async fn tickets_revoke_and_persistent_sessions_survive_restart() {
             .unwrap();
         assert_eq!(hashes.len(), 1, "bob's revoked session is gone");
         assert_ne!(hashes[0], alice);
-        assert_eq!(hashes[0], ircd_history::auth::token_hash(&alice));
+        assert_eq!(hashes[0], toight_sidecar::auth::token_hash(&alice));
     }
     let raw = std::fs::read(&db).unwrap();
     let needle = alice.as_bytes();

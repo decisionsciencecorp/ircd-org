@@ -81,7 +81,7 @@ async function boot({ sidecar = null, apiEnabled = true, isupport = ORG_005, nam
   const api = createApi({ baseUrl: '/api', fetch: sc.fetch, setTimeout: clock.setTimeout });
   const sf = socketFactory();
   const client = createClient({
-    config: { workspace: 'Org chat', ircUrl: '/irc', apiUrl: '/api', defaultChannels: [], allowInsecure: false, apiEnabled },
+    config: { workspace: 'Toight', ircUrl: '/irc', apiUrl: '/api', defaultChannels: [], allowInsecure: false, apiEnabled },
     location: HTTPS,
     createSocket: sf.create,
     storage: memoryStorage(),

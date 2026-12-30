@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Slice 15 e2e: Unreads / Catch Up, Threads view, quick switcher, sections.
 
-    IRCD_BIN=... IRCD_HISTORY_BIN=... python3 tools/e2e/slice15_e2e.py --shots dir
+    IRCD_BIN=... TOIGHT_SIDECAR_BIN=... python3 tools/e2e/slice15_e2e.py --shots dir
 
 1. Alice posts in two channels; Bob marks one read in Unreads, then all.
 2. A thread shows in Bob's Threads view; his inline reply and Alice's answer are live.

@@ -4,7 +4,7 @@
 Local mode starts org-mode ircd with session tickets, the history sidecar
 (tickets + scheduled send), and the gateway:
 
-    IRCD_BIN=/path/to/ircd IRCD_HISTORY_BIN=/path/to/ircd-history \\
+    IRCD_BIN=/path/to/ircd TOIGHT_SIDECAR_BIN=/path/to/toight-sidecar \\
         python3 tools/e2e/slice13_e2e.py --shots e2e-shots
 
 Checks:
@@ -57,7 +57,7 @@ from shell_e2e import (  # noqa: E402
     tid,
 )
 
-SESSION_KEY = "ircd-chat.session"
+SESSION_KEY = "toight.session"
 DRAFT_WAIT_MS = 1200
 
 
@@ -434,12 +434,12 @@ def main():
     args = ap.parse_args()
 
     ircd_bin = os.environ.get("IRCD_BIN")
-    hist_bin = os.environ.get("IRCD_HISTORY_BIN")
+    hist_bin = os.environ.get("TOIGHT_SIDECAR_BIN")
     if not ircd_bin or not os.access(ircd_bin, os.X_OK):
         print("set IRCD_BIN to an executable dsc-ircd binary", file=sys.stderr)
         return 2
     if not hist_bin or not os.access(hist_bin, os.X_OK):
-        print("set IRCD_HISTORY_BIN to an executable ircd-history binary", file=sys.stderr)
+        print("set TOIGHT_SIDECAR_BIN to an executable toight-sidecar binary", file=sys.stderr)
         return 2
 
     stack = FeatureStack(ircd_bin, hist_bin, keep=args.keep or os.environ.get("KEEP_TMP") == "1")

@@ -206,7 +206,7 @@ class GatewayTestCase(unittest.TestCase):
             irc_upstream=f"{scheme}://127.0.0.1:{up.port}/",
             allow_plain_upstream=scheme == "ws",
             api_upstream=kw.pop("api_upstream", f"http://127.0.0.1:{self.api.server_address[1]}"),
-            client_config={"workspace": "Org chat", "defaultChannels": ["#general"]},
+            client_config={"workspace": "Toight", "defaultChannels": ["#general"]},
             quiet=True,
             **kw,
         )
@@ -292,7 +292,7 @@ class StaticTests(GatewayTestCase):
         self.assertEqual(r.status, 200)
         self.assertEqual(r.getheader("Cache-Control"), "no-store")
         cfg = json.loads(body)
-        self.assertEqual(cfg["workspace"], "Org chat")
+        self.assertEqual(cfg["workspace"], "Toight")
         self.assertEqual(cfg["ircUrl"], "/irc")
         self.assertEqual(cfg["apiUrl"], "/api")
         self.assertEqual(cfg["defaultChannels"], ["#general"])

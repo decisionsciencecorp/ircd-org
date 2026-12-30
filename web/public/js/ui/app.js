@@ -5,7 +5,7 @@
 import { createApi } from '../core/api.js';
 import { bookmarkHost } from '../core/bookmarks.js';
 import { createClient } from '../core/client.js';
-import { normalizeConfig } from '../core/config.js';
+import { isBrandName, normalizeConfig, pageTitle } from '../core/config.js';
 import { createCustomEmoji, createRecents, searchEmoji } from '../core/emoji.js';
 import { createFeatures, NOTICES } from '../core/features.js';
 import { formatTime } from '../core/format.js';
@@ -106,7 +106,7 @@ const TOUCH = window.matchMedia('(hover: none)');
 
 function safeStorage() {
   try {
-    const k = '__ircd_chat_probe__';
+    const k = '__toight_probe__';
     window.localStorage.setItem(k, '1');
     window.localStorage.removeItem(k);
     return window.localStorage;
@@ -118,7 +118,7 @@ function safeStorage() {
 /** sessionStorage, or null where it is blocked. */
 function safeSessionStorage() {
   try {
-    const k = '__ircd_chat_probe__';
+    const k = '__toight_probe__';
     window.sessionStorage.setItem(k, '1');
     window.sessionStorage.removeItem(k);
     return window.sessionStorage;
@@ -258,7 +258,8 @@ async function main() {
     resuming: false, // signing back in with a stored session after a reload
   };
 
-  document.title = config.workspace;
+  document.title = pageTitle(config.workspace);
+  $('brand-name').hidden = isBrandName(config.workspace);
   setText($('login-workspace'), config.workspace);
   setText($('workspace-name'), config.workspace);
 
@@ -2763,7 +2764,7 @@ async function main() {
   // do-not-disturb rule as desktop notifications (features side.tabAlert).
   client.subscribe((_s, ev) => {
     if (ev.type !== 'change') return;
-    const title = features.tabAlert() ? `● ${config.workspace}` : config.workspace;
+    const title = pageTitle(config.workspace, features.tabAlert());
     if (document.title !== title) document.title = title;
   });
   function conversationSeen() {
@@ -4036,5 +4037,5 @@ async function main() {
 }
 
 main().catch((e) => {
-  console.error('chat failed to start', e);
+  console.error('Toight failed to start', e);
 });

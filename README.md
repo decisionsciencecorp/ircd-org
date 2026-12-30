@@ -1,37 +1,83 @@
-# ircd-org
+# Toight
 
-The companion to [dsc-ircd](https://github.com/decisionsciencecorp/ircd): one history sidecar, plus the Slack-like web client that talks to it.
+Toight is self-hosted team chat. It runs on top of [dsc-ircd](https://github.com/decisionsciencecorp/ircd), an IRC server, and adds what a team expects from chat today: message history, direct and group messages, threads, reactions, search, files, notifications, and a web and Android client.
 
-dsc-ircd stays the IRC server. This repository holds everything that sits beside it for a private org chat:
+IRC carries the live messages. A companion service, the Toight sidecar, reads dsc-ircd's event log and stores and serves everything IRC does not keep. Everything runs on your own servers.
 
-| Path | What it is |
-|------|------------|
-| `sidecar/` | `ircd-history`. A separate process. It reads the daemon's event log and serves DM history, threads, reactions, unread, Activity, search, files, edits, pins, and saves over a JSON API. |
-| `web/` | The browser client. Static HTML, CSS, and plain ES modules under `web/public/`. An optional Python gateway can serve those files and, on one host, proxy `/irc` and `/api`. |
+## Features
 
-The web pages are static files. Any HTTP server can serve `web/public/`. Chat itself needs two backends the page can reach: a WebSocket to dsc-ircd, and HTTP to the sidecar. Those backends can live on the same machine as the pages, or on another machine.
+| Area | What you get |
+|------|--------------|
+| Conversations | Public and private channels, direct messages (also to people who are offline), group DMs of up to nine people |
+| Messages | Threads (optionally also posted to the channel), reactions, edits and deletes, formatting, long multi-paragraph messages, forwarding, message links, link previews |
+| Staying on top | Unread markers and counts, an Unreads view with Catch Up, a Threads view, Activity (mentions, replies, reactions, keywords), saved messages, reminders |
+| Mentions | `@person`, user groups (`@oncall`), `@channel`, `@everyone`, `@here`, keyword alerts |
+| Writing | Drafts kept across devices, scheduled send, slash commands, emoji and custom emoji, typing indicators |
+| Finding things | Full-text search with `in:`, `from:`, date, and `has:` filters; Files and Pins tabs; conversation bookmarks |
+| People | Profiles with display name, title, time zone, avatar, and custom status |
+| Notifications | Web Push and Android push, per-conversation levels, mute, do-not-disturb, quiet hours |
+| Organizing | Custom sidebar sections, quick switcher, keyboard shortcuts |
+| Moderation | Channel operators, kick and ban, channel descriptions, read-only archived channels, channel rename that keeps history |
+| Clients | A web client that installs as an app (PWA) on desktop and mobile, and an Android app |
+
+The [user guide](docs/user/README.md) explains each feature.
+
+## Components
+
+| Component | Path | What it is |
+|-----------|------|------------|
+| Toight sidecar (`toight-sidecar`) | [`sidecar/`](sidecar/README.md) | A Rust service beside dsc-ircd. Reads the event log and serves history, threads, search, files, notifications, and the rest over an authenticated JSON API. |
+| Toight web client | [`web/`](web/README.md) | Static HTML, CSS, and plain JavaScript modules. No build step. Includes an optional Python gateway that serves the client and proxies to dsc-ircd and the sidecar on one origin. |
+| Toight Android app | [`android/`](android/README.md) | The web client in a native shell, with background notifications. |
+| dsc-ircd | [separate repository](https://github.com/decisionsciencecorp/ircd) (`org-chat` branch) | The IRC server. Not part of this repository. |
+
+How they fit together: [docs/dev/architecture.md](docs/dev/architecture.md).
+
+## Quick start
+
+This outline assumes Linux, a Rust toolchain, Python 3, and a host name with a TLS certificate. The full guide is [docs/INSTALL.md](docs/INSTALL.md); check [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) first.
+
+1. Build dsc-ircd from its `org-chat` branch. In its config, turn on `[event_log]` and `[org]`, add a WSS listener, set `[websocket] allowed_origins` to your page origin (for example `https://chat.example.com`), and add `[[accounts]]`.
+2. Build and configure the sidecar:
+
+   ```bash
+   cd sidecar
+   cargo build --release
+   sudo mkdir -p /etc/toight
+   sudo cp config.example.toml /etc/toight/sidecar.toml   # edit event_log, db, accounts_file
+   ./target/release/toight-sidecar --config /etc/toight/sidecar.toml
+   ```
+
+   Run it as the same Unix user as dsc-ircd.
+3. Serve the web client and connect it to both backends, for example with the included gateway behind your TLS terminator:
+
+   ```bash
+   # from the repository root, in a second shell
+   python3 web/gateway/gateway.py \
+     --listen 127.0.0.1:8080 \
+     --irc-upstream wss://127.0.0.1:7668/ \
+     --api-upstream http://127.0.0.1:7680
+   ```
+
+4. Open `https://chat.example.com/` and sign in with an account from `[[accounts]]`.
+
+To try everything on one machine first, follow [docs/dev/development.md](docs/dev/development.md#run-a-local-stack).
 
 ## Documentation
 
-| Guide | Read it for |
-|-------|-------------|
-| [Requirements](docs/REQUIREMENTS.md) | What must already be true before you install anything from this repo |
-| [Install](docs/INSTALL.md) | Monolith on one host, or web client on a separate host such as multihost |
-| [Sidecar README](sidecar/README.md) | What the history sidecar stores and how to run it |
-| [Sidecar API](sidecar/docs/API.md) | JSON routes |
-| [Web client README](web/README.md) | What the browser client does |
-| [Client gateway deploy](web/docs/DEPLOY.md) | The optional same-host gateway |
-
-The daemon side — turning the event log on, listing browser origins, and the list of sidecars — is documented in the ircd repository: [Sidecars](https://github.com/decisionsciencecorp/ircd/blob/org-chat/docs/SIDECARS.md).
-
-## Two install shapes
-
-**Monolith.** One host runs dsc-ircd, `ircd-history`, and either the gateway or another HTTP server. The browser talks to one origin. `/irc` and `/api` are same-origin paths.
-
-**Split web.** The pages are served from a different host, for example a multihost site whose document root is `web/public/`. `/config.json` on that site names the IRC WebSocket URL and the sidecar API URL. The daemon lists that page origin in `allowed_origins`. The sidecar sets `cors_origin` to that same origin, and a TLS terminator sits in front of the sidecar because the sidecar itself speaks plain HTTP on loopback.
-
-Details and the exact config keys are in [docs/INSTALL.md](docs/INSTALL.md).
+| Guide | For |
+|-------|-----|
+| [User guide](docs/user/README.md) | People who use Toight |
+| [Requirements](docs/REQUIREMENTS.md) | What you need before installing |
+| [Install](docs/INSTALL.md) | Installing on one host, or with the web client on a separate host |
+| [Developer and operator docs](docs/dev/README.md) | Architecture, configuration, operations, security, troubleshooting, development |
+| [Sidecar API](sidecar/docs/API.md) | Every HTTP route of the sidecar |
+| [All documentation](docs/README.md) | The full index |
+| [Contributing](CONTRIBUTING.md) | How to propose changes |
+| [Security](SECURITY.md) | How to report a vulnerability |
 
 ## License
 
-See [LICENSE](LICENSE), [LICENSE-AGPL-3.0](LICENSE-AGPL-3.0), and [LICENSE-CC-BY-SA-4.0](LICENSE-CC-BY-SA-4.0).
+Program source (`sidecar/src/`, `sidecar/tests/`, `sidecar/tools/`, `sidecar/Cargo.toml`, `sidecar/Cargo.lock`, `web/public/js/`, `web/gateway/`, `web/tests/`, `web/tools/`) is licensed under the GNU Affero General Public License, version 3 only ([LICENSE-AGPL-3.0](LICENSE-AGPL-3.0)). Everything else, including this documentation, is licensed under Creative Commons Attribution-ShareAlike 4.0 ([LICENSE-CC-BY-SA-4.0](LICENSE-CC-BY-SA-4.0)). [LICENSE](LICENSE) is the authoritative statement of which license covers which files.
+
+Copyright (c) 2026 Decision Science Corp.

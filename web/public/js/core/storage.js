@@ -4,7 +4,7 @@
 
 import { casefold } from './irc.js';
 
-const PREFIX = 'ircd-chat:v1:channels:';
+const PREFIX = 'toight:v1:channels:';
 const MAX_REMEMBERED = 100;
 
 export function memoryStorage() {

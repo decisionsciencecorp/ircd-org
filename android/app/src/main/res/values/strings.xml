@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Chat</string>
+    <string name="app_name">Toight</string>
     <string name="channel_messages">Messages and mentions</string>
     <string name="channel_messages_description">Direct messages, mentions, followed threads, and conversations set to all new messages.</string>
 
-    <string name="setup_title">Set up chat</string>
-    <string name="setup_missing">No config file yet.\n\nYour operator writes it to\n%1$s\n\nor gives you a file to pick below. It names the chat address, for example:\n\norigin=https://chat.example.com</string>
+    <string name="setup_title">Set up Toight</string>
+    <string name="setup_missing">No config file yet.\n\nYour operator writes it to\n%1$s\n\nor gives you a file to pick below. It names your Toight address, for example:\n\norigin=https://chat.example.com</string>
     <string name="setup_invalid">The config file at\n%1$s\nis not usable: %2$s.</string>
     <string name="setup_pick">Choose config file</string>
     <string name="setup_retry">Try again</string>
@@ -13,7 +13,7 @@
     <string name="no_file_picker">No app on this device can pick files.</string>
 
     <string name="choose_files">Choose files</string>
-    <string name="downloads_unsupported">Downloading files is not available in the app yet. Open the chat in a browser to download.</string>
+    <string name="downloads_unsupported">Downloading files is not available in the app yet. Open Toight in a browser to download.</string>
 
     <string name="pick_distributor">Deliver notifications with</string>
     <string name="no_distributor_title">Private delivery needs a push app</string>

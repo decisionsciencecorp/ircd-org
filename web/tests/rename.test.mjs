@@ -319,7 +319,7 @@ async function boot({ sc = renameSidecar(), ls = LS, apiEnabled = true, storage 
   const api = createApi({ baseUrl: '/api', fetch: sc.fetch, setTimeout: clock.setTimeout });
   const sf = socketFactory();
   const client = createClient({
-    config: { workspace: 'Org chat', ircUrl: '/irc', apiUrl: '/api', defaultChannels: [], allowInsecure: false, apiEnabled },
+    config: { workspace: 'Toight', ircUrl: '/irc', apiUrl: '/api', defaultChannels: [], allowInsecure: false, apiEnabled },
     location: HTTPS,
     createSocket: sf.create,
     storage,
@@ -372,7 +372,7 @@ test('RENAME from another operator: state, draft, memory, aliases, and a catch-u
   assert.equal(features.resolveChannel('@bob'), '@bob');
   const ev = t.events.find((e) => e.type === 'renamed');
   assert.deepEqual({ ...ev }, { type: 'renamed', from: '#old', to: '#new', by: 'bob', self: false, redirect: false });
-  assert.deepEqual(JSON.parse(t.storage.getItem('ircd-chat:v1:channels:alice')), ['#general', '#new']);
+  assert.deepEqual(JSON.parse(t.storage.getItem('toight:v1:channels:alice')), ['#general', '#new']);
   assert.equal(features.moderation.description('#new'), 'The old one');
 
   // The sidecar lags: until it lists #new, membership is unknown, then everything reloads.
@@ -470,14 +470,14 @@ test('non-operators, archived channels, group DMs and servers without the cap ca
 
 test('FAIL JOIN CHANNEL_RENAMED and 470 redirect remembered channels', async () => {
   const storage = memoryStorage();
-  storage.setItem('ircd-chat:v1:channels:alice', JSON.stringify(['#gone']));
+  storage.setItem('toight:v1:channels:alice', JSON.stringify(['#gone']));
   const t = await boot({ storage });
   const { s, state, client } = t;
   assert.ok(s.sent.includes('JOIN #gone'));
   s.recv(':srv FAIL JOIN CHANNEL_RENAMED #gone #here :Channel has been renamed');
   assert.equal(s.last(), 'JOIN #here');
   assert.match(t.lastToast(), /#gone is now called #here/);
-  assert.deepEqual(JSON.parse(storage.getItem('ircd-chat:v1:channels:alice')).includes('#here'), true);
+  assert.deepEqual(JSON.parse(storage.getItem('toight:v1:channels:alice')).includes('#here'), true);
   assert.equal(t.features.resolveChannel('#gone'), '#here');
   // Without the cap the server forwards (470) and joins us itself: no JOIN from us.
   const before = s.sent.length;

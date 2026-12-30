@@ -2,7 +2,7 @@
 """Slice 19 e2e: notification settings, keyword alerts, following threads,
 others' paused state, and the Android notification delivery setting.
 
-    IRCD_BIN=... IRCD_HISTORY_BIN=... python3 tools/e2e/slice19_e2e.py --shots dir
+    IRCD_BIN=... TOIGHT_SIDECAR_BIN=... python3 tools/e2e/slice19_e2e.py --shots dir
 
 The stack runs with sidecar `[push]` pointed at a loopback mock push service
 (as slice10_e2e.py). Bob gets two kinds of alerts, both checked:

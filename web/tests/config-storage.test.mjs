@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { credentialsAllowed, DEFAULT_CONFIG, normalizeConfig, resolveIrcUrl } from '../public/js/core/config.js';
+import { BRAND, credentialsAllowed, DEFAULT_CONFIG, isBrandName, pageTitle, normalizeConfig, resolveIrcUrl } from '../public/js/core/config.js';
 import { createChannelMemory, memoryStorage } from '../public/js/core/storage.js';
 
 test('normalizeConfig fills defaults and sanitizes', () => {
@@ -17,12 +17,12 @@ test('normalizeConfig fills defaults and sanitizes', () => {
   assert.equal(normalizeConfig({ sendLimit: 2 }).sendLimit, 24);
   assert.equal(normalizeConfig({ sendLimit: '100' }).sendLimit, 24);
   const c = normalizeConfig({
-    workspace: '  Org chat ',
+    workspace: '  Toight ',
     ircUrl: 'wss://irc.example/irc',
     defaultChannels: ['general', '#General', '#ops', '', 42],
     allowInsecure: 'true',
   });
-  assert.equal(c.workspace, 'Org chat');
+  assert.equal(c.workspace, 'Toight');
   assert.equal(c.ircUrl, 'wss://irc.example/irc');
   assert.deepEqual(c.defaultChannels, ['#general', '#General', '#ops', '#42']);
   assert.equal(c.allowInsecure, false, 'only boolean true enables insecure');
@@ -75,12 +75,12 @@ test('channel memory tolerates missing or broken storage', () => {
   none.add('a', '#x');
   assert.deepEqual(none.load('a'), []);
   const store = memoryStorage();
-  store.setItem('ircd-chat:v1:channels:a', '{broken');
+  store.setItem('toight:v1:channels:a', '{broken');
   const mem = createChannelMemory(store);
   assert.deepEqual(mem.load('a'), []);
-  store.setItem('ircd-chat:v1:channels:a', JSON.stringify(['#ok', 'bad', 3]));
+  store.setItem('toight:v1:channels:a', JSON.stringify(['#ok', 'bad', 3]));
   assert.deepEqual(mem.load('a'), ['#ok']);
-  store.setItem('ircd-chat:v1:channels:a', JSON.stringify({ not: 'a list' }));
+  store.setItem('toight:v1:channels:a', JSON.stringify({ not: 'a list' }));
   assert.deepEqual(mem.load('a'), []);
   const throwing = {
     getItem: () => null,
@@ -90,4 +90,13 @@ test('channel memory tolerates missing or broken storage', () => {
   };
   createChannelMemory(throwing).add('a', '#x');
   assert.deepEqual(createChannelMemory(store).load(''), []);
+});
+
+test('pageTitle carries the Toight brand', () => {
+  assert.equal(DEFAULT_CONFIG.workspace, BRAND);
+  assert.equal(isBrandName('toight'), true);
+  assert.equal(isBrandName('Acme'), false);
+  assert.equal(pageTitle('Toight'), 'Toight');
+  assert.equal(pageTitle('Acme'), 'Acme · Toight');
+  assert.equal(pageTitle('Acme', true), '● Acme · Toight');
 });

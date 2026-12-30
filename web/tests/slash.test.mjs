@@ -37,7 +37,7 @@ function connected({ ls = LS, ack = ACK } = {}) {
   const clock = createFakeClock();
   const sf = socketFactory();
   const client = createClient({
-    config: { workspace: 'Org chat', ircUrl: '/irc', defaultChannels: ['#general'], allowInsecure: false },
+    config: { workspace: 'Toight', ircUrl: '/irc', defaultChannels: ['#general'], allowInsecure: false },
     location: { protocol: 'https:', host: 'chat.test' },
     createSocket: sf.create,
     storage: memoryStorage(),

@@ -1,10 +1,154 @@
-# ircd-history HTTP API
+# toight-sidecar HTTP API
 
-JSON over HTTP/1.1. Every response body is JSON. Errors look like:
+`toight-sidecar` serves Toight's JSON API next to the dsc-ircd IRC server.
+It reads the server's event log for history and serves it to signed-in
+accounts, along with per-account data (read markers, drafts, preferences,
+and so on).
+
+JSON over HTTP/1.1. Response bodies are JSON, with these exceptions:
+binary downloads (files, emoji, avatars, preview images), empty `204`
+answers, an empty `405` for a known route with the wrong method, and a
+plain-text `413` when a body is over a route's size limit. Errors look like:
 
 ```json
 {"error": "missing or invalid bearer token"}
 ```
+
+## Contents
+
+- [Route index](#route-index)
+- [Transport](#transport)
+- [Authentication](#authentication)
+- [Conversations and visibility](#conversations-and-visibility)
+- [Message object](#message-object)
+- [Routes](#routes): sessions, DMs, channel tags, threads
+- [Directory and conversations](#directory-and-conversations)
+- [Unread markers](#unread-markers)
+- [Activity](#activity)
+- [User groups](#user-groups)
+- [Search](#search)
+- [Files](#files)
+- [Custom emoji](#custom-emoji)
+- [Profiles](#profiles)
+- [Edits and deletes](#edits-and-deletes)
+- [Forwarded messages](#forwarded-messages)
+- [Link previews](#link-previews)
+- [Pins](#pins)
+- [Bookmarks](#bookmarks)
+- [Saves](#saves)
+- [Drafts and sent](#drafts-and-sent)
+- [Scheduled send](#scheduled-send)
+- [Reminders](#reminders)
+- [Group DMs](#group-dms)
+- [Mutes and do-not-disturb](#mutes-and-do-not-disturb)
+- [Sidebar sections](#sidebar-sections)
+- [Web Push](#web-push)
+- [Change feed](#change-feed)
+- [Status codes](#status-codes)
+
+## Route index
+
+Every route the sidecar serves, in the order documented below. All routes
+are always registered. Every route except `GET /health` and
+`POST /v1/session` needs a bearer token. Scheduled send routes answer `404`
+unless `irc_upstream` (with `session_secret_file`) is configured, push
+routes unless `[push]` is configured, and `POST /v1/session/irc-ticket`
+unless `session_secret_file` is configured.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | [`/health`](#get-health) | Liveness check (no auth) |
+| `POST` | [`/v1/session`](#post-v1session) | Sign in; get a bearer token |
+| `DELETE` | [`/v1/session`](#delete-v1session) | Sign out (revoke the token) |
+| `POST` | [`/v1/session/irc-ticket`](#post-v1sessionirc-ticket) | Mint an IRC session ticket |
+| `GET` | [`/v1/dms`](#get-v1dms) | List the caller's DM conversations |
+| `GET` | [`/v1/dms/{peer}/messages`](#get-v1dmspeermessagesbeforemsgidlimitn) | Page of a DM conversation |
+| `GET` | [`/v1/channels/{channel}/tags`](#get-v1channelschanneltagsmsgidsabc) | Thread, reaction, and edit state for channel messages |
+| `GET` | [`/v1/threads/{msgid}`](#get-v1threadsmsgidlimitn) | A message and its replies |
+| `GET` | [`/v1/threads`](#get-v1threadsbeforemsgidlimitn) | Threads the caller follows |
+| `POST` | [`/v1/threads/{msgid}/read`](#post-v1threadsmsgidread) | Mark a thread read |
+| `PUT` | [`/v1/threads/{msgid}/follow`](#put-v1threadsmsgidfollow) | Follow a thread |
+| `DELETE` | [`/v1/threads/{msgid}/follow`](#delete-v1threadsmsgidfollow) | Unfollow a thread |
+| `GET` | [`/v1/threads/following`](#get-v1threadsfollowinglimitn) | Compact follow state |
+| `GET` | [`/v1/people`](#get-v1people) | Account names and who is paused |
+| `GET` | [`/v1/channels`](#get-v1channels) | The caller's channels |
+| `GET` | [`/v1/channels/details`](#get-v1channelsdetails) | The caller's channels with metadata |
+| `PUT` | [`/v1/channels/{channel}/meta`](#put-v1channelschannelmeta) | Set a channel description (operators) |
+| `GET` | [`/v1/channels/{channel}/members`](#get-v1channelschannelmembers) | Channel members and operators |
+| `GET` | [`/v1/channels/renames`](#get-v1channelsrenames) | Earlier names of the caller's channels |
+| `GET` | [`/v1/messages`](#get-v1messagesconvconvbeforemsgidlimitntop_level1) | Page of any visible conversation |
+| `GET` | [`/v1/messages/{msgid}/context`](#get-v1messagesmsgidcontextlimitn) | Messages around one message |
+| `GET` | [`/v1/unread`](#get-v1unread) | Unread and mention counts per conversation |
+| `POST` | [`/v1/read`](#post-v1read) | Move a read marker forward |
+| `POST` | [`/v1/unread`](#post-v1unread) | Mark from a message on as unread |
+| `GET` | [`/v1/unreads/feed`](#get-v1unreadsfeedinclude_muted0limit_per_conv50) | Unread messages grouped by conversation |
+| `POST` | [`/v1/read/all`](#post-v1readall) | Mark everything read |
+| `GET` | [`/v1/activity`](#get-v1activitybeforeidlimitn) | Activity items (mentions, replies, reactions) |
+| `POST` | [`/v1/activity/read`](#post-v1activityread) | Mark all Activity items read |
+| `GET` | [`/v1/groups`](#get-v1groups) | List user groups |
+| `PUT` | [`/v1/groups/{handle}`](#put-v1groupshandle) | Create or replace a user group (admins) |
+| `DELETE` | [`/v1/groups/{handle}`](#delete-v1groupshandle) | Delete a user group (admins) |
+| `GET` | [`/v1/search`](#get-v1searchqquerylimitnoffsetn) | Full-text message search |
+| `POST` | [`/v1/files`](#post-v1filesconvconvnamefilename) | Upload a file |
+| `GET` | [`/v1/files/{id}`](#get-v1filesid) | Download a file |
+| `GET` | [`/v1/files`](#get-v1filesconvconvlimitn) | Files in a conversation |
+| `DELETE` | [`/v1/files/{id}`](#delete-v1filesid) | Delete your upload |
+| `GET` | [`/v1/emoji`](#get-v1emoji) | List custom emoji |
+| `POST` | [`/v1/emoji`](#post-v1emoji) | Upload a custom emoji |
+| `GET` | [`/v1/emoji/{name}/image`](#get-v1emojinameimage) | Custom emoji image |
+| `DELETE` | [`/v1/emoji/{name}`](#delete-v1emojiname) | Delete your custom emoji |
+| `GET` | [`/v1/profiles`](#get-v1profiles) | Every profile |
+| `PUT` | [`/v1/profile`](#put-v1profile) | Update your profile |
+| `PUT` | [`/v1/profile/status`](#put-v1profilestatus) | Set your status |
+| `DELETE` | [`/v1/profile/status`](#delete-v1profilestatus) | Clear your status |
+| `PUT` | [`/v1/profile/avatar`](#put-v1profileavatar) | Upload your avatar |
+| `DELETE` | [`/v1/profile/avatar`](#delete-v1profileavatar) | Remove your avatar |
+| `GET` | [`/v1/profiles/{account}/avatar`](#get-v1profilesaccountavatar) | An account's avatar image |
+| `GET` | [`/v1/quotes`](#get-v1quotesmsgidsabc) | Quotes of forwarded messages |
+| `DELETE` | [`/v1/messages/{msgid}/previews`](#delete-v1messagesmsgidpreviews) | Remove link previews from your message |
+| `GET` | [`/v1/previews/images/{id}`](#get-v1previewsimagesid) | Link preview image |
+| `GET` | [`/v1/preferences/link-previews`](#get-v1preferenceslink-previews) | Your link preview setting |
+| `PUT` | [`/v1/preferences/link-previews`](#put-v1preferenceslink-previews) | Change your link preview setting |
+| `PUT` | [`/v1/pins/{msgid}`](#put-v1pinsmsgid) | Pin a message |
+| `DELETE` | [`/v1/pins/{msgid}`](#delete-v1pinsmsgid) | Unpin a message |
+| `GET` | [`/v1/pins`](#get-v1pinsconvconv) | Pins in a conversation |
+| `GET` | [`/v1/bookmarks`](#get-v1bookmarksconvconv) | Bookmarks in a conversation |
+| `POST` | [`/v1/bookmarks`](#post-v1bookmarks) | Add a bookmark |
+| `DELETE` | [`/v1/bookmarks/{id}`](#delete-v1bookmarksid) | Remove a bookmark |
+| `PUT` | [`/v1/saves/{msgid}`](#put-v1savesmsgid) | Save a message |
+| `DELETE` | [`/v1/saves/{msgid}`](#delete-v1savesmsgid) | Unsave a message |
+| `GET` | [`/v1/saves`](#get-v1savesbeforeidlimitn) | Your saved messages |
+| `GET` | [`/v1/drafts`](#get-v1drafts) | Your drafts |
+| `PUT` | [`/v1/drafts`](#put-v1drafts) | Save or clear a draft |
+| `DELETE` | [`/v1/drafts`](#delete-v1draftsconvconvreply_tomsgid) | Delete a draft |
+| `GET` | [`/v1/sent`](#get-v1sentbeforeidlimitn) | Your sent messages |
+| `GET` | [`/v1/scheduled`](#get-v1scheduledstatusstatus) | Your scheduled messages |
+| `POST` | [`/v1/scheduled`](#post-v1scheduled) | Schedule a message |
+| `PATCH` | [`/v1/scheduled/{id}`](#patch-v1scheduledid) | Edit, reschedule, or send now |
+| `DELETE` | [`/v1/scheduled/{id}`](#delete-v1scheduledid) | Cancel or remove a scheduled message |
+| `GET` | [`/v1/reminders`](#get-v1remindersstatestate) | Your reminders |
+| `POST` | [`/v1/reminders`](#post-v1reminders) | Create a reminder |
+| `PATCH` | [`/v1/reminders/{id}`](#patch-v1remindersid) | Complete, reschedule, or edit a reminder |
+| `DELETE` | [`/v1/reminders/{id}`](#delete-v1remindersid) | Delete a reminder |
+| `POST` | [`/v1/group-dms`](#post-v1group-dms) | Create (or reuse) a group DM |
+| `GET` | [`/v1/group-dms`](#get-v1group-dms) | Your group DMs |
+| `GET` | [`/v1/group-dms/{conv}`](#get-v1group-dmsconv) | One group DM |
+| `PATCH` | [`/v1/group-dms/{conv}`](#patch-v1group-dmsconv) | Rename a group DM |
+| `GET` | [`/v1/mutes`](#get-v1mutes) | Your mutes |
+| `PUT` | [`/v1/mutes/{conv}`](#put-v1mutesconv) | Mute a conversation |
+| `DELETE` | [`/v1/mutes/{conv}`](#delete-v1mutesconv) | Unmute a conversation |
+| `GET` | [`/v1/preferences/notifications`](#get-v1preferencesnotifications) | Your notification preferences |
+| `PUT` | [`/v1/preferences/notifications`](#put-v1preferencesnotifications) | Update notification preferences |
+| `GET` | [`/v1/notify-levels`](#get-v1notify-levels) | Your per-conversation notify levels |
+| `PUT` | [`/v1/notify-levels/{conv}`](#put-v1notify-levelsconv) | Set a conversation's notify level |
+| `DELETE` | [`/v1/notify-levels/{conv}`](#delete-v1notify-levelsconv) | Clear a conversation's notify level |
+| `GET` | [`/v1/sidebar/sections`](#get-v1sidebarsections) | Your sidebar sections |
+| `PUT` | [`/v1/sidebar/sections`](#put-v1sidebarsections) | Replace your sidebar sections |
+| `GET` | [`/v1/push/vapid-public-key`](#get-v1pushvapid-public-key) | VAPID public key (`[push]` only) |
+| `POST` | [`/v1/push/subscribe`](#post-v1pushsubscribe) | Add a push subscription (`[push]` only) |
+| `DELETE` | [`/v1/push/subscribe/{id}`](#delete-v1pushsubscribeid) | Remove a push subscription (`[push]` only) |
+| `GET` | [`/v1/push/subscriptions`](#get-v1pushsubscriptions) | Your push subscriptions (`[push]` only) |
+| `GET` | [`/v1/changes`](#get-v1changessincecursorwaitsecsclientid) | Long poll for change hints |
 
 ## Transport
 
@@ -15,9 +159,11 @@ JSON over HTTP/1.1. Every response body is JSON. Errors look like:
   whose `Origin` matches it exactly. Preflight (`OPTIONS` with
   `Access-Control-Request-Method`) is answered with `204`. Allowed methods are
   `GET, POST, PUT, PATCH, DELETE`; allowed headers are
-  `authorization, content-type, x-dsc-client` (see [Change feed](#change-feed)).
-  Responses to the allowed origin also carry
+  `authorization, content-type, x-dsc-client` (see [Change feed](#change-feed));
+  a preflight also carries `Access-Control-Max-Age: 600`. Responses to the
+  allowed origin also carry
   `Access-Control-Expose-Headers: content-disposition` (for file downloads).
+  With `cors_origin` set, every response carries `Vary: origin`.
 
 ## Authentication
 
@@ -26,8 +172,10 @@ same entries dsc-ircd uses for SASL PLAIN). Names compare ASCII
 case-insensitively; passwords are compared in constant time.
 
 Tokens are 32 random bytes, hex encoded (64 characters). They expire after
-`session_ttl_secs`, or `remember_ttl_secs` for a login with
-`"remember": true` ("Stay signed in"). Active sessions slide: once less than
+`session_ttl_secs` (default 3600), or `remember_ttl_secs` (default 30 days,
+never shorter than `session_ttl_secs`) for a login with
+`"remember": true` ("Stay signed in"). At most 10,000 sessions are live at
+once. Active sessions slide: once less than
 half the lifetime is left, an authenticated request extends it by a full
 lifetime. `DELETE /v1/session` revokes a token at once. Passwords, tokens,
 and IRC tickets are never logged.
@@ -47,7 +195,7 @@ With `session_secret_file` set to the same file as dsc-ircd's
 short-lived value the browser sends as its SASL PLAIN password instead of
 the account password. That is what lets a reloaded page sign back in to IRC
 without storing the password anywhere. The format and the daemon's rules are
-in the ircd repository, `docs/protocol.md` § Session tickets:
+in the dsc-ircd repository, `docs/protocol.md` § Session tickets:
 
 ```text
 dsc-t1.<account>.<exp_unix>.<sig>
@@ -60,9 +208,12 @@ sig = hex(HMAC-SHA256(key = <secret file bytes>, msg = <account> 0x00 <exp_unix>
   chmodded or created by the sidecar.
 - If `<secret>.nonce` exists (the daemon's revocation nonce), it is read at
   startup, trimmed, and appended to the signed message as `0x00 <nonce>`.
-  After writing a new nonce, restart **both** the daemon and the sidecar.
-- A ticket expires after `irc_ticket_ttl_secs` (default 300, at most 3600),
-  or with the bearer session, whichever is first.
+  It must also be a private (`0600` or `0400`) regular file and not empty
+  after trimming, or the sidecar refuses to start. After writing a new
+  nonce, restart **both** the daemon and the sidecar.
+- A ticket expires after `irc_ticket_ttl_secs` (default 300, 1 to 3600;
+  anything else refuses startup), or with the bearer session, whichever is
+  first.
 - The sidecar only mints. The daemon checks the signature (constant time),
   expiry, and account.
 - An account whose name contains `.`, whitespace, or control characters
@@ -78,8 +229,8 @@ Every route except `GET /health` and `POST /v1/session` needs:
 Authorization: Bearer <token>
 ```
 
-A missing, malformed, expired, or revoked token gets `401` with
-`WWW-Authenticate: Bearer`.
+The `Bearer` scheme name is case-insensitive. A missing, malformed,
+expired, or revoked token gets `401` with `WWW-Authenticate: Bearer`.
 
 ### Login rate limit
 
@@ -93,8 +244,8 @@ counter.
 - A **DM conversation** is the unordered pair of SASL accounts
   (`account`, `target_account` in the event log). Only those two accounts can
   read it. DMs where either side was not logged in are not stored.
-- A **channel** is readable through this API (tags and threads) only by
-  accounts that are **currently** members: a `JOIN` in the event log grants
+- A **channel** is readable through this API (messages, tags, threads,
+  search, files, pins, ...) only by accounts that are **currently** members: a `JOIN` in the event log grants
   membership, `PART` and `KICK` revoke it, disconnecting does not.
 - Channel names and account names compare ASCII case-insensitively.
 - **Channel operators** (org mode) come from the event log too: an org-mode
@@ -112,16 +263,17 @@ counter.
 
 ### Conversation addresses (`conv`)
 
-Routes added after slice 4 name a conversation with one `conv` string, in
-requests and in responses:
+Most routes name a conversation with one `conv` string, in requests and in
+responses:
 
 | `conv` | Meaning |
 |---|---|
 | `#channel` | That channel. Responses use the lowercased name. |
-| `@peer` | The caller's DM with account `peer`. Responses use the lowercased peer name, from the caller's point of view (alice sees `@bob`, bob sees `@alice`). |
+| `@peer` | The caller's DM with account `peer`. Responses use the lowercased peer name, from the caller's point of view (alice sees `@bob`, bob sees `@alice`). A DM with yourself (notes to self) is `@<your account>`. |
 
-A `conv` must be 2 to 257 bytes with no whitespace, control characters, or
-commas; a peer may not contain `@`, `#`, or `!`. Anything else is `400`.
+A `conv` must start with `#` or `@`, be 2 to 257 bytes, and have no
+whitespace, control characters, or commas; a peer may not contain `@`,
+`#`, or `!`. Anything else is `400`.
 URL-encode it in query strings (`%23lab`, `%40bob`).
 
 Every route below requires the bearer token and checks visibility. A
@@ -156,8 +308,10 @@ same as one that does not exist.
 ```
 
 - `ts` is for display; order is the event log's file order.
+- `account` is the sender's SASL account (`null` if none was recorded);
+  `target_account` is the DM recipient's account, `null` in channels.
 - `text` may contain line breaks (`\n`): an org-mode multiline message
-  (IRCv3 `draft/multiline`, ircd `docs/EVENT-LOG.md` § 13) is one message whose text
+  (IRCv3 `draft/multiline`, dsc-ircd `docs/EVENT-LOG.md` § 13) is one message whose text
   is the combined value, blank lines between paragraphs included, up to
   16384 bytes. Search, mentions, and keywords treat a line break as
   whitespace; an edit's text may be multiline too. Older web clients sent
@@ -169,7 +323,8 @@ same as one that does not exist.
    "text": "Plan for Monday:\n\n- ship the release\n- write the notes"}
   ```
 - `tags` holds the client-only tags as recorded, minus `+typing`.
-- `reply_to` is set only when the parent exists in the same conversation.
+- `reply_to` is set only on a `PRIVMSG` whose parent exists in the same
+  conversation. A `NOTICE` is never a thread reply.
 - `reactions` are grouped by value, in the order first added. A reaction
   value longer than 32 bytes is ignored, and so is a new value once a
   message already has 20 distinct values (adding yourself to an existing
@@ -210,8 +365,9 @@ same as one that does not exist.
   ```
 - `previews` is the message's [link previews](#link-previews), in link
   order: always an array, empty when there are none (no links, not fetched
-  yet, failed, removed by the author, deleted message, or link previews
-  turned off on the server).
+  yet, failed, removed by the author, or deleted message). Turning link
+  previews off on the server stops new fetches but does not remove previews
+  already stored.
 
 ## Routes
 
@@ -227,10 +383,11 @@ Body: `{"account": "alice", "password": "...", "remember": false}`.
 | Status | Meaning |
 |---|---|
 | 200 | `{"token": "...", "account": "alice", "expires_in": 3600}` (`account` as configured). With `session_secret_file` set, also `"irc_ticket": "dsc-t1...", "irc_ticket_expires_in": 300`. |
-| 400 | Body is not that JSON shape |
-| 401 | Wrong name or password |
-| 429 | Rate limited |
-| 503 | Too many live sessions |
+| 400 | Body is not that JSON shape (`{"error": "expected {\"account\", \"password\"}"}`) |
+| 401 | Wrong name or password (`invalid credentials`) |
+| 413 | Body over 4 KiB |
+| 429 | Rate limited (`too many failed logins; try later`) |
+| 503 | 10,000 sessions already live (`too many sessions`) |
 
 ### `DELETE /v1/session`
 
@@ -240,16 +397,16 @@ the `sessions` table. `204`, or `401` if the token was not valid.
 ### `POST /v1/session/irc-ticket`
 
 Mints a fresh [IRC session ticket](#irc-session-tickets) for the bearer
-token's account. No body (or `{}`). A browser that kept its bearer token
+token's account. Any body is ignored. A browser that kept its bearer token
 across a reload calls this, then sends `AUTHENTICATE PLAIN` with
 `\0<account>\0<ticket>` and the account name as its nick.
 
 | Status | Meaning |
 |---|---|
 | 200 | `{"ticket": "dsc-t1.alice.<exp>.<sig>", "account": "alice", "expires_in": 300}` |
-| 401 | Missing, invalid, expired, or revoked bearer token |
-| 404 | `session_secret_file` is not configured |
-| 409 | The account name cannot appear in a ticket |
+| 401 | Missing, invalid, expired, or revoked bearer token (checked first) |
+| 404 | `session_secret_file` is not configured (`session tickets are not configured`) |
+| 409 | The account name cannot appear in a ticket (`this account cannot use session tickets`) |
 
 ### `GET /v1/dms`
 
@@ -267,10 +424,13 @@ A page of the caller's conversation with `peer`, **oldest to newest**.
 - `before`: a msgid **in this conversation**; returns messages older than it.
   An unknown msgid, or one from any other conversation, returns `404` and
   nothing else. To page back, pass the first msgid of the previous page.
+- `400` for a `peer` or `before` over 256 bytes or with control characters.
 
 ```json
 {"peer": "bob", "messages": [ ... ], "has_more": true}
 ```
+
+`peer` in the response is the path value as sent.
 
 Asking for a conversation you are not part of is impossible by construction:
 the conversation is always `{caller, peer}`. A third account asking for
@@ -281,9 +441,13 @@ the conversation is always `{caller, peer}`. A third account asking for
 Thread and reaction state for messages in a channel. URL-encode the channel
 (`#lab` is `%23lab`). The channel must start with `#`.
 
-- Caller must be a current member, else `403`.
-- Up to 100 distinct msgids; more is `400`. Msgids that are not messages in
-  this channel are omitted.
+- Caller must be a current member, else `403`
+  (`{"error": "not a member of this channel"}`).
+- Up to 100 distinct msgids; more is `400`, and so is a msgid over 256
+  bytes or with control characters. Empty entries are skipped. Msgids that
+  are not messages in this channel are omitted.
+- An earlier name of a [renamed channel](#renamed-channels) works; the
+  response's `channel` is the path value as sent.
 
 ```json
 {
@@ -305,8 +469,9 @@ in the [message object](#link-previews).
 
 ### `GET /v1/threads/{msgid}?limit=N`
 
-A message and its direct replies, oldest first. `limit` as above (applies to
-replies).
+A message and its direct replies, oldest first. `limit` as above (default
+50, clamped to 1..200; applies to replies). `400` for a bad msgid or
+`limit`.
 
 ```json
 {"parent": { ...message... }, "replies": [ ... ], "has_more": false,
@@ -336,8 +501,9 @@ By default an account **follows** a root when it
 - replied to it,
 - was directly `@mentioned` (as `@account`, the way Activity `mention`
   items are found, while able to see the conversation) in the root or any
-  reply; user group handles, `@channel`, `@everyone`, and `@here` do not
-  count, or
+  reply; user group handles, and `@channel`, `@everyone`, and `@here` in a
+  channel, do not count (in a 1:1 DM `@channel` is an ordinary account
+  mention), or
 - is either party of the 1:1 DM the root is in.
 
 An explicit choice (`PUT` / `DELETE /v1/threads/{msgid}/follow`) wins over
@@ -353,8 +519,9 @@ The same rule decides who gets Activity `reply` items, who can get a
 Each account has one read marker per thread. The **effective** marker is
 the later of:
 
-- the stored marker, set by `POST /v1/threads/{msgid}/read` or
-  `POST /v1/read/all`, and never moved backwards;
+- the stored marker, set by `POST /v1/threads/{msgid}/read`,
+  `PUT /v1/threads/{msgid}/follow`, or `POST /v1/read/all`, and never
+  moved backwards;
 - the caller's own newest message in the thread (the root they wrote, or
   their latest reply, deleted or not).
 
@@ -362,14 +529,16 @@ So a thread with no stored marker counts replies after the caller's own
 last participation, and replying to a thread reads it, like sending a
 message moves a conversation marker. Thread markers are separate from
 conversation markers: `POST /v1/read` does not touch them, and thread
-replies never count in `GET /v1/unread`'s `unread` (only in `mentions`).
+replies count in `GET /v1/unread`'s `unread` only when they were also sent
+to the conversation (`broadcast: true`); otherwise only in `mentions`.
 
 ### `GET /v1/threads?before=<msgid>&limit=N`
 
 Threads the caller follows, ordered by their **latest reply, newest first**.
 `limit` defaults to 20 and is clamped to 1..100. `before` is the root msgid
 of the last thread of the previous page; it must be a visible root with
-replies, else `404`.
+replies, else `404`. `400` for a malformed `before` (over 256 bytes or with
+control characters) or a non-integer `limit`.
 
 ```json
 {
@@ -411,11 +580,12 @@ replies, else `404`.
 
 Marks every current reply of the thread rooted at `msgid` read for the
 caller (body ignored). Works on any root the caller can see, followed or
-not. `200` with the thread in the `GET /v1/threads` item shape
-(`unread_count` is `0`).
+not, with or without replies. `200` with the thread in the
+`GET /v1/threads` item shape (`unread_count` is `0`).
 
 `404` when `msgid` does not exist, is in a conversation the caller cannot
-see, or is itself a reply (not a root).
+see, or is itself a reply (not a root); `400` for a bad msgid (over 256
+bytes or with control characters).
 
 ### `PUT /v1/threads/{msgid}/follow`
 
@@ -441,7 +611,8 @@ shape, `"following": false`. Errors as for `PUT`.
 
 The caller's follow state in a compact form, so a client can decide live
 (WebSocket) alerts for replies without a request per message. `limit`
-defaults to 500 and is clamped to 1..1000 (each list).
+defaults to 500 and is clamped to 1..1000 (each list); `400` if it is not
+an integer.
 
 ```json
 {"roots": ["dsc4201", "dsc4182"], "unfollowed": ["dsc3990"], "has_more": false}
@@ -537,12 +708,15 @@ with the channel's detail object (as in `GET /v1/channels/details`).
 
 - The description is trimmed; at most 500 characters; an empty one clears
   it. Control characters other than newline (`\n`) are refused.
+- Other fields are ignored, except a non-null `archived`, which is refused.
 - Allowed while the channel is archived.
+- An earlier name of a renamed channel is not resolved here (use the
+  current name).
 
 | Status | When |
 |---|---|
-| 400 | `{channel}` does not start with `#`, bad JSON, missing or bad `description`, or any `archived` field |
-| 403 | The caller is a member but not a channel operator |
+| 400 | `{channel}` does not start with `#`, bad JSON, missing (`missing description`) or bad `description` (`description must be at most 500 characters with no control characters but newline`), or a non-null `archived` field |
+| 403 | The caller is a member but not a channel operator (`only a channel operator can change the description`) |
 | 404 | The caller is not a member |
 | 413 | Body over 8 KiB |
 
@@ -551,7 +725,8 @@ with the channel's detail object (as in `GET /v1/channels/details`).
 Current member accounts of a channel the caller is a member of, from the
 event log, online or not (IRC `NAMES` only lists connected ones). Sorted,
 lowercased. `404` for a channel the caller is not in (also after being
-kicked), `400` when `{channel}` does not start with `#`.
+kicked, and for an earlier name of a renamed channel), `400` when
+`{channel}` does not start with `#`.
 
 ```json
 {
@@ -597,7 +772,10 @@ sections. Message ids do not change. Replaying the record is a no-op.
 Old names keep working **for members** of the renamed channel, exactly
 like the new name: `conv=#old` on `GET /v1/messages` (answered with the new
 `conv` label), `in:#old` in search, `/v1/channels/#old/tags`, and
-`POST /v1/scheduled` to `#old`. A message the daemon accepted just before
+`POST /v1/scheduled` to `#old`. Other routes (channel meta and members,
+pins, files, bookmarks, mutes, notify levels, drafts, ...) take only the
+current name and treat an old name as a different channel, which the
+caller is not a member of. A message the daemon accepted just before
 the rename and logged after the `RENAME` record under the old name, and
 edits, deletes, reactions, and membership records naming the old name,
 are applied to the renamed channel. Chains resolve (`#a` → `#b` → `#c`:
@@ -616,8 +794,8 @@ There is no API to rename: only the IRC server does that.
 Earlier names of the channels the caller is a member of now, oldest
 rename first. A client uses it to open an old link (`#/c/%23old`) or a
 remembered channel name. `renamed_by` is the lowercased account of the
-operator (or `null`); `renamed_at` is the record's `ts`. A sidecar without
-the route answers `404`.
+operator (or `null`); `renamed_at` is the record's `ts`. Older sidecars
+without this route answer `404`; treat that as "no renames".
 
 ```json
 {
@@ -640,8 +818,10 @@ included, as in the main timeline.
 {"conv": "#lab", "messages": [ ...message... ], "has_more": true}
 ```
 
-`400` for a missing or bad `conv`; `404` for a channel the caller is not a
-member of.
+`400` for a missing or bad `conv`, a malformed `before`, or a non-integer
+`limit`; `404` for a channel the caller is not a member of. An earlier name
+of a [renamed channel](#renamed-channels) is answered with the current
+`conv` label.
 
 ### `GET /v1/messages/{msgid}/context?limit=N`
 
@@ -659,7 +839,8 @@ to a search hit.
 }
 ```
 
-`404` when the message does not exist or is not visible.
+`404` when the message does not exist or is not visible; `400` for a bad
+msgid or `limit`.
 
 ## Unread markers
 
@@ -708,8 +889,10 @@ that message. Omit `msgid` (or send `""`) to mark the whole conversation
 read. The marker never moves backwards here; use `POST /v1/unread`.
 
 `200` with that conversation's entry in the `GET /v1/unread` shape. `400` for
-a bad body or `conv`; `404` if the conversation is not visible or `msgid` is
-not in it.
+a bad body, a missing or bad `conv` (an empty body reads as `{}`, so it is
+`missing conv`), or a malformed `msgid` (over 256 bytes or with control
+characters); `404` if the conversation is not visible or `msgid` is not in
+it.
 
 ### `POST /v1/unread`
 
@@ -757,9 +940,11 @@ newest listed message, newest first.
 - Each entry is the conversation's `GET /v1/unread` entry plus `messages`
   ([message objects](#message-object), **oldest first**) and `has_more`
   (older feed messages were cut by `limit_per_conv`). Counts are never cut.
-- `messages` are the ones the counts are made of: top-level messages after
-  the marker from anyone but the caller, plus thread replies after the
-  marker that mention the caller. Deleted messages are never listed.
+- `messages` are the ones the counts are made of: top-level messages
+  (including thread replies also sent to the conversation) after the marker
+  from anyone but the caller, plus thread replies after the marker that
+  mention the caller or match one of their keywords (Activity `mention` /
+  `keyword` items). Deleted messages are never listed.
 - `unread`, `mentions` at the top level are sums over the listed entries.
 - Only conversations the caller can see right now: channels they are a
   member of and their own DMs.
@@ -785,7 +970,7 @@ Items are written during ingest:
 
 | `kind` | Who gets it | `msgid` |
 |---|---|---|
-| `mention` | Each account named as `@account` that can see the conversation. The `@` must start the text or follow a character that cannot be part of a nick (anything but a letter, a digit, a backtick, or one of `_ - [ ] \ ^ { } \|`), and is followed by `[A-Za-z0-9_-]+`, compared case-insensitively. `bob@example.com` is not a mention. `@handle` of a [user group](#user-groups) is a mention of every group member who can see the conversation. | the message |
+| `mention` | Each account named as `@account` that can see the conversation. The `@` must start the text or follow a character that cannot be part of a nick (anything but an ASCII letter or digit, a backtick, or one of `_ - [ ] \ ^ { } \|`), and is followed by `[A-Za-z0-9_-]+`, compared case-insensitively. `bob@example.com` is not a mention. `@handle` of a [user group](#user-groups) is a mention of every group member who can see the conversation. | the message |
 | `broadcast` | `@channel` or `@everyone` in a **channel PRIVMSG**: every current member of the channel. | the message |
 | `here` | `@here` in a **channel PRIVMSG**: every current member of the channel. Presence is not tracked yet, so this reaches the same people as `broadcast`; only the kind differs, so a client can label it. | the message |
 | `keyword` | A message in a **channel or group DM** containing one of the account's [`keywords`](#notification-preferences) as a whole word or phrase, for each current member with keywords. For a thread reply, only accounts that [follow the thread](#following-threads). Never in 1:1 DMs. | the message |
@@ -807,8 +992,11 @@ dropped, each run of whitespace one space). A keyword matches when it
 occurs literally (never as a pattern) and each end that is a letter, digit,
 or `_` (any script) does not touch another letter, digit, or `_`. So
 `deploy` matches "Deploy now" and "(deploy)" but not "redeploy" or
-"deploy_now"; `c++` matches "learning c++". Keywords are matched only for
-new messages, not when history is backfilled.
+"deploy_now"; `c++` matches "learning c++". Keywords are not matched when
+items are first built from existing history (the database upgrade below).
+
+Direct `@account` mentions and keywords count in `NOTICE`s too; only the
+broadcast words are limited to `PRIVMSG`. Edits create no new items.
 
 Broadcast words (`channel`, `everyone`, `here`):
 
@@ -832,7 +1020,7 @@ marked read.
 ### `GET /v1/activity?before=<id>&limit=N`
 
 Newest first. `before` is an item `id` from a previous page (integer, else
-`400`). `limit` as above.
+`400`). `limit` defaults to 50 and is clamped to 1..200.
 
 ```json
 {
@@ -866,9 +1054,14 @@ is a `mention` Activity item for each member who can see the conversation
 - Groups come from the config file (`[[groups]]`, `source: "config"`,
   synced at startup, read-only here) or from `PUT` below (`source: "api"`).
 - Only accounts listed in the config's `group_admins` may `PUT` or
-  `DELETE`. Channel operator status is not in the event log, so the sidecar
-  cannot use it. With no `group_admins`, groups come only from the config.
-- At most 200 groups, 500 members each, descriptions up to 200 characters.
+  `DELETE`. Channel operators get no group rights. With no
+  `group_admins`, groups come only from the config.
+- At most 200 groups, 500 members each, descriptions up to 200 characters
+  (not trimmed, no control characters).
+- A member is any name of 1 to 64 bytes without whitespace, control
+  characters, or `, @ # ! :`; it does not have to be a configured account.
+  Members are lowercased, sorted, and de-duplicated. An empty list is
+  allowed.
 
 ### Group object
 
@@ -903,15 +1096,17 @@ it.
 
 Body `{"members": ["bob", "carol"], "description": "..."}` (`description`
 optional). Creates (`201`) or replaces (`200`) the group and returns it.
-`403` for a caller not in `group_admins`; `400` for a bad or reserved handle,
-a missing `members`, a bad member name, an unknown field, or a bad
-description; `409` when the handle is a login account name, the group is a
-config group, or there are already 200 groups.
+`403` for a caller not in `group_admins` (`only group admins can change
+groups`, checked before anything else); `400` for a bad or reserved handle,
+a missing `members`, more than 500 members, a bad member name, an unknown
+field, or a bad description; `409` when the handle is a login account name,
+the group is a config group, or there are already 200 groups; `413` for a
+body over 64 KiB.
 
 ### `DELETE /v1/groups/{handle}`
 
-`204`. `403` for a caller not in `group_admins`, `404` for no such group,
-`409` for a config group.
+`204`. `403` for a caller not in `group_admins`, `404` for no such group
+(or a malformed handle), `409` for a config group.
 
 ## Search
 
@@ -919,7 +1114,7 @@ config group, or there are already 200 groups.
 
 Full-text search (SQLite FTS5, `unicode61` tokenizer with diacritics
 removed) over the current text of messages the caller can see, newest
-first.
+first. `limit` defaults to 50 and is clamped to 1..200.
 
 ```json
 {
@@ -938,7 +1133,7 @@ first.
 
   | Modifier | Meaning |
   |---|---|
-  | `in:#channel` | Only that channel (`404` if the caller is not a member) |
+  | `in:#channel` | Only that channel (`404` if the caller is not a member). An earlier name of a [renamed channel](#renamed-channels) means the channel |
   | `in:@peer` | Only the caller's DM with `peer` |
   | `from:account`, `from:@account` | Only messages sent by that account |
   | `on:YYYY-MM-DD` | Sent that UTC day |
@@ -956,8 +1151,8 @@ first.
 - A query of only modifiers is valid and lists matching messages. A query
   that is empty or only spaces is `400`. A query with neither usable words
   nor modifiers (for example `!!!`) returns no results.
-- `400` (`{"error": "bad search modifier"}`) for an empty `in:`/`from:`/`has:`
-  or an unknown `has:` value (`has:image`, `has:links`); `400` also for an
+- `400` (`{"error": "bad search modifier"}`) for an empty `in:`/`from:`/`has:`,
+  an `in:` value shorter than 2 bytes (`in:#`), or an unknown `has:` value (`has:image`, `has:links`); `400` also for an
   impossible date, a bad `in:` value, a query over 1024 bytes, or a bad
   `limit`/`offset`. `offset` is 0..10000.
 - Examples: `has:link`, `has:pin has:reaction`, `deploy has:file in:#lab`,
@@ -1005,10 +1200,13 @@ The request body is the raw file bytes. The caller must be able to see
 | Status | Meaning |
 |---|---|
 | 201 | The file object |
-| 400 | Missing/bad `conv`, or an empty body |
+| 400 | Missing/bad `conv`, or an empty body (`empty file`) |
 | 403 | `conv` is an [archived channel](#archived-channels) |
 | 404 | The caller cannot see `conv` |
-| 413 | Body larger than `max_upload_bytes` (default 20 MiB) |
+| 413 | Body larger than `max_upload_bytes` (default 20 MiB; `file too large`) |
+
+Visibility and the archive state are checked before the body is read, so a
+refused upload stores nothing.
 
 ### `GET /v1/files/{id}`
 
@@ -1024,7 +1222,9 @@ The bytes, to any account that can currently see the file's conversation
 
 ### `GET /v1/files?conv=<conv>&limit=N`
 
-Files uploaded to a conversation, newest first.
+Files uploaded to a conversation, newest first. `limit` defaults to 50 and
+is clamped to 1..200 (`400` if not an integer). `400` for a missing or bad
+`conv`; `404` if the caller cannot see it.
 
 ```json
 {"conv": "#lab", "files": [ ...file object... ], "has_more": false}
@@ -1080,7 +1280,8 @@ to 30 characters fit).
 
 `multipart/form-data` with two fields:
 
-- `name`: matches `[a-z0-9_-]{2,32}` (lowercase; not changed for you)
+- `name`: matches `[a-z0-9_-]{2,32}` (lowercase only; surrounding
+  whitespace is trimmed, nothing else is changed for you)
 - `image`: the file, at most 256 KiB, PNG, JPEG, GIF, or WebP by magic
   bytes. The part's declared `Content-Type` and filename are ignored. SVG
   is refused.
@@ -1088,7 +1289,7 @@ to 30 characters fit).
 | Status | Meaning |
 |---|---|
 | 201 | The emoji object |
-| 400 | Malformed form, missing or duplicate field, bad name, empty image |
+| 400 | Malformed form, missing or duplicate field, more than 8 parts, bad name, empty image |
 | 409 | The name is taken |
 | 413 | Image over 256 KiB (or form body over 264 KiB) |
 | 415 | Not `multipart/form-data`, or the image is not PNG/JPEG/GIF/WebP |
@@ -1146,10 +1347,10 @@ when unset. An account that never saved a profile reads as all empty.
 |---|---|
 | `display_name` | trimmed, at most 64 characters, no control or bidi control characters |
 | `title` | trimmed, at most 80 characters, same rule |
-| `bio` | trimmed, at most 280 characters, newline allowed, no other control characters |
-| `timezone` | an IANA name by shape: 1 to 3 `/`-separated segments, each starting with an ASCII capital and made of ASCII letters, digits, `_`, `-`, `+` (`UTC`, `America/Chicago`, `America/Argentina/Buenos_Aires`, `Etc/GMT+5`); not looked up in a zone database |
-| `status_emoji` | at most 32 bytes: Unicode emoji (ZWJ sequences, skin tones, flags, keycaps) or a custom emoji reference `:name:` (the name need not exist) |
-| `status_text` | trimmed, at most 120 characters, no control characters |
+| `bio` | trimmed, at most 280 characters, newline allowed, no other control or bidi control characters |
+| `timezone` | an IANA name by shape: at most 64 bytes, 1 to 3 `/`-separated segments of at most 30 bytes, each starting with an ASCII capital and made of ASCII letters, digits, `_`, `-`, `+` (`UTC`, `America/Chicago`, `America/Argentina/Buenos_Aires`, `Etc/GMT+5`); not looked up in a zone database |
+| `status_emoji` | trimmed, at most 32 bytes: Unicode emoji (ZWJ sequences, skin tones, flags, keycaps) or a custom emoji reference `:name:` (the name need not exist) |
+| `status_text` | trimmed, at most 120 characters, no control or bidi control characters |
 | `status_expires_at` | RFC 3339, normalized to UTC (`...Z`); must be in the future when set |
 
 ### `GET /v1/profiles`
@@ -1182,7 +1383,7 @@ profile object. Body at most 8 KiB.
 ```
 
 At least one of `emoji` / `text` (empty strings count as absent);
-`expires_at` is optional (`null` or omitted: no expiry). Replaces the
+`expires_at` is optional (`null`, `""`, or omitted: no expiry). Replaces the
 whole status: an omitted half is cleared. Returns the profile object.
 `400` for no emoji and no text, a bad emoji or text, an `expires_at` that
 is malformed or not in the future, or an unknown field.
@@ -1231,10 +1432,12 @@ These come from the event log, not from HTTP:
   message. If its sender is the target's author, it is in the same
   conversation, and the target is not deleted, the target's text becomes
   the edit's text, `edited` becomes true, and the search index is updated.
+  Its link previews are cleared and fetched again for the new text (see
+  [Link previews](#link-previews)).
 - **Delete**: a `TAGMSG` tagged `+dsc/delete=<msgid>`, with the same checks.
   The text is cleared, `deleted` becomes true, and the message's search
-  entry, reactions, pins, saves, activity items, file link, and quote
-  (`+dsc/quote`) are removed. An edit keeps the quote.
+  entry, reactions, pins, saves, activity items, file link, quote
+  (`+dsc/quote`), and link previews are removed. An edit keeps the quote.
 
 Anything else (another account, another conversation, an unknown or deleted
 target) is ignored. Reactions on a deleted message are ignored.
@@ -1321,7 +1524,8 @@ the message. Ingest never waits for a fetch.
 - Which messages: `PRIVMSG`s (not `NOTICE`s) and edits whose event-log
   `ts` is within 10 minutes of the sidecar's clock, so replayed or
   backfilled history is never fetched. Jobs wait in a bounded queue (256);
-  at most 4 run at once.
+  at most 4 run at once. A queued job older than 10 minutes (after an
+  outage, for example) is dropped without fetching.
 - Which links: up to 3 distinct `http://` / `https://` links per message,
   outside code (`` `inline` `` spans and ```` ``` ```` blocks), with
   trailing punctuation and unbalanced closing brackets trimmed and the
@@ -1329,7 +1533,8 @@ the message. Ingest never waits for a fetch.
   `/v1/files/` or `/v1/previews/`, message permalinks (`#/c/...`), and the
   `cors_origin` origin.
 - Fetch safety: `http` / `https` on port 80 or 443 only, no user name or
-  password in the URL. The host is resolved by the sidecar and refused if
+  password in the URL. `localhost` and `*.localhost` are refused without a
+  lookup. Any other host is resolved by the sidecar and refused if
   any address is loopback, private, link-local, CGNAT (`100.64.0.0/10`),
   multicast, unspecified, documentation, benchmarking, reserved, or an
   IPv6 form embedding IPv4 (IPv4-mapped / -compatible, NAT64, 6to4,
@@ -1341,7 +1546,7 @@ the message. Ingest never waits for a fetch.
   `og:image`), Twitter cards, then `<title>` and `<meta
   name="description">`, from the page head. Text is entity-decoded,
   whitespace-collapsed, and cut to 200 / 400 / 100 characters. A page
-  without a title or a description gets no preview.
+  with neither a title nor a description gets no preview.
 - The image is fetched by the sidecar too (PNG, JPEG, GIF, or WebP by magic
   bytes, at most 2 MiB) and served by `GET /v1/previews/images/{id}`, so
   browsers never contact the linked site.
@@ -1355,7 +1560,9 @@ the message. Ingest never waits for a fetch.
 - An edit clears the message's previews and fetches the new text's links;
   a delete removes them. The author can remove them for good (below); a
   later edit does not bring them back.
-- `[link_previews] enabled = false` turns fetching off.
+- `[link_previews] enabled = false` turns fetching off. Previews already
+  stored stay on their messages; `available` in
+  `GET /v1/preferences/link-previews` reads `false`, so clients hide them.
 
 ```json
 "previews": [
@@ -1377,15 +1584,17 @@ The author removes the previews from their message. `204`; publishes
 | Status | When |
 |---|---|
 | 403 | The caller can see the message but is not its author (`{"error": "only the author can remove link previews"}`) |
+| 400 | Bad msgid (over 256 bytes or with control characters) |
 | 404 | `msgid` is not a message the caller can see |
 
 ### `GET /v1/previews/images/{id}`
 
 A preview image (`image/png`, `image/jpeg`, `image/gif`, or `image/webp`,
 detected from the bytes), with `X-Content-Type-Options: nosniff`,
-`Content-Security-Policy: sandbox`, and `Cache-Control: private, no-store`.
-`404` unless the caller can see a (not deleted) message whose preview uses
-it. Clients fetch it with the bearer token and show it from a `blob:` URL.
+`Content-Security-Policy: sandbox`, `Cache-Control: private, no-store`, and
+`Content-Disposition: inline`. `404` for an id that is not 32 lowercase hex
+characters, and unless the caller can see a (not deleted) message whose
+preview uses it. Clients fetch it with the bearer token and show it from a `blob:` URL.
 
 ### `GET /v1/preferences/link-previews`
 
@@ -1398,7 +1607,8 @@ enabled`; clients hide previews and the setting when it is `false`.
 
 ### `PUT /v1/preferences/link-previews`
 
-Body `{"enabled": false}` (only that field; anything else is `400`).
+Body `{"enabled": false}` (required, and the only field; anything else,
+an empty body included, is `400`; over 1 KiB is `413`).
 Answers like `GET`. Stored on the server, so it follows the account to
 every device; clients stop showing previews when it is `false` (messages
 still carry them). Publishes `prefs` for the account.
@@ -1415,16 +1625,20 @@ again is a no-op. `200`:
 ```
 
 `404` for an unknown, invisible, or deleted message; `403` in an
-[archived channel](#archived-channels).
+[archived channel](#archived-channels); `400` for a bad msgid (over 256
+bytes or with control characters).
 
 ### `DELETE /v1/pins/{msgid}`
 
 Any account that can see the message unpins it. `204` (also when it was not
-pinned); `404` if not visible; `403` in an archived channel.
+pinned); `404` if not visible; `403` in an archived channel; `400` for a
+bad msgid.
 
 ### `GET /v1/pins?conv=<conv>`
 
-Pinned messages in a conversation, most recently pinned first.
+Pinned messages in a conversation, most recently pinned first. Every pin is
+returned (no `limit` or paging); pins of deleted messages are left out.
+`400` for a missing or bad `conv`; `404` if the caller cannot see it.
 
 ```json
 {
@@ -1493,7 +1707,8 @@ Bookmarks in a conversation, oldest first. `400` without a good `conv`.
 `204`. Allowed for whoever added it, or a current channel operator of its
 channel; in a DM only for the adder. `403` for another member, and for
 everyone while the channel is [archived](#archived-channels); `404` for an
-unknown id or a conversation the caller cannot read.
+unknown id, an id that is not a positive integer, or a conversation the
+caller cannot read.
 
 ## Saves
 
@@ -1506,17 +1721,23 @@ flag.
 Body optional: `{"done": true}`. Saves the message for the caller. `done`
 sets the flag; without it a new save starts `false` and an existing save
 keeps its flag. `200` with the save item (below). `400` for a body that is
-not JSON; `404` for an unknown, invisible, or deleted message.
+not JSON or a bad msgid; `404` for an unknown, invisible, or deleted
+message.
 
 ### `DELETE /v1/saves/{msgid}`
 
-`204`; `404` if the message is not visible.
+`204`, also when the message was not saved; `404` if the message is not
+visible; `400` for a bad msgid.
 
 ### `GET /v1/saves?before=<id>&limit=N`
 
-The caller's saves, most recently saved first. `before` is a save `id`
-(integer). Saves in conversations the caller can no longer see are hidden
-(they reappear on rejoin); saves of deleted messages are removed.
+The caller's saves, most recently saved first, by the time each message
+was first saved (saving again, for example to set `done`, changes neither
+`ts` nor the order). `before` is a save `id`
+(integer, else `400` `bad before cursor`). `limit` defaults to 50 and is
+clamped to 1..200 (`400` if not an integer). Saves in conversations the
+caller can no longer see are hidden (they reappear on rejoin); saves of
+deleted messages are removed.
 
 ```json
 {
@@ -1558,15 +1779,17 @@ there is none). `400` for a bad `conv` or `reply_to`.
 
 Body `{"conv": "#lab", "reply_to": "<msgid>", "text": "..."}` (`reply_to`
 optional). Creates or replaces the caller's draft and answers `200` with
-the draft object. Text that is empty or only whitespace deletes the draft
-instead and answers `204`. `400` for bad JSON, `conv`, or `reply_to`;
-`413` for text over 16 KiB; `409` when the caller already has 500 other
-drafts.
+the draft object. Text that is missing, empty, or only whitespace deletes
+the draft instead and answers `204`. `400` for bad JSON, `conv`, or
+`reply_to`; `413` for text over 16 KiB (`draft too long`, or a plain-text
+`413` for a body over 36 KiB); `409` when the caller already has 500 other
+drafts (`too many drafts`).
 
 ### `DELETE /v1/drafts?conv=<conv>&reply_to=<msgid>`
 
 Deletes the caller's draft. `204` whether or not one existed; `400`
-without a valid `conv`.
+without a valid `conv`, or for a bad `reply_to` (over 256 bytes or with
+control characters).
 
 ### `GET /v1/sent?before=<id>&limit=N`
 
@@ -1574,7 +1797,8 @@ The caller's own `PRIVMSG`/`NOTICE` messages (thread replies included),
 newest first, only in conversations the caller can see right now (channel
 rows reappear on rejoin). Deleted messages are left out. Never includes
 another account's messages. `before` is an item `id` (integer); `400` for
-a bad cursor.
+a bad cursor (`bad before cursor`). `limit` defaults to 50 and is clamped
+to 1..200 (`400` if not an integer).
 
 ```json
 {
@@ -1588,7 +1812,8 @@ a bad cursor.
 ## Scheduled send
 
 Messages the caller wants posted later. Off unless the sidecar has
-`irc_upstream` (and `session_secret_file`) configured; otherwise every
+`irc_upstream` configured (which also needs `session_secret_file`: the
+sidecar refuses to start with only `irc_upstream`); otherwise every
 route below answers `404` `{"error": "scheduled send is not configured"}`,
 which is how the web client knows to hide **Schedule for later**.
 
@@ -1616,10 +1841,19 @@ after a create or "send now"). For each due row it:
 3. opens a short-lived client to `irc_upstream` (`ircs://` IRC over TLS, or
    `wss://` IRC over WebSocket with subprotocol `irc`), sends `CAP LS 302`,
    `NICK`/`USER` (the account name), `CAP REQ :sasl` (plus `message-tags`
-   for a thread reply, and `batch draft/multiline` when the message goes as
-   a batch, see step 5), and `AUTHENTICATE PLAIN` with the ticket;
-4. for a channel, sends `JOIN` and waits for it (the account is already a
-   member account, so this only puts the connection on the channel);
+   for a thread reply or, when offered, for a batch, and
+   `batch draft/multiline` when the message goes as a batch, see step 5),
+   and `AUTHENTICATE PLAIN` with the ticket, then `CAP END`, waits for
+   `001`, and sends a `PING` so the welcome burst is over. The row fails
+   before signing in if the server offers no `sasl`, or no `message-tags`
+   for a thread reply;
+4. for a channel, sends `JOIN` (with the spelling of the latest rename) and
+   waits for it (the account is already a member account, so this only
+   puts the connection on the channel). If the channel was renamed in the
+   meantime, the worker follows the redirect (numeric `470` or
+   `FAIL JOIN CHANNEL_RENAMED`) up to 3 times and sends to the new name;
+   otherwise a refused `JOIN` fails the row (`Could not join #lab, so it was
+   not sent: ...`);
 5. sends the message, then `PING` and waits for the `PONG`, so any refusal
    (`404 Cannot send to channel`, `FAIL BATCH MULTILINE_*`, for example) is
    seen first. A thread reply carries `@+draft/reply=<root>` (and
@@ -1641,18 +1875,26 @@ after a create or "send now"). For each due row it:
    Lines keep their text exactly; a line over 350 bytes continues with
    `draft/multiline-concat`. Without those capabilities (or if the server
    refuses them, or the text is over its advertised `max-bytes` /
-   `max-lines`) it sends one `PRIVMSG` per non-blank line as before; a text
+   `max-lines`) it splits the text the way the web client does for a
+   server without multiline: one `PRIVMSG` per non-blank line, long lines
+   split to fit a 512-byte IRC line, and text with block markup (code
+   fences, `>` quotes, lists) sent as one payload with U+2028 between
+   lines. After the first 4 lines the rest are paced 300 ms apart. A text
    that would then need more than 20 lines fails with
    `This message is too long for the IRC server, which does not take
    multi-line messages, so it was not sent.` and nothing is sent;
 6. sends `QUIT` and marks the row `sent`, or `failed` with a readable
-   `error`.
+   `error`. If the connection drops or times out after the message went
+   out, the `error` ends with `The message may have been delivered; check
+   the conversation before retrying.`
 
 The whole delivery is bounded by 30 seconds. The daemon allows one
 connection per account, so a delivery briefly replaces the author's live
 connection (`Session replaced by a new connection`); the web client
 reconnects by itself. A row that was mid-delivery when the sidecar stopped
-is marked `failed` at the next start, never resent blindly.
+is marked `failed` at the next start (`The sidecar stopped while sending
+this message, so it may or may not have been delivered. Check the
+conversation before retrying.`), never resent blindly.
 
 ### Scheduled object
 
@@ -1674,7 +1916,8 @@ is marked `failed` at the next start, never resent blindly.
 ```
 
 `conv` is the [address](#conversation-addresses-conv) as the caller sees it.
-`reply_to` is the thread root msgid or `null`. `broadcast` is `true` for a
+`reply_to` is the thread msgid the reply goes to, or `null` (clients send
+the root; any visible msgid in `conv` is accepted). `broadcast` is `true` for a
 thread reply that is also sent to the conversation (always `false` without
 `reply_to`). `status` is `pending`,
 `sent`, `failed`, or `canceled`. `error` explains a `failed` row, for
@@ -1696,7 +1939,8 @@ Body `{"conv": "#lab", "reply_to": "<msgid>", "broadcast": true, "text":
 "...", "send_at": "2026-12-30T09:00:00Z"}` (`reply_to` and `broadcast`
 optional; `broadcast` is ignored without `reply_to`). `send_at` is RFC 3339 with
 `Z` or a numeric offset, in the future, at most 366 days ahead. Answers
-`201` with the scheduled object.
+`201` with the scheduled object. The time is checked before the text. A
+body over 36 KiB gets a plain-text `413`.
 
 | Status | When |
 |---|---|
@@ -1710,21 +1954,27 @@ optional; `broadcast` is ignored without `reply_to`). `send_at` is RFC 3339 with
 
 Edit, reschedule, or send now. Body (all optional) `{"text": "...",
 "send_at": "...", "send_now": true}`; unknown keys (`conv`, for example)
-are `400`. `send_now` sets `send_at` to now and wakes the worker. Works on
+are `400`. `send_now` sets `send_at` to now and wakes the worker (any
+`send_at` is then ignored); an empty `send_at` counts as absent. Works on
 `pending` rows, and on `failed` rows given a new `send_at` or `send_now`
 (the row goes back to `pending`, with `error` cleared). The conversation is
-visibility-checked again. Answers `200` with the scheduled object.
+visibility-checked again; the archive state is not (only `POST` checks
+it). Answers `200` with the scheduled object.
 
-`404` for an unknown id or another account's row; `409` for a sent or
-canceled row, a row being sent right now, or (retrying a failed row) 50
-pending rows already; `400`/`413` as for `POST`.
+`404` for an unknown or non-numeric id, another account's row, a
+conversation the caller can no longer see (`unknown or invisible
+conversation`), or a thread root it can no longer see (`unknown thread
+root`); `409` for a sent or canceled row, a row being sent right now, or
+(retrying a failed row) 50 pending rows already; `400` for a failed row
+given neither `send_at` nor `send_now` (`pick a new send_at (or send_now)
+to retry a failed message`); otherwise `400`/`413` as for `POST`.
 
 ### `DELETE /v1/scheduled/{id}`
 
 On a `pending` row: cancels it (it is never sent) and answers `200` with
 the scheduled object, `status` `canceled`. On a sent, failed, or canceled
-row: removes it from the list and answers `204`. `404` for an unknown id or
-another account's row; `409` while it is being sent.
+row: removes it from the list and answers `204`. `404` for an unknown or
+non-numeric id or another account's row; `409` while it is being sent.
 
 ## Reminders
 
@@ -1732,7 +1982,9 @@ Personal "remind me about this" items. Always available (no configuration).
 A reminder belongs to the account that wrote it; no route takes an account
 name, and another account's id answers `404` like a missing one. Each
 account may have at most **200 open** reminders (`pending` or `due`).
-`done` reminders are deleted 30 days after they were finished.
+`done` reminders are deleted 30 days after their last change (normally
+when they were finished; editing a `done` reminder's text restarts the
+30 days).
 
 A background worker looks every second for `pending` reminders whose time
 has come and **fires** each one once: it becomes `due` (in one guarded
@@ -1771,15 +2023,15 @@ a notice.
 
 - `state` is `pending` (waiting), `due` (fired, not done), or `done`.
 - `text` may be `""` for a reminder about a message (at most 1000
-  characters, no control characters, trimmed).
+  characters, trimmed, no control characters, so no line breaks).
 - `message` is the linked message as the owner may see it **now**,
   resolved on every read; nothing of it is stored in the reminder. When it
   was deleted, or the owner can no longer see its conversation (left the
   channel), `msgid`, `conv`, and `message` are `null` and `message_gone` is
   `true`. Without a linked message all four are `null` / `false`.
 - `held`: past `due_at` but waiting for do-not-disturb or quiet hours to end.
-- Times are RFC 3339 UTC; `fired_at` is set while `due`, `completed_at`
-  while `done`.
+- Times are RFC 3339 UTC. `fired_at` is set once it fired (kept when it is
+  completed, cleared by a reschedule); `completed_at` is set while `done`.
 
 ### `GET /v1/reminders?state=<state>`
 
@@ -1788,7 +2040,7 @@ a notice.
 ```
 
 `due` first (most recently fired first), then `pending` (soonest first),
-then `done` (most recently finished first), at most 400. `state` is `open`
+then `done` (most recently changed first), at most 400. `state` is `open`
 (`pending` and `due`), `pending`, `due`, or `done`; any other value is
 `400`. `due_count` is the number of `due` reminders (the badge).
 
@@ -1798,7 +2050,7 @@ Body `{"text": "Reply to the vendor", "msgid": "dsc4182", "due_at":
 "2026-12-29T15:00:00Z"}`: `text` and/or `msgid`, and `due_at` (RFC 3339
 with `Z` or an offset). `due_at` only has to be after now (a few seconds
 ahead is fine) and at most 366 days ahead. Answers `201` with the reminder
-object, `state` `pending`.
+object, `state` `pending`. A body over 16 KiB gets a plain-text `413`.
 
 | Status | When |
 |---|---|
@@ -1810,16 +2062,21 @@ object, `state` `pending`.
 
 Body (all optional; unknown keys are `400`):
 
-- `{"state": "done"}`: complete it (from `pending` or `due`).
+- `{"state": "done"}`: complete it (from `pending` or `due`; on a `done`
+  one it refreshes `completed_at`).
 - `{"due_at": "2026-12-30T09:00:00Z"}`: reschedule; it becomes `pending`
   again (also from `due` or `done`; reopening a `done` one counts against
   the 200 open).
 - `{"text": "..."}`: change the text (alone or with `due_at`).
 
 `{"state": "pending"}` without `due_at` on a `done` reminder, and
-`state: "done"` together with `due_at`, are `400`. Answers `200` with the
-reminder object. `404` for an unknown id or another account's reminder;
-`409` when reopening would exceed 200 open.
+`state: "done"` together with `due_at`, are `400`; on a `pending` or `due`
+reminder, `{"state": "pending"}` without `due_at` changes nothing but the
+text. Also `400`: a `state` other than `done` or `pending`, a bad `text`
+or `due_at` (as for `POST`), or clearing the text of a reminder with no
+linked message (`a reminder needs text or a msgid`). Answers `200` with the
+reminder object. `404` for an unknown or non-numeric id or another
+account's reminder; `409` when reopening would exceed 200 open.
 
 ```json
 {"id": 7, "text": "Reply to the vendor", "due_at": "2026-12-29T15:00:00.000Z",
@@ -1831,8 +2088,8 @@ reminder object. `404` for an unknown id or another account's reminder;
 
 ### `DELETE /v1/reminders/{id}`
 
-Deletes it in any state; `204`. `404` for an unknown id or another
-account's reminder.
+Deletes it in any state; `204`. `404` for an unknown or non-numeric id or
+another account's reminder.
 
 ## Group DMs
 
@@ -1900,7 +2157,8 @@ The caller's visible group DMs, most recently active (or created) first.
 
 One group DM (`conv` is the channel name, URL-encoded: `%23gdm-...`, any
 case). `404` if it does not exist, is not a `#gdm-` name, or the caller
-cannot see it.
+cannot see it; `400` (`bad group DM name`) for an empty name, one over 256
+bytes, or one with control characters.
 
 ### `PATCH /v1/group-dms/{conv}`
 
@@ -1911,8 +2169,8 @@ cannot see it.
 Any member who can see the group DM may rename it. `display_name` is
 trimmed; `""` or `null` clears it back to the participant-list default.
 `200` with the updated object. `400` for a missing `display_name`, a value
-that is not a string or `null`, or one over 80 characters; `404` as for
-`GET`.
+that is not a string or `null`, one over 80 characters or with control
+characters, or a bad name as for `GET`; `404` as for `GET`.
 
 ## Mutes and do-not-disturb
 
@@ -1955,8 +2213,9 @@ Oldest first.
 percent-encoded (`/v1/mutes/%23lab`, `/v1/mutes/@bob`). Optional body
 `{"mute_mentions": true}` (default `false`); a PUT on a muted conversation
 replaces `mute_mentions`. `200` with the mute object. `400` for a bad
-address or body, `404` for a channel the caller is not a member of, `409`
-past 1000 mutes.
+address or body, `404` for a channel the caller is not a member of (this
+includes a new group DM's creator before anyone has joined it), `409` past
+1000 mutes (`too many mutes`).
 
 ### `DELETE /v1/mutes/{conv}`
 
@@ -1971,7 +2230,7 @@ One row per account:
 |---|---|---|
 | `dnd_until` | RFC 3339 time; everything is paused until then. Stored normalized to UTC (`...Z`). A past time is kept but inactive. | `null` |
 | `quiet_start`, `quiet_end` | `HH:MM`, daily quiet hours: start inclusive, end exclusive; may wrap past midnight (`22:00`..`07:00`); equal values are an empty window. Set both or neither. | `null` |
-| `quiet_tz` | `UTC` or a fixed offset `+HH:MM` / `-HH:MM` (at most 14:00) that quiet hours are read in. The sidecar has no time zone database, so clients send the current offset (the web client re-sends it when it changes, e.g. at a DST switch). `null` means UTC. | `null` |
+| `quiet_tz` | `UTC` (also `Z`, any case) or a fixed offset `+HH:MM` / `-HH:MM` (at most 14:00) that quiet hours are read in; stored trimmed, as sent. The sidecar has no time zone database, so clients send the current offset (the web client re-sends it when it changes, e.g. at a DST switch). `null` means UTC. | `null` |
 | `desktop_mode` | Legacy: `all`, `mentions`, or `none`. Only `none` matters to the server: it holds back every Web Push (and clients treat it as "no alerts at all"). Rows stored before `notify_level` existed read `all`, so it is not a level. | `all` |
 | `notify_level` | `mentions` or `all`: the default level of **channels**. At `all`, every top-level message in a channel alerts; at `mentions`, only mention-like ones. Group DMs default to `all` regardless; a [per-conversation level](#notify-levels) overrides both. | `mentions` |
 | `notify_threads` | `true` or `false`: replies in threads the account [follows](#following-threads) alert. | `true` |
@@ -2004,8 +2263,9 @@ the whole list), the rest strings.
 ```
 
 stores `"keywords": ["Release Train", "deploy"]`. `200` with the full object
-as above. `400` for an unknown field, a bad value, more than 20 keywords, a
-keyword out of bounds, or only one of `quiet_start` / `quiet_end`.
+as above. `400` for a body that is not a JSON object, an unknown field, a
+bad value, more than 20 keywords, a keyword out of bounds, or only one of
+`quiet_start` / `quiet_end`.
 
 ### Notify levels
 
@@ -2034,8 +2294,8 @@ channel). Body `{"level": "all"}` or `{"level": "mentions"}`. `200`:
 ```
 
 `400` for an `@peer` address, a bad address, or a missing or bad `level`;
-`404` for a channel the caller is not a member of; `409` past 1000
-overrides.
+`404` for a channel the caller is not a member of (as for mutes, this
+includes a group DM nobody has joined yet); `409` past 1000 overrides.
 
 ### `DELETE /v1/notify-levels/{conv}`
 
@@ -2109,7 +2369,7 @@ Optional: only with a `[push]` section in the config. Without it every
 route here answers `404` `{"error": "push is not configured"}` (after the
 usual `401` check), and clients should hide their notification controls.
 
-When ingest sees a new `PRIVMSG`, every account that has at least one
+When ingest sees a new `PRIVMSG` (never a `NOTICE`), every account that has at least one
 subscription, is not the sender, and can see the conversation (a party of
 the DM, or a current member of the channel or group DM) is considered. The
 **decision order** picks at most one push `kind` per recipient; the first
@@ -2132,7 +2392,9 @@ rule that applies wins:
 5. Otherwise nothing. In particular a reply in a thread the recipient does
    not follow never alerts through level `all`, and with
    `notify_threads: false` a reply in a followed channel or group DM thread
-   alerts only through rule 1.
+   alerts only through rule 1, unless (in both cases) the reply was also
+   sent to the conversation (`broadcast: true`), which rule 4 treats as
+   top-level.
 
 Then the result is **held back** (nothing is queued) when the recipient is
 in do-not-disturb or quiet hours, has `desktop_mode: "none"`, or
@@ -2151,9 +2413,12 @@ match (same folding as under [Activity](#activity)) for rule 1.
 
 Delivery runs in the background, oldest first: payloads are encrypted with
 `aes128gcm` (RFC 8291) and the request is signed with VAPID (RFC 8292,
-`Authorization: vapid t=..., k=...`). A `404` or `410` from the push service
-deletes the subscription; `408`, `429`, `5xx`, and network errors are
-retried with backoff (5 attempts); any other answer drops that one push. A
+`Authorization: vapid t=..., k=...`), with `TTL: 86400` and
+`Urgency: high`. A `404` or `410` from the push service deletes the
+subscription, and so does a stored endpoint or key that can no longer be
+used; `408`, `429`, `5xx`, and network errors are retried with backoff
+(starting at 5 s and doubling, 5 attempts); any other answer drops that one
+push. A
 push not delivered within an hour, or whose message was deleted first, is
 dropped. Endpoints are capability URLs and are never logged.
 
@@ -2181,7 +2446,7 @@ A `reminder` push names the caller's own [reminder](#reminders) instead of
 a new message. It is queued when the reminder fires (not held back by
 mutes; do-not-disturb and quiet hours delay the firing itself; nothing is
 queued with `desktop_mode: "none"`), and built when it is sent: a reminder
-completed or deleted in between is dropped. `conv`, `msgid`, and `root`
+completed, rescheduled, or deleted in between is dropped. `conv`, `msgid`, and `root`
 describe the linked message and are `""` (no `root`) when there is none or
 it was deleted or is no longer visible. `from` is always `""`. `body` (with
 `push_preview = true` only) is the reminder's text, or the linked message's
@@ -2194,7 +2459,8 @@ text when the reminder has none:
 
 `body` (the message text on one
 line: line breaks of a multiline message become one space; no control
-characters; at most 200 characters) is added only when the
+characters; longer text is cut to 200 characters and `…` appended) is
+added only when the
 operator sets `push_preview = true`: by default no message text passes
 through the browser vendors' push relays.
 
@@ -2212,14 +2478,18 @@ Body (from `PushSubscription.toJSON()`; `label` optional, at most 64
 characters, shown in the subscription list):
 
 ```json
-{"endpoint": "https://fcm.googleapis.com/fcm/send/...",
+{"endpoint": "https://push.example.com/send/...",
  "p256dh": "BOr...", "auth": "Xk...", "label": "Firefox on Android"}
 ```
 
-The endpoint must be an `https://` URL on a public host without
-credentials (no `localhost`, single-label, `.local`, `.internal`, or
-loopback, private, link-local, or CGNAT addresses). Host names are not
-resolved when checking. `p256dh` must decode to a 65-byte uncompressed
+The endpoint must be an `https://` URL of at most 2048 bytes, without
+credentials or a `#fragment`, on a public host: no `localhost` /
+`*.localhost`, single-label, `.local`, or `.internal` names, and no
+non-public IP literal (loopback, private, link-local, CGNAT, unspecified,
+`0.0.0.0/8`, broadcast, documentation, multicast or reserved, IPv6
+unique-local; IPv4-mapped IPv6 is checked as IPv4). Host names are not
+resolved when checking. `[push] allow_insecure_endpoints` (tests only)
+lifts these rules. `p256dh` must decode to a 65-byte uncompressed
 P-256 key and `auth` to 16 bytes (base64url, padding optional).
 
 `201` with the subscription:
@@ -2233,7 +2503,9 @@ Subscribing an endpoint that is already stored (the same browser) updates
 its keys and label and keeps its `id`; if it belonged to another account it
 moves to the caller and anything queued for the old account is dropped.
 `400` for a bad endpoint, key, secret, label, or body. `409`
-`{"error": "too many push subscriptions"}` when the caller already has 10.
+`{"error": "too many push subscriptions"}` when the caller already has 10
+(also when taking over another account's endpoint). `413` for a body over
+8 KiB.
 
 ### `DELETE /v1/push/subscribe/{id}`
 
@@ -2309,7 +2581,7 @@ On shutdown every waiting poll answers at once with `"changes": []`.
 | `pins` | who can see `conv` | yes | `PUT` / `DELETE /v1/pins/{msgid}` |
 | `channel-meta` | who can see `conv` | yes | `PUT /v1/channels/{channel}/meta`; event-log `JOIN`, `PART`, `KICK`, `OP`, `DEOP`, `ARCHIVE`, `UNARCHIVE`, `RENAME` (members, operators, archive state, the new name) |
 | `channel-rename` | who can see `conv` | yes | event-log `RENAME`: `conv` is the new name. Refetch everything keyed by the channel (history, unread, details, mutes, levels, drafts, sections, bookmarks, pins); see [Renamed channels](#renamed-channels) |
-| `group-dms` | who can see `conv` | yes | `POST /v1/group-dms`, `PATCH /v1/group-dms/{conv}`; a `JOIN` / `PART` / `KICK` of a group DM |
+| `group-dms` | who can see `conv` | yes | `POST /v1/group-dms`, `PATCH /v1/group-dms/{conv}`; an event-log `JOIN`, `PART`, `KICK`, `OP`, `DEOP`, `ARCHIVE`, or `UNARCHIVE` of a group DM |
 | `groups` | everybody | no | `PUT` / `DELETE /v1/groups/{handle}` |
 | `emoji` | everybody | no | `POST /v1/emoji`, `DELETE /v1/emoji/{name}` |
 | `prefs` | the account | no | `PUT /v1/preferences/notifications`, `PUT /v1/preferences/link-previews` |
@@ -2342,15 +2614,15 @@ On shutdown every waiting poll answers at once with `"changes": []`.
 | Code | When |
 |---|---|
 | 200 | OK (also: an existing unnamed group DM reused; profile, status, and avatar writes and deletes) |
-| 201 | File or custom emoji uploaded, push subscription saved, group DM created, message scheduled, user group created, bookmark added |
-| 204 | Logout, CORS preflight, activity read, unpin, unsave, file delete, custom emoji delete, push unsubscribe, finished scheduled message removed, user group deleted, bookmark removed, link previews removed |
+| 201 | File or custom emoji uploaded, push subscription saved, group DM created, message scheduled, reminder created, user group created, bookmark added |
+| 204 | Logout, CORS preflight, activity read, unpin, unsave, unmute, notify level cleared, draft deleted (also `PUT /v1/drafts` with blank text), file delete, custom emoji delete, push unsubscribe, finished scheduled message removed, reminder deleted, user group deleted, bookmark removed, link previews removed |
 | 400 | Bad body, bad `limit`/`offset`/`before`, bad change-feed `wait` or `client`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name, bad emoji form or name, bad or reserved user group handle, bad group members, bad sidebar sections, bad bookmark title or URL, unknown `has:` search modifier, bad profile field or status, unknown field in a profile or status body, bad avatar form |
 | 401 | Missing or invalid token, wrong login |
-| 403 | Channel tags for a non-member; deleting someone else's file or custom emoji; changing user groups without `group_admins`; removing someone else's bookmark without being a channel operator; removing link previews from someone else's message |
-| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message; unknown user group; unknown bookmark; unknown account or no avatar for `GET /v1/profiles/{account}/avatar`; profile writes addressed at another account; a link preview image the caller cannot see |
-| 405 | Known route, wrong method |
-| 409 | Too many push subscriptions; custom emoji name taken; account name cannot carry an IRC ticket; 50 pending scheduled messages; scheduled message already sent, canceled, or being sent; user group handle is an account name, a config group, or over 200 groups; 50 bookmarks in one conversation |
-| 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB; scheduled text over 16 KiB or too many lines; bookmark body over 8 KiB; avatar over 2 MiB; profile or status body over 8 KiB |
+| 403 | Channel tags for a non-member; writes in an [archived channel](#archived-channels) (`channel is archived`); editing a channel description without being a channel operator; deleting someone else's file or custom emoji; changing user groups without `group_admins`; removing someone else's bookmark without being a channel operator (in a DM, without being the adder); removing link previews from someone else's message |
+| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message or reminder; unknown user group; unknown bookmark; unknown account or no avatar for `GET /v1/profiles/{account}/avatar`; a link preview image the caller cannot see |
+| 405 | Known route, wrong method (empty body) |
+| 409 | Too many push subscriptions (10), drafts (500), mutes (1000), notify-level overrides (1000), or open reminders (200); custom emoji name taken; account name cannot carry an IRC ticket; 50 pending scheduled messages (also when retrying a failed one); scheduled message already sent, canceled, or being sent; user group handle is an account name, a config group, or over 200 groups; 50 bookmarks in one conversation |
+| 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB; scheduled text over 16 KiB or too many lines; draft text over 16 KiB; bookmark, channel meta, profile, status, or push subscription body over 8 KiB; avatar over 2 MiB. Any body over a route's own limit also gets a plain-text `413` (for example login over 4 KiB, reminders over 16 KiB, user groups over 64 KiB, the link preview setting over 1 KiB) |
 | 415 | Custom emoji or avatar upload not multipart, or the image is not PNG/JPEG/GIF/WebP (avatars: PNG/JPEG/WebP) |
 | 429 | Login rate limit |
 | 500 | Database error (details only in the service log) |

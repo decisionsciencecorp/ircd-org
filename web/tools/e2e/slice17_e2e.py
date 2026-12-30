@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Slice 17 e2e: moderation, bans, operators, channel settings, archive.
 
-    IRCD_BIN=... IRCD_HISTORY_BIN=... python3 tools/e2e/slice17_e2e.py --shots dir
+    IRCD_BIN=... TOIGHT_SIDECAR_BIN=... python3 tools/e2e/slice17_e2e.py --shots dir
 
 1. An operator removes an offline member: the org store drops the membership
    and the sidecar answers 404. With org mode off the same KICK is 441.

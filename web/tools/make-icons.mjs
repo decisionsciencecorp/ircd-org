@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Draw the PWA icons (a white "#" on aubergine) as PNGs with no dependencies.
+// Draw the PWA icons (the Toight mark: a white "T" on aubergine) as PNGs with no dependencies.
 //
 //   node tools/make-icons.mjs        # writes public/icons/*.png
 //
@@ -60,22 +60,11 @@ function png(size, rgba) {
   ]);
 }
 
-/** Is unit point (x, y) on the "#" glyph? Two slanted uprights, two bars. */
+/** Is unit point (x, y) on the Toight "T"? A bar over a stem. */
 function onGlyph(x, y, scale) {
   const c = (v) => 0.5 + (v - 0.5) * scale;
-  const top = c(0.26);
-  const bottom = c(0.74);
-  const half = 0.036 * scale;
-  if (y >= top && y <= bottom) {
-    for (const mid of [c(0.43), c(0.59)]) {
-      const cx = mid + (0.5 - y) * 0.16;
-      if (Math.abs(x - cx) <= half) return true;
-    }
-  }
-  if (x >= c(0.28) && x <= c(0.74)) {
-    for (const mid of [c(0.41), c(0.59)]) if (Math.abs(y - mid) <= half) return true;
-  }
-  return false;
+  const inside = (x0, y0, x1, y1) => x >= c(x0) && x <= c(x1) && y >= c(y0) && y <= c(y1);
+  return inside(0.27, 0.27, 0.73, 0.38) || inside(0.445, 0.27, 0.555, 0.74);
 }
 
 /** Inside a rounded square of corner radius r (unit coordinates)? */

@@ -837,7 +837,7 @@ impl Fetcher {
             .connect_timeout(FETCH_TIMEOUT)
             .pool_max_idle_per_host(0)
             .user_agent(concat!(
-                "ircd-history/",
+                "toight-sidecar/",
                 env!("CARGO_PKG_VERSION"),
                 " (link preview)"
             ))

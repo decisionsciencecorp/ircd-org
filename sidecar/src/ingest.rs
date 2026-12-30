@@ -655,7 +655,7 @@ pub fn spawn_with(
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
     let thread = std::thread::Builder::new()
-        .name("ircd-history-ingest".into())
+        .name("toight-sidecar-ingest".into())
         .spawn(move || {
             let mut tailer = Tailer::new(path, conn)
                 .with_changes(changes)

@@ -1,4 +1,4 @@
-# ircd-history example config. Copy to config.toml and edit.
+# toight-sidecar example config. Copy to config.toml and edit.
 # No real secrets belong in this file.
 
 # HTTP listen address. Keep it on loopback and put a TLS-terminating reverse
@@ -11,7 +11,7 @@ event_log = "/var/lib/dsc-ircd/data/events.ndjson"
 
 # Sidecar database. Holds DMs: created 0600, its directory forced to 0700.
 # Give it a directory of its own.
-db = "/var/lib/ircd-history/history.sqlite3"
+db = "/var/lib/toight-sidecar/history.sqlite3"
 
 # TOML file with [[accounts]] name/password entries. Any other keys are
 # ignored, so this may point at the dsc-ircd config itself.
@@ -73,19 +73,19 @@ session_ttl_secs = 3600
 
 # Where uploaded files are stored. Forced to 0700; each file is 0600 under a
 # random id. Default: a "files" directory beside the database.
-# files_dir = "/var/lib/ircd-history/files"
+# files_dir = "/var/lib/toight-sidecar/files"
 
 # Where custom emoji images are stored. Forced to 0700; each image is 0600
 # under a random id (never its name). Images are capped at 256 KiB and must
 # be PNG, JPEG, GIF, or WebP. Default: an "emoji" directory beside the
 # database.
-# emoji_dir = "/var/lib/ircd-history/emoji"
+# emoji_dir = "/var/lib/toight-sidecar/emoji"
 
 # Where profile avatars are stored. Forced to 0700; each image is 0600 under
 # a random id, and replacing or removing an avatar deletes the old file.
 # Avatars are capped at 2 MiB and must be PNG, JPEG, or WebP. Default: an
 # "avatars" directory beside the database.
-# avatars_dir = "/var/lib/ircd-history/avatars"
+# avatars_dir = "/var/lib/toight-sidecar/avatars"
 
 # Largest accepted upload, in bytes. Default 20 MiB.
 max_upload_bytes = 20971520
@@ -131,7 +131,7 @@ max_upload_bytes = 20971520
 # VAPID signing key (PEM PKCS#8, P-256). Created 0600 on first start if it
 # does not exist; an existing file readable by group or others is refused.
 # Keep it: a new key invalidates every browser subscription. Never commit it.
-# vapid_key_file = "/var/lib/ircd-history/vapid.pem"
+# vapid_key_file = "/var/lib/toight-sidecar/vapid.pem"
 #
 # Contact for push service operators: a mailto: or https:// URL.
 # subject = "mailto:ops@chat.example.com"

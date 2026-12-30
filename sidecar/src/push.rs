@@ -1184,7 +1184,7 @@ impl Push {
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(SEND_TIMEOUT)
-            .user_agent(concat!("ircd-history/", env!("CARGO_PKG_VERSION")));
+            .user_agent(concat!("toight-sidecar/", env!("CARGO_PKG_VERSION")));
         if allow_insecure {
             builder = builder.no_proxy();
         }

@@ -1,4 +1,4 @@
-// HTTP client for the history sidecar (ircd-history, docs/API.md), reached
+// HTTP client for the history sidecar (toight-sidecar, docs/API.md), reached
 // through the gateway at config.apiUrl ("/api").
 //
 // The password is never written anywhere: it lives in this closure only
@@ -17,7 +17,7 @@
 // objects, so tests are deterministic.
 
 /** Web Storage key holding {v, token, account} in ticket mode. Never a password. */
-export const SESSION_KEY = 'ircd-chat.session';
+export const SESSION_KEY = 'toight.session';
 
 export class ApiError extends Error {
   constructor(status, message, data = null) {

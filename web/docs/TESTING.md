@@ -1,6 +1,6 @@
 # Testing
 
-There are three layers. None of them needs npm packages.
+Tests for the web client and the gateway. None of them needs npm packages. The JavaScript tests need Node 20 or newer, the gateway tests need Python 3, and the browser end-to-end scripts need Playwright and a dsc-ircd binary.
 
 ## 1. JavaScript unit and integration tests (`node:test`)
 
@@ -40,11 +40,25 @@ node --test tests/*.test.mjs        # same as: npm test
 | `forward.test.mjs` | Forward (`core/forward.js`): the PRIVMSG body (note on one line, or the placeholder), quote ids, which messages can be forwarded, hiding the placeholder, `quoted` normalization (visible, unavailable, deleted, malformed), the card view (loading, unavailable, visible, deleted, sidecar down), targets (joined channels, group DMs, DMs; filter and order) and the chosen target, the `GET /v1/quotes` resolver (batching, ingest-lag retries then unavailable, an older sidecar's 404, failures, reset); the message model (tags, echo, sidecar objects, tag info, edits keep and deletes drop the quote); the menu and sheet entries; through the real controller and fake sidecar: the outgoing line is exactly `@+dsc/quote=<msgid> PRIVMSG <target> :<note or placeholder>` and never carries the quoted text, own echoes and incoming forwards stay loading until the sidecar answers (never guessed), channel tags and DM pages fill the card, and no sidecar hides Forward; the quote card on the mini DOM (author, conversation, time, text, click to jump; the unavailable box is not a button) |
 | `permalink.test.mjs` | Message permalinks (`core/permalink.js`): the four hash routes and malformed hashes, building links (a reply links into its thread, the query string dropped), the clipboard API with its textarea fallback, opening a link with fake deps (DM conversation taken from the context response, threads, the JOIN wait, one identical error for missing / forbidden / unknown, only loaded messages without the sidecar), the wait helper, and the hash router (waits until ready, clears the hash, one link at a time). `features.test.mjs` opens links through the real features against the fake sidecar (a DM link copied by alice opens as `@alice` for bob, the fetched context is reused, a 404 is not retried, features stay quiet) |
 | `profiles.test.mjs` | Profiles (`core/profiles.js`): field rules like the sidecar (lengths in characters, control and bidi characters, time zone shape), avatar file checks, status emoji (Unicode sequences, `:custom:`, built-in shortcodes), `/status` argument parsing, expiry choices (end of the local day), normalizing profiles, hiding expired statuses, tooltips, presence, time zone lists with and without `Intl.supportedValuesOf`; the store against the fake sidecar: list and lookups by nick, 404 from an older sidecar, rate-limited retries, saves, avatars as blob URLs keyed by `avatar_id` and revoked on replace / remove / sign-out, failed and stale avatar loads, late answers after sign-out, the status-set away (sent, cleared with the status or on expiry, left alone when changed by hand), keeping the current expiry, and every API route. `features.test.mjs` covers loading at sign-in, the reconcile refresh, IRC `AWAY` from a status, sign-out, and an older sidecar; `slash.test.mjs` covers `/status`; `profile-ui.test.mjs` renders message headers (exactly the nick without a display name), avatars, status badges, and the profile card on the mini DOM |
+| `broadcast.test.mjs` | "Also send to #channel" (`+dsc/broadcast`): message objects, the timeline marker, the composer label, scheduled replies, Unreads, and the "Remind me about this" menu action |
+| `changes.test.mjs` | `core/changes.js`: hint grouping, the per-topic rerunner, and the long-poll loop (cursor, backoff, reset, 404 fallback, pause, stop) |
+| `change-feed.test.mjs` | `features.js` with the change feed on the fake sidecar: the cursor before the first loads, per-topic refetches, `X-Dsc-Client` on writes, pause while hidden, sign-out, reset, and an older sidecar's 404 |
+| `emoji.test.mjs` | Built-in emoji data, search and recently used, grid keys, `:shortcode:` autocomplete, custom emoji over the sidecar API (including magic-byte rejects), and the blob URL registry (revoked on sign-out) |
+| `emoji-picker.test.mjs` | The emoji picker on a fake DOM: search, Enter to pick, recently used, category tabs, keyboard navigation, custom emoji, reaction mode (values over the 32-byte cap not offered), composer autocomplete |
+| `emoji-render.test.mjs` | `:name:` in text and reactions rendered as the custom emoji image when known; placeholder while loading; plain text when unknown, failed, or inside code |
+| `format_text.test.mjs` | The message formatting parser, XSS strings kept as literal text, flattening for IRC |
+| `multiline.test.mjs` | `draft/multiline`: planning, wire lines, reassembly, and the client's send, receive, history, edit, and forward paths against a fake socket |
+| `notify-levels.test.mjs` | The alert rule (the sidecar's push decision order), notify levels, thread following, keywords (folding and matching like the sidecar), the settings dialog's body, and the renderers for keywords and Follow actions |
+| `previews.test.mjs` | Link previews: normalizing, what shows, the per-account setting, message plumbing, API calls, the menu action, and `features.js` on the fake sidecar (`previews` refetch, images as `blob:` URLs, removal) |
+| `reminders.test.mjs` | Reminder presets, the `/remind` parser, item helpers, and the store against the fake sidecar |
+| `reminders-ui.test.mjs` | The "Remind me" picker, the Later view's Reminders section, and in-app notices (mini DOM) |
+| `rename.test.mjs` | Channel rename: `core/rename.js`, the controller's `RENAME`, `FAIL RENAME`, `FAIL JOIN CHANNEL_RENAMED`, and `470` handling, the stores that rekey (channel memory, drafts, sections, moderation, visits), `/rename`, and `features.js` wiring |
+| `typing.test.mjs` | Typing indicators: outbound throttle, pause, and done; inbound expiry, self, and threads; the status line |
 
 `tests/helpers/fakes.mjs` has the fake clock and fake WebSocket.
 `tests/helpers/fake-push.mjs` is a fake Notification permission and service
 worker registration with a `pushManager`.
-`tests/helpers/fake-sidecar.mjs` is an in-memory stand-in for the ircd-history
+`tests/helpers/fake-sidecar.mjs` is an in-memory stand-in for the toight-sidecar
 API behind a fake `fetch()`, with bearer checks and per-test route overrides.
 The controller and the features layer take the socket factory, fetch, timers,
 clock, randomness, and storage as parameters, so the tests are deterministic.
@@ -144,7 +158,7 @@ ircd and gateway log tails.
 
 ```bash
 CHAT_E2E_USER_A=... CHAT_E2E_PASS_A=... CHAT_E2E_USER_B=... CHAT_E2E_PASS_B=... \
-  python3 tools/e2e/shell_e2e.py --url https://chat-preview.example --shots shots
+  python3 tools/e2e/shell_e2e.py --url https://chat.example.com --shots shots
 ```
 
 The same flow runs on a unique `#e2e-<random>` channel. Alice creates it and
@@ -152,22 +166,22 @@ bob joins through the Browse dialog. Seeding, history paging, and the
 plaintext checks are skipped. The test channels are left at the end. Do not
 put these credentials in files in the repository.
 
-## 5. Sidecar features end-to-end (slices 5–9)
+## 5. Sidecar features end-to-end
 
 ```bash
-IRCD_BIN=/path/to/ircd IRCD_HISTORY_BIN=/path/to/ircd-history \
+IRCD_BIN=/path/to/ircd TOIGHT_SIDECAR_BIN=/path/to/toight-sidecar \
   python3 tools/e2e/features_e2e.py --shots e2e-shots [--only 5,6]
 ```
 
 Local mode starts, in a temp dir, ircd with `[org] enabled = true`, history,
-and the event log; `ircd-history --config FILE` with `accounts_file` set to
+and the event log; `toight-sidecar --config FILE` with `accounts_file` set to
 the ircd config, `poll_ms = 50`, and `max_upload_bytes = 200000`; and the
 gateway with `--api-upstream`. Accounts are alice, bob, and carol with random
 passwords. Org mode requires SASL, so the seeder signs in as carol over the
 plaintext listener (`require_tls_for_auth = false` in this throwaway config).
 Processes and the temp dir are cleaned up afterwards (`--keep` keeps the dir).
 
-Two browser contexts (A and B) work in a unique `#feat-<random>` channel:
+Two browser contexts (A and B) work in a unique `#feat-<random>` channel. The script is split into parts numbered 5 to 9; `--only` takes those numbers:
 
 - **5**: reply in a thread from the toolbar, "N replies" link, live thread
   updates, replies kept out of the timeline; reactions added, seen, and
@@ -197,7 +211,7 @@ Two browser contexts (A and B) work in a unique `#feat-<random>` channel:
   Home list and bottom nav, the search sheet and back, the Activity tab.
 
 Screenshots at 1280×800 and 390×844 of thread+reactions, Activity, search,
-Files, Pins, and Later. It prints `[e2e] slice N PASS` per slice and
+Files, Pins, and Later. It prints `[e2e] slice N PASS` per part and
 `[e2e] PASS` at the end, and exits nonzero on failure (saving
 `FAIL-features-*.png`). Uncaught page errors and console errors fail the run,
 except 403/404 responses from `/api/` (the bounded ingest-lag retries) and the
@@ -208,7 +222,7 @@ Against a deployed preview that runs the sidecar:
 ```bash
 CHAT_E2E_USER_A=... CHAT_E2E_PASS_A=... CHAT_E2E_USER_B=... CHAT_E2E_PASS_B=... \
 CHAT_E2E_USER_C=... CHAT_E2E_PASS_C=... \
-  python3 tools/e2e/features_e2e.py --url https://chat-preview.example --shots shots
+  python3 tools/e2e/features_e2e.py --url https://chat.example.com --shots shots
 ```
 
 Channel names and message text are unique per run, so reruns on a persistent
@@ -220,10 +234,10 @@ only a DM target: do not sign in as C elsewhere during the run.
 during the shell flow (it checks membership before channel calls and asks
 about DMs only for known people).
 
-## 6. Slice 10 mobile, PWA, and push end-to-end
+## 6. Mobile, PWA, and push end-to-end
 
 ```bash
-IRCD_BIN=/path/to/ircd IRCD_HISTORY_BIN=/path/to/ircd-history \
+IRCD_BIN=/path/to/ircd TOIGHT_SIDECAR_BIN=/path/to/toight-sidecar \
   python3 tools/e2e/slice10_e2e.py --shots e2e-shots
 ```
 
@@ -240,5 +254,33 @@ Local only. The stack is the same as section 5, plus sidecar `[push]` with
 - A DM and an @mention enqueue encrypted pushes to the mock; the decrypted
   payload has no `body`; a mock `410` removes the dead subscription.
 
-Mute and do-not-disturb suppression is slice 14, not this run.
+Mute and do-not-disturb suppression is covered by `slice14_e2e.py` (section 7), not this run.
 
+
+## 7. Feature end-to-end scripts
+
+Each of these scripts starts its own local stack in a temporary directory (dsc-ircd in org mode, `toight-sidecar`, and the gateway, on ephemeral ports), signs two or more users in with Playwright, and checks one feature area. They are local only (no `--url`).
+
+```bash
+IRCD_BIN=/path/to/ircd TOIGHT_SIDECAR_BIN=/path/to/toight-sidecar \
+  python3 tools/e2e/<script> --shots e2e-shots
+```
+
+All take `--shots DIR`, `--headed`, and `--keep` (keep the temporary directory; `KEEP_TMP=1` does the same). The scripts from `slice15_e2e.py` on share the harness in `tools/e2e/parity_e2e.py`.
+
+| Script | Checks |
+|--------|--------|
+| `slice11_e2e.py` | Group DMs: create, rename, add a member, reload, and a non-member's `404` |
+| `slice12_e2e.py` | Typing indicators, formatting (an XSS string stays literal text), custom emoji in text and reactions, slash commands |
+| `slice13_e2e.py` | Session tickets: Stay signed in, reload, reconnect, no password in Web Storage, sign-out revokes; drafts sync; scheduled send delivers |
+| `slice14_e2e.py` | `@channel` and `@here`, mute, do-not-disturb, and desktop notification gating |
+| `slice15_e2e.py` | Unreads and Catch Up, the Threads view, the quick switcher and shortcuts, sidebar sections |
+| `slice16_e2e.py` | Permalinks, forwarding (no leak to a third user), bookmarks, `has:` search |
+| `slice17_e2e.py` | Moderation: offline kick, operators, bans, topic and description, archive and unarchive |
+| `slice18_e2e.py` | Profiles, avatars, and custom status |
+| `slice19_e2e.py` | Notification settings, keyword alerts, following threads, and the Android delivery setting; checks both in-page notifications and decrypted Web Push from a mock push service |
+| `slice20_e2e.py` | Long and multi-paragraph messages stay one message (needs `batch` and `draft/multiline`), in channels, DMs, threads, and edits; search; the 16,384-byte limit |
+| `slice21_e2e.py` | Live updates through the change feed, reminders, broadcast thread replies, link previews (against a local test site, with `[link_previews] allow_private = true`) |
+| `slice22_e2e.py` | Channel rename: who may rename, live follow in both browsers, history, bookmarks, mutes, and drafts kept, old names and links |
+
+Most scripts also take screenshots at desktop and mobile sizes into `--shots`.

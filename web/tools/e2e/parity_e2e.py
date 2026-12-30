@@ -93,8 +93,8 @@ def run(name, doc, flow, users=("alice", "bob"), extra=(), configure=None, init_
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
     ircd_bin = os.environ.get("IRCD_BIN")
-    hist_bin = os.environ.get("IRCD_HISTORY_BIN")
-    for var, path in (("IRCD_BIN", ircd_bin), ("IRCD_HISTORY_BIN", hist_bin)):
+    hist_bin = os.environ.get("TOIGHT_SIDECAR_BIN")
+    for var, path in (("IRCD_BIN", ircd_bin), ("TOIGHT_SIDECAR_BIN", hist_bin)):
         if not path or not os.access(path, os.X_OK):
             print(f"set {var} to an executable binary", file=sys.stderr)
             return 2

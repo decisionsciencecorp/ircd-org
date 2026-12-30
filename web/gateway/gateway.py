@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ircd-chat gateway (Python 3 standard library only).
+"""toight gateway (Python 3 standard library only).
 
 Serves the static client from ``public/``, a runtime ``/config.json``, proxies
 the WebSocket path ``/irc`` to an upstream dsc-ircd WSS listener, and proxies
@@ -180,7 +180,7 @@ def build_settings(
     if max_body < 0:
         raise ConfigError("max body must be >= 0")
     cfg = {
-        "workspace": "Chat",
+        "workspace": "Toight",
         "ircUrl": WS_PATH,
         "apiUrl": API_PREFIX,
         "defaultChannels": ["#general"],
@@ -266,7 +266,7 @@ def parse_head(data: bytes):
 
 
 class GatewayHandler(BaseHTTPRequestHandler):
-    server_version = "ircd-chat-gateway"
+    server_version = "toight-gateway"
     sys_version = ""
     protocol_version = "HTTP/1.1"
     timeout = 60
@@ -734,7 +734,7 @@ def parse_listen(value: str):
 
 def main(argv=None) -> int:
     here = os.path.dirname(os.path.abspath(__file__))
-    p = argparse.ArgumentParser(description="ircd-chat static + WebSocket gateway")
+    p = argparse.ArgumentParser(description="toight static + WebSocket gateway")
     p.add_argument("--listen", default="127.0.0.1:8080", help="HOST:PORT (port 0 = ephemeral)")
     p.add_argument("--public", default=os.path.join(here, "..", "public"), help="static files directory")
     p.add_argument("--tls-cert", help="serve HTTPS with this certificate chain (PEM)")

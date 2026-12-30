@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Slice 16 e2e: permalinks, forwarding, bookmarks, and has: search.
 
-    IRCD_BIN=... IRCD_HISTORY_BIN=... python3 tools/e2e/slice16_e2e.py --shots dir
+    IRCD_BIN=... TOIGHT_SIDECAR_BIN=... python3 tools/e2e/slice16_e2e.py --shots dir
 
 1. Copy link on a message that later falls out of the loaded page; a fresh
    browser opens it, signs in, and lands on the highlighted message.

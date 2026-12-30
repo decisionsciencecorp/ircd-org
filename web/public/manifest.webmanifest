@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "Chat",
-  "short_name": "Chat",
-  "description": "Team chat on dsc-ircd.",
+  "name": "Toight",
+  "short_name": "Toight",
+  "description": "Toight team chat.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

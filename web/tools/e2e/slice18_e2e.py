@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Slice 18 e2e: profiles, avatars, and custom status.
 
-    IRCD_BIN=... IRCD_HISTORY_BIN=... python3 tools/e2e/slice18_e2e.py --shots dir
+    IRCD_BIN=... TOIGHT_SIDECAR_BIN=... python3 tools/e2e/slice18_e2e.py --shots dir
 
 1. Alice sets a display name, title, time zone, and PNG avatar; Bob sees them
    in the timeline, member list, and profile card. The avatar needs a token.

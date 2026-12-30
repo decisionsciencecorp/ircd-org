@@ -1,5 +1,5 @@
 {
-  "workspace": "Org chat",
+  "workspace": "Toight",
   "ircUrl": "wss://irc.example.com:7668/",
   "apiUrl": "https://irc.example.com/history",
   "defaultChannels": ["#general"],

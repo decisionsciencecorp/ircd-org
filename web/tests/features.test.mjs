@@ -81,7 +81,7 @@ async function boot({
   });
   const sf = socketFactory();
   const client = createClient({
-    config: { workspace: 'Org chat', ircUrl: '/irc', apiUrl: '/api', defaultChannels: [], allowInsecure: false, apiEnabled },
+    config: { workspace: 'Toight', ircUrl: '/irc', apiUrl: '/api', defaultChannels: [], allowInsecure: false, apiEnabled },
     location: HTTPS,
     createSocket: sf.create,
     storage: memoryStorage(),
@@ -1628,7 +1628,7 @@ test('tickets: sign-out clears storage and revokes; the next reload shows the lo
   const clock = createFakeClock();
   const api = createApi({ baseUrl: '/api', fetch: t.sc.fetch, setTimeout: clock.setTimeout, sessionStorage: stores.short, localStorage: stores.long });
   const client = createClient({
-    config: { workspace: 'Org chat', ircUrl: '/irc', apiUrl: '/api', defaultChannels: [], allowInsecure: false, apiEnabled: true },
+    config: { workspace: 'Toight', ircUrl: '/irc', apiUrl: '/api', defaultChannels: [], allowInsecure: false, apiEnabled: true },
     location: HTTPS,
     createSocket: sf.create,
     storage: memoryStorage(),
@@ -1661,7 +1661,7 @@ test('tickets: an IRC 904 for a ticket forgets and revokes the stored session', 
   const sf = socketFactory();
   const api = createApi({ baseUrl: '/api', fetch: sidecar.fetch, setTimeout: clock.setTimeout, sessionStorage: stores.short, localStorage: stores.long });
   const client = createClient({
-    config: { workspace: 'Org chat', ircUrl: '/irc', apiUrl: '/api', defaultChannels: [], allowInsecure: false, apiEnabled: true },
+    config: { workspace: 'Toight', ircUrl: '/irc', apiUrl: '/api', defaultChannels: [], allowInsecure: false, apiEnabled: true },
     location: HTTPS,
     createSocket: sf.create,
     storage: memoryStorage(),
@@ -1702,7 +1702,7 @@ test('without a secret on the sidecar, sign-in is password-only and nothing is s
 
 // ---------------------------------------------------------------- drafts and Drafts & sent
 
-const DRAFTS_KEY = 'ircd-chat.drafts.alice';
+const DRAFTS_KEY = 'toight.drafts.alice';
 const storedDrafts = (st, key = DRAFTS_KEY) => JSON.parse(st.getItem(key) || '[]');
 
 test('drafts: Web Storage at once, one debounced PUT, restored after a reload', async () => {
@@ -1812,7 +1812,7 @@ test('drafts: private per account on a shared browser; sign-out keeps nothing al
     [['alice', 'alice private draft'], ['bob', 'bob draft']],
   );
   assert.ok(!storage.keys().some((k) => k.endsWith('alice') && storage.getItem(k).includes('alice private')));
-  assert.ok(!(storage.getItem('ircd-chat.drafts.bob') || '').includes('alice'));
+  assert.ok(!(storage.getItem('toight.drafts.bob') || '').includes('alice'));
   // Alice signs in again elsewhere: her draft is back, bob's is not.
   const alice = await boot({ storage: memoryStorage(), sidecar: t.sc });
   assert.equal(alice.features.draft('#general'), 'alice private draft');
@@ -1995,11 +1995,11 @@ test('draft store: tombstones, merge keeps unsynced edits, bad storage is ignore
   store.synced(draftKey('#new'), '');
   assert.ok(!store.dirtyKeys().includes(draftKey('#new')));
   // Per account keys; garbage in storage is ignored.
-  assert.ok(st.getItem('ircd-chat.drafts.alice'));
-  st.setItem('ircd-chat.drafts.bob', '{not json');
+  assert.ok(st.getItem('toight.drafts.alice'));
+  st.setItem('toight.drafts.bob', '{not json');
   store.load('bob');
   assert.deepEqual(store.list(), []);
-  st.setItem('ircd-chat.drafts.bob', JSON.stringify([{ conv: 5 }, { conv: '#ok', text: 'ok', replyTo: null }]));
+  st.setItem('toight.drafts.bob', JSON.stringify([{ conv: 5 }, { conv: '#ok', text: 'ok', replyTo: null }]));
   store.load('bob');
   assert.deepEqual(store.list().map((d) => d.text), ['ok']);
   assert.equal(byteLength('é😀'), 6);

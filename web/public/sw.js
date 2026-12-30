@@ -22,7 +22,7 @@
 //
 // Classic script (not a module) so every browser that installs PWAs runs it.
 
-const CACHE_PREFIX = 'chat-shell-';
+const CACHE_PREFIX = 'toight-shell-';
 const CACHE = `${CACHE_PREFIX}v1`;
 
 // Keep in step with public/: tests/pwa.test.mjs fails when a shell file is missing.
