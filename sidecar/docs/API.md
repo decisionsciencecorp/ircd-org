@@ -42,6 +42,7 @@ plain-text `413` when a body is over a route's size limit. Errors look like:
 - [Group DMs](#group-dms)
 - [Mutes and do-not-disturb](#mutes-and-do-not-disturb)
 - [Sidebar sections](#sidebar-sections)
+- [Calls](#calls)
 - [Web Push](#web-push)
 - [Change feed](#change-feed)
 - [Status codes](#status-codes)
@@ -52,8 +53,9 @@ Every route the sidecar serves, in the order documented below. All routes
 are always registered. Every route except `GET /health` and
 `POST /v1/session` needs a bearer token. Scheduled send routes answer `404`
 unless `irc_upstream` (with `session_secret_file`) is configured, push
-routes unless `[push]` is configured, and `POST /v1/session/irc-ticket`
-unless `session_secret_file` is configured.
+routes unless `[push]` is configured, call routes unless `[calls]` is
+configured, and `POST /v1/session/irc-ticket` unless `session_secret_file`
+is configured.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -144,6 +146,15 @@ unless `session_secret_file` is configured.
 | `DELETE` | [`/v1/notify-levels/{conv}`](#delete-v1notify-levelsconv) | Clear a conversation's notify level |
 | `GET` | [`/v1/sidebar/sections`](#get-v1sidebarsections) | Your sidebar sections |
 | `PUT` | [`/v1/sidebar/sections`](#put-v1sidebarsections) | Replace your sidebar sections |
+| `GET` | [`/v1/calls/config`](#get-v1callsconfig) | Whether calls are on (`[calls]` only) |
+| `POST` | [`/v1/calls`](#post-v1calls) | Start a call in a DM (`[calls]` only) |
+| `GET` | [`/v1/calls`](#get-v1callsactive1) | Your ringing and active calls (`[calls]` only) |
+| `GET` | [`/v1/calls/{id}`](#get-v1callsid) | One call, live or ended (`[calls]` only) |
+| `POST` | [`/v1/calls/{id}/answer`](#post-v1callsidanswer) | Answer a ringing call (`[calls]` only) |
+| `POST` | [`/v1/calls/{id}/decline`](#post-v1callsiddecline) | Decline a ringing call (`[calls]` only) |
+| `POST` | [`/v1/calls/{id}/leave`](#post-v1callsidleave) | Hang up (`[calls]` only) |
+| `POST` | [`/v1/calls/{id}/signal`](#post-v1callsidsignal) | Send WebRTC setup to the other side (`[calls]` only) |
+| `GET` | [`/v1/calls/{id}/signal`](#get-v1callsidsignalafterseqvversionwaitsecs) | Long poll for the other side's setup and call changes (`[calls]` only) |
 | `GET` | [`/v1/push/vapid-public-key`](#get-v1pushvapid-public-key) | VAPID public key (`[push]` only) |
 | `POST` | [`/v1/push/subscribe`](#post-v1pushsubscribe) | Add a push subscription (`[push]` only) |
 | `DELETE` | [`/v1/push/subscribe/{id}`](#delete-v1pushsubscribeid) | Remove a push subscription (`[push]` only) |
@@ -976,6 +987,7 @@ Items are written during ingest:
 | `keyword` | A message in a **channel or group DM** containing one of the account's [`keywords`](#notification-preferences) as a whole word or phrase, for each current member with keywords. For a thread reply, only accounts that [follow the thread](#following-threads). Never in 1:1 DMs. | the message |
 | `reply` | Everyone who [follows the thread](#following-threads) and can see it, if not already notified by the same message | the reply |
 | `reaction` | The author of the reacted message | the reacted message |
+| `missed_call` | The callee of a [call](#calls) that rang unanswered (`missed`), once the caller's DM line arrives. `actor` is the caller. Not mention-like. | the call's DM line |
 
 The actor is never notified. Each account gets at most one item per message,
 the most specific one: `mention` (direct or through a group), then
@@ -2363,6 +2375,176 @@ conversations in a section, a bad `conv`, or a conversation in two sections
 (or twice in one). Clients send the full list after every change, one
 request at a time, so changes cannot land out of order.
 
+## Calls
+
+Optional: only with a `[calls]` section (see `docs/dev/calls.md`). Without
+it every route here answers `404` `{"error": "calls are not configured"}`,
+and clients hide their Call button. Slice 1 is **1:1 audio in DMs**.
+
+The audio goes browser to browser over WebRTC, relayed by the operator's
+TURN server when the two cannot connect directly. The sidecar keeps the
+call state, rings, passes the WebRTC setup messages between the two
+browsers, and mints TURN credentials. None of this goes over IRC: the only
+IRC traffic is the caller's DM line (below).
+
+Rules:
+
+- A call belongs to one DM. Only the two accounts of the DM can see or act
+  on it; anyone else gets `404` from every route. Identity is the bearer
+  token's account.
+- One live (ringing or active) call per DM: starting one where another is
+  live returns that call, and if the caller of the live call is the other
+  person and it is ringing, starting it answers it (both pressed Call at
+  once). One live call per account: `409 peer is on another call` or
+  `409 you are already in a call`. A refused call leaves no record.
+- **Legs.** The caller's side is bound to the session that started the
+  call, the callee's to the session that answered. Only that session may
+  send or poll signals (`403 not your call leg` for any other, including
+  another session of the same account). Other sessions see the call
+  (`mine: false`) and may hang up.
+- **Timeouts.** A call that rings `ring_secs` unanswered ends `missed`. A
+  side that has not polled its signals (or sent one) for 40 s is gone, and
+  the call ends `lost`. A restart of the sidecar ends every open call
+  (`restart`).
+- **Ringing.** Every change publishes a [`calls` change](#change-feed) to
+  both accounts. A new call also queues a [`call` push](#web-push) for the
+  callee.
+
+### Call object
+
+```json
+{"id": "9f0c2d6e4b1a8c3f5e7d9b0a2c4e6f81", "conv": "@bob",
+ "caller": "alice", "callee": "bob", "direction": "outgoing",
+ "state": "active", "reason": null,
+ "created": "2026-12-30T10:00:00.000Z", "answered": "2026-12-30T10:00:07.120Z",
+ "ended": null, "duration_secs": null, "version": 2, "mine": true}
+```
+
+- `id`: 32 lowercase hex characters.
+- `conv`: the DM as the reader addresses it (`@peer`).
+- `direction`: `outgoing` for the caller, `incoming` for the callee.
+- `state`: `ringing`, `active`, or `ended`.
+- `reason` (`null` until ended): `completed` (answered, then hung up),
+  `missed`, `declined`, `cancelled` (the caller hung up while it rang),
+  `lost` (a side stopped polling), `failed` (a client reported that the
+  audio connection could not be made), or `restart`.
+- `duration_secs`: from answer to end, once both are known.
+- `version`: goes up on every state change.
+- `mine`: this session holds the reader's side of the call. An incoming
+  ringing call is `false` on every session until one answers.
+
+### The DM line
+
+After `POST /v1/calls` creates a call, the caller's client sends one
+ordinary DM over its own IRC connection:
+
+```text
+@+dsc/call=9f0c2d6e4b1a8c3f5e7d9b0a2c4e6f81 PRIVMSG bob :started a call in Toight
+```
+
+The text is what IRC clients see. Ingest links the message to the call
+only when the tag names a call in that DM started by the sender (the
+first such line wins), and then does not push it as a `dm`: the call
+itself rings. Clients render a message carrying `+dsc/call` from
+`GET /v1/calls/{id}` ("Call · 12 min", "Missed call", ...), falling back to
+the text on `404`. A call that ends `missed` gives the callee a
+`missed_call` [Activity](#activity) item on this line.
+
+### `GET /v1/calls/config`
+
+```json
+{"enabled": true, "ring_secs": 45, "turn": true}
+```
+
+`turn` is `false` when no TURN server is configured (calls then work only
+between people who can reach each other directly).
+
+### `POST /v1/calls`
+
+Body `{"conv": "@bob"}`. Answers `200`:
+
+```json
+{"call": {...}, "ice_servers": [{"urls": ["turn:chat.example.com:3478?transport=udp",
+  "turns:chat.example.com:5349?transport=tcp"],
+  "username": "1767117600:alice", "credential": "e02x...uhg="}]}
+```
+
+`ice_servers` is passed to `RTCPeerConnection` as is: TURN only, with a
+credential minted for the caller (TURN REST: the username is
+`<expiry_unix>:<account>`, the credential the base64 HMAC-SHA1 of it with
+the secret shared with coturn). It is `[]` without TURN. No public STUN
+server is ever added. Credentials appear only in this response and the
+answer's, never in any other route, push, or log.
+
+`400` for anything but `@peer`, or yourself; `404` `no such account`;
+`409` as under the rules above.
+
+### `GET /v1/calls?active=1`
+
+```json
+{"calls": [{...}]}
+```
+
+The caller's ringing and active calls, oldest first. A tab polls this on
+a `calls` hint: an `incoming` `ringing` call shows the ringing banner; an
+`active` call with `mine: false` means it was answered on another device.
+
+### `GET /v1/calls/{id}`
+
+One [call object](#call-object), live or ended (ended calls are read from
+the database, with `mine: false`).
+
+### `POST /v1/calls/{id}/answer`
+
+The callee answers from this session: `{"call", "ice_servers"}` with a
+credential minted for the callee. Answering again from the same session
+returns the call. `409 answered on another device` when another session
+answered first; `409 call is not ringing` otherwise (also for the caller).
+
+### `POST /v1/calls/{id}/decline`
+
+The callee declines a ringing call (`declined`; the caller declining
+cancels it): `{"call"}`. `409 call is not ringing` for an active call.
+Declining an ended call returns it unchanged.
+
+### `POST /v1/calls/{id}/leave`
+
+Hang up, from any session of either account: `{"call"}`. A 1:1 call ends
+for both: `completed` when active, `cancelled` or `declined` while it
+rings. Optional body `{"reason": "failed"}` when the audio connection
+could not be made (`failed`); any other `reason` is `400`. Leaving an
+ended call returns it unchanged.
+
+### `POST /v1/calls/{id}/signal`
+
+Pass one WebRTC setup message to the other side: `{"type": "offer",
+"data": {...}}`. `type` is 1 to 32 of `A-Z a-z 0-9 _ -` (the web client
+uses `offer`, `answer`, and `candidate`); `data` is any JSON. The sidecar
+does not read either beyond that, keeps them in memory only until the
+other side polls them, and never stores or logs them. Answers `202
+{"seq": 5}`. Body at most 16 KiB (`413`). `409 call is not active` before
+the answer and after the end; `429` with 64 signals waiting for the other
+side, or more than 100 from one side in 10 s.
+
+### `GET /v1/calls/{id}/signal?after=<seq>&v=<version>&wait=<secs>`
+
+Long poll for this side of the call:
+
+```json
+{"call": {...}, "signals": [{"seq": 5, "type": "offer", "data": {...}}],
+ "cursor": 5}
+```
+
+Answers at once when there are signals for this side with `seq` above
+`after`, when the call's `version` is not `v` (or `v` is absent), or when
+the call ended; otherwise after `wait` seconds (at most 25). Pass the
+returned `cursor` as the next `after`: signals up to it are then dropped,
+so a lost answer is delivered again. Polling keeps this side alive: the
+caller polls from the moment the call starts (that is how it learns of the
+answer), the callee from its answer. `403 not your call leg` for a session
+that does not hold this side (the callee before answering). An ended call
+no longer in memory answers with its stored state and no signals.
+
 ## Web Push
 
 Optional: only with a `[push]` section in the config. Without it every
@@ -2429,8 +2611,8 @@ Push payload (the JSON the service worker receives):
  "msgid": "dsc-0f3a", "ts": "2026-12-28T15:04:09.870Z"}
 ```
 
-`kind` is `mention`, `reply`, `dm`, or `message` (rules 1 to 4 above), or
-`reminder` (see [Reminders](#reminders)). A
+`kind` is `mention`, `reply`, `dm`, or `message` (rules 1 to 4 above),
+`reminder` (see [Reminders](#reminders)), or `call` (see [Calls](#calls)). A
 `reply` push (and any other push for a thread reply) adds `"root"`, the
 thread's root msgid, so a click can open the thread:
 
@@ -2456,6 +2638,20 @@ text when the reminder has none:
 {"v": 1, "kind": "reminder", "reminder": 7, "conv": "#lab", "from": "",
  "msgid": "dsc4182", "ts": "2026-12-29T15:00:00.412Z"}
 ```
+
+A `call` push rings the callee of a new [call](#calls) on each of their
+subscriptions. It names the call, not a message, and carries no text:
+
+```json
+{"v": 1, "kind": "call", "conv": "@alice", "from": "alice",
+ "call": "9f0c2d6e4b1a8c3f5e7d9b0a2c4e6f81", "ts": "2026-12-30T10:00:00.000Z"}
+```
+
+It is held back by do-not-disturb, quiet hours, and `desktop_mode: "none"`
+(an open tab still shows the call), but not by muting the DM. Its `TTL`
+is what is left of the ring time, and it is built when it is sent: a call
+answered, declined, or past its ring time is dropped unsent. The caller's
+DM line for the call is not pushed as a `dm`.
 
 `body` (the message text on one
 line: line breaks of a multiline message become one space; no control
@@ -2595,9 +2791,12 @@ On shutdown every waiting poll answers at once with `"changes": []`.
 | `scheduled` | the account | no | `POST /v1/scheduled`, `PATCH` / `DELETE /v1/scheduled/{id}`; the worker recorded a delivery as sent or failed |
 | `reminders` | the account | no | `POST /v1/reminders`, `PATCH` / `DELETE /v1/reminders/{id}`; the reminder worker fired one (`pending` → `due`) |
 | `previews` | who can see `conv` | yes | the [link preview](#link-previews) worker finished a message's previews; `DELETE /v1/messages/{msgid}/previews` |
+| `calls` | the two accounts of the call | no | a [call](#calls) started, was answered, or ended (by a route, a ring timeout, or a lost leg). Refetch `GET /v1/calls` |
 
 - Only successful (2xx) writes publish. Sessions, files, and push
-  subscriptions publish nothing (files reach clients as messages).
+  subscriptions publish nothing (files reach clients as messages). Call
+  routes publish `calls` themselves, to both accounts; signals publish
+  nothing here (they reach the other side through the call's own poll).
 - "Who can see `conv`" is checked when the hint is read, with the same
   rules as every other route: current channel members, the two DM
   parties, and a group DM's members (or, before anyone joined, its
@@ -2618,12 +2817,13 @@ On shutdown every waiting poll answers at once with `"changes": []`.
 | 204 | Logout, CORS preflight, activity read, unpin, unsave, unmute, notify level cleared, draft deleted (also `PUT /v1/drafts` with blank text), file delete, custom emoji delete, push unsubscribe, finished scheduled message removed, reminder deleted, user group deleted, bookmark removed, link previews removed |
 | 400 | Bad body, bad `limit`/`offset`/`before`, bad change-feed `wait` or `client`, bad `conv` or channel name, too many msgids, over-long names, bad search query or date, empty upload, bad group DM members or display name, bad emoji form or name, bad or reserved user group handle, bad group members, bad sidebar sections, bad bookmark title or URL, unknown `has:` search modifier, bad profile field or status, unknown field in a profile or status body, bad avatar form |
 | 401 | Missing or invalid token, wrong login |
-| 403 | Channel tags for a non-member; writes in an [archived channel](#archived-channels) (`channel is archived`); editing a channel description without being a channel operator; deleting someone else's file or custom emoji; changing user groups without `group_admins`; removing someone else's bookmark without being a channel operator (in a DM, without being the adder); removing link previews from someone else's message |
-| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message or reminder; unknown user group; unknown bookmark; unknown account or no avatar for `GET /v1/profiles/{account}/avatar`; a link preview image the caller cannot see |
+| 202 | Call signal accepted |
+| 403 | A call signal or signal poll from a session that does not hold the account's side of the call (`not your call leg`); channel tags for a non-member; writes in an [archived channel](#archived-channels) (`channel is archived`); editing a channel description without being a channel operator; deleting someone else's file or custom emoji; changing user groups without `group_admins`; removing someone else's bookmark without being a channel operator (in a DM, without being the adder); removing link previews from someone else's message |
+| 404 | Unknown route; unknown or invisible thread, message, conversation, or file; unusable `before` cursor; push not configured; session tickets not configured; unknown push subscription; unknown or invisible group DM; unknown custom emoji; scheduled send not configured; unknown (or another account's) scheduled message or reminder; unknown user group; unknown bookmark; unknown account or no avatar for `GET /v1/profiles/{account}/avatar`; a link preview image the caller cannot see; calls not configured; a call the caller is not one of the two accounts of; calling an account that does not exist |
 | 405 | Known route, wrong method (empty body) |
-| 409 | Too many push subscriptions (10), drafts (500), mutes (1000), notify-level overrides (1000), or open reminders (200); custom emoji name taken; account name cannot carry an IRC ticket; 50 pending scheduled messages (also when retrying a failed one); scheduled message already sent, canceled, or being sent; user group handle is an account name, a config group, or over 200 groups; 50 bookmarks in one conversation |
+| 409 | Too many push subscriptions (10), drafts (500), mutes (1000), notify-level overrides (1000), or open reminders (200); custom emoji name taken; account name cannot carry an IRC ticket; 50 pending scheduled messages (also when retrying a failed one); scheduled message already sent, canceled, or being sent; user group handle is an account name, a config group, or over 200 groups; 50 bookmarks in one conversation; calls: `peer is on another call`, `you are already in a call`, `call is not ringing`, `answered on another device`, `call is not active` |
 | 413 | Upload over `max_upload_bytes`; custom emoji over 256 KiB; scheduled text over 16 KiB or too many lines; draft text over 16 KiB; bookmark, channel meta, profile, status, or push subscription body over 8 KiB; avatar over 2 MiB. Any body over a route's own limit also gets a plain-text `413` (for example login over 4 KiB, reminders over 16 KiB, user groups over 64 KiB, the link preview setting over 1 KiB) |
 | 415 | Custom emoji or avatar upload not multipart, or the image is not PNG/JPEG/GIF/WebP (avatars: PNG/JPEG/WebP) |
-| 429 | Login rate limit |
+| 429 | Login rate limit; too many call signals (per side: 64 waiting, 100 per 10 s) |
 | 500 | Database error (details only in the service log) |
-| 503 | Session table full |
+| 503 | Session table full; too many calls in memory |

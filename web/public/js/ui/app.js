@@ -43,6 +43,7 @@ import { createPush } from '../core/push.js';
 import { createScheduled, describeSendAt } from '../core/scheduled.js';
 import { createReminders, noticeText, reminderLabel, reminderNotification } from '../core/reminders.js';
 import { createRerunner } from '../core/changes.js';
+import { createCalls } from '../core/calls.js';
 import { highlightTerms, SEARCH_HINTS } from '../core/search.js';
 import { runSlash } from '../core/slash.js';
 import {
@@ -66,6 +67,7 @@ import {
   userAway,
   userOffline,
 } from '../core/state.js';
+import { callAreaSig, callLineNode, createRinger, renderCallArea } from './calls-ui.js';
 import { createComposer } from './composer.js';
 import { $, clear, h, setText } from './dom.js';
 import { createEmojiPicker } from './emoji-picker.js';
@@ -182,6 +184,28 @@ async function main() {
   // Reminders (sidecar /v1/reminders; the sidecar fires them, this lists
   // again on its `reminders` change and shortly after the soonest due time).
   const reminders = api ? createReminders({ api, onChange: () => schedule(), onDue: (items) => remindersDue(items) }) : null;
+  // 1:1 audio calls (sidecar /v1/calls; core/calls.js). Off (no Call
+  // button) when the sidecar has no [calls], or the browser has no WebRTC.
+  let callsRev = 0;
+  const mediaDevices = navigator.mediaDevices;
+  const calls = api
+    ? createCalls({
+        api,
+        getUserMedia: mediaDevices && typeof mediaDevices.getUserMedia === 'function' ? (c) => mediaDevices.getUserMedia(c) : null,
+        RTCPeerConnection: typeof window.RTCPeerConnection === 'function' ? window.RTCPeerConnection : null,
+        sendLine: (peer, id) => client.sendCallLine(peer, id),
+        onChange: () => {
+          callsRev += 1;
+          schedule();
+        },
+        onRemoteStream: (stream) => {
+          const audio = $('call-audio');
+          audio.srcObject = stream || null;
+          if (stream) audio.play?.()?.catch?.(() => {});
+        },
+      })
+    : null;
+  const ringer = createRinger();
 
   // ---------------------------------------------------------------- emoji
   // Recently used emoji (values only) in localStorage; custom emoji images
@@ -217,6 +241,7 @@ async function main() {
     if (groups.has('emoji')) emojiRefresh.run();
     if (groups.has('scheduled')) scheduledRefresh.run();
     if (groups.has('reminders')) remindersRefresh.run();
+    if (groups.has('calls') && calls && calls.available) calls.onHint();
   });
   const composerEmoji = {
     search: (q) => searchEmoji(q, { custom: emojiView() ? customEmoji.names() : [], limit: 8 }),
@@ -1355,6 +1380,12 @@ async function main() {
     $('invite-dialog').showModal();
   }
   $('invite-button').addEventListener('click', inviteDialog);
+  $('call-button').addEventListener('click', () => {
+    const conv = activeConversation(state);
+    if (!calls || !conv || conv.type !== 'dm') return;
+    // Errors (microphone, busy) show in the call area.
+    calls.start(conv.name);
+  });
   $('invite-nick').addEventListener('input', () => {
     inviteError(null);
     renderInvitePeople();
@@ -2762,9 +2793,14 @@ async function main() {
 
   // DMs and mentions while hidden flag the tab title, by the same mute and
   // do-not-disturb rule as desktop notifications (features side.tabAlert).
+  function tabTitle() {
+    const base = pageTitle(config.workspace, features.tabAlert());
+    const ring = calls && state.registeredOnce ? calls.view().incoming[0] : null;
+    return ring ? `${personName(ring.peer)} is calling · ${base}` : base;
+  }
   client.subscribe((_s, ev) => {
     if (ev.type !== 'change') return;
-    const title = pageTitle(config.workspace, features.tabAlert());
+    const title = tabTitle();
     if (document.title !== title) document.title = title;
   });
   function conversationSeen() {
@@ -3116,6 +3152,49 @@ async function main() {
     });
   }
 
+  // ---------------------------------------------------------------- calls
+  const isSelfDm = (conv) => Boolean(conv && state.self.nick && casefold(conv.name) === casefold(state.self.nick));
+  let callAreaRendered = null;
+  let callTick = null;
+
+  function openCallPeer(peer) {
+    if (!peer || !client.openDm(peer)) return;
+    showConversation('list');
+  }
+
+  /** The ringing banner and the call bar, above everything else. */
+  function renderCalls() {
+    const area = $('call-area');
+    const view = calls && state.registeredOnce ? calls.view() : null;
+    ringer.set(Boolean(view && view.incoming.length && !view.current));
+    const sig = callAreaSig(view, personName);
+    if (sig !== callAreaRendered) {
+      callAreaRendered = sig;
+      renderCallArea(area, view, {
+        name: personName,
+        onAnswer: (id) => calls.answer(id),
+        onDecline: (id) => calls.decline(id),
+        onHangUp: () => calls.hangUp(),
+        onMute: () => calls.toggleMute(),
+        onOpen: openCallPeer,
+      });
+      const title = tabTitle();
+      if (document.title !== title) document.title = title;
+    }
+    // The timer and notices age: look again in a second while there is something to show.
+    if (view && (view.current || view.notice) && callTick === null) {
+      callTick = setTimeout(() => {
+        callTick = null;
+        renderCalls();
+      }, 1000);
+    }
+  }
+
+  /** A message's call line (ui/calls-ui.js), or null. */
+  function callLineFor(msg) {
+    return calls && calls.available ? callLineNode(msg, calls, { onAnswer: (id) => calls.answer(id) }) : null;
+  }
+
   function renderHeader(conv) {
     const isChan = conv?.type === 'channel';
     const group = isGroup(conv);
@@ -3134,6 +3213,10 @@ async function main() {
     topicEl.classList.toggle('editable', editable);
     topicEl.disabled = !editable;
     topicEl.title = editable ? 'Edit topic' : topicText;
+    // Calls: 1:1 DMs with another account, when the sidecar has [calls].
+    const callable = Boolean(calls && calls.available && conv && conv.type === 'dm' && !group && !isSelfDm(conv));
+    $('call-button').hidden = !callable;
+    $('call-button').disabled = Boolean(calls?.view().current);
     $('invite-button').hidden = !(isChan && conv.joined);
     setText($('invite-button'), group ? 'Add people' : 'Invite');
     $('rename-button').hidden = !(group && conv.joined && features.enabled);
@@ -3361,7 +3444,7 @@ async function main() {
       conv.key, conv.log.rev, state.self.nick, conv.log.loadingOlder, canOlder, hl?.seq, editingId,
       JSON.stringify(conv.divider), side().blobRev, features.threadsOn(), ctx?.anchor, ui.toolsFor, side().status,
       client.isReady(), features.title(conv), customEmoji?.rev, groupsSig(), state.self.account, archived,
-      features.moderation.canModerate(conv), side().profilesRev, side().previewsRev,
+      features.moderation.canModerate(conv), side().profilesRev, side().previewsRev, callsRev,
     ].join('|');
     if (sig === ui.renderedSig) return;
     const same = ui.renderedKey === conv.key;
@@ -3397,6 +3480,7 @@ async function main() {
       previewsOn: features.previewsShown(),
       readOnly: archived,
       profiles: msgProfiles(),
+      callLine: callLineFor,
     });
     if ((editorFocused || ui.focusEditor) && editingId && ui.editorInput) {
       ui.focusEditor = false;
@@ -3900,6 +3984,9 @@ async function main() {
       if (scheduleDialog.isOpen()) $('schedule-dialog').close();
       if (reminders && (reminders.loaded || reminders.loading)) reminders.reset();
       if (remindDialog.isOpen()) $('remind-dialog').close();
+      // A call belongs to the signed-in account: hang up and forget it.
+      if (calls && calls.available !== null) calls.reset();
+      renderCalls();
       ui.reminderNotices = [];
       // Moderation dialogs belong to the signed-in account.
       for (const id of ['settings-dialog', 'moderate-dialog', 'bans-dialog', 'profile-dialog', 'status-dialog', 'notify-settings-dialog']) if ($(id).open) $(id).close();
@@ -3933,6 +4020,8 @@ async function main() {
     // Learn whether the sidecar has scheduled send (it decides the clock button).
     if (scheduled && features.enabled && side().status === 'ok') scheduled.ensureLoaded();
     if (reminders && features.enabled && side().status === 'ok') reminders.ensureLoaded();
+    if (calls && features.enabled && side().status === 'ok') calls.ensureLoaded();
+    renderCalls();
     if (startView && features.enabled && side().status === 'ok') {
       const v = startView;
       startView = null;

@@ -62,12 +62,17 @@ object Notifier {
             .setContentText(p.text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(p.text))
             .setCategory(
-                if (p.isReminder) NotificationCompat.CATEGORY_REMINDER else NotificationCompat.CATEGORY_MESSAGE,
+                when {
+                    p.isReminder -> NotificationCompat.CATEGORY_REMINDER
+                    p.isCall -> NotificationCompat.CATEGORY_CALL
+                    else -> NotificationCompat.CATEGORY_MESSAGE
+                },
             )
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setOnlyAlertOnce(false)
             .setContentIntent(tap)
+            .apply { if (p.isCall) setTimeoutAfter(CALL_TIMEOUT_MS) }
             .build()
         try {
             NotificationManagerCompat.from(context).notify(p.tag, NOTIFICATION_ID, n)
@@ -78,4 +83,7 @@ object Notifier {
 
     /** One id; the tag (per conversation) tells notifications apart. */
     private const val NOTIFICATION_ID = 1
+
+    /** A call notification goes away after about the sidecar's ring time. */
+    private const val CALL_TIMEOUT_MS = 60_000L
 }

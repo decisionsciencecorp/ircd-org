@@ -512,3 +512,41 @@ test('Reminders and "also send" (#slice21): markup, test ids, and shell files', 
   assert.match(sw, /'\/js\/core\/reminders\.js'/);
   assert.match(sw, /'\/js\/ui\/remind-dialog\.js'/);
 });
+
+test('service worker: call pushes say "<from> is calling", tagged per call; a click opens the DM', async () => {
+  const w = loadWorker();
+  const id = 'c'.repeat(32);
+  await w.fire('push', pushEvent({ v: 1, kind: 'call', conv: '@alice', from: 'alice', call: id, ts: '2026-12-30T12:00:00Z' }));
+  await w.fire('push', pushEvent({ v: 1, kind: 'call', conv: '#lab', from: '', call: 'bad' }));
+  const shown = w.plain(w.shown);
+  assert.deepEqual(shown[0], {
+    title: 'alice is calling',
+    options: {
+      body: 'Open Toight to answer',
+      tag: `call:${id}`,
+      renotify: true,
+      requireInteraction: true,
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      data: { conv: '@alice', msgid: '', kind: 'call' },
+    },
+  });
+  assert.equal(shown[1].title, 'Someone is calling', 'only a DM can ring');
+  assert.equal(shown[1].options.tag, 'call');
+  assert.equal(shown[1].options.data.conv, '');
+  const w3 = loadWorker({ windows: [] });
+  await w3.fire('notificationclick', clickEvent(shown[0].options.data));
+  assert.deepEqual(w3.opened, ['/?conv=%40alice']);
+});
+
+test('Calls: markup, test ids, and shell files', () => {
+  const html = read('index.html');
+  for (const id of ['call-area', 'call-audio', 'call-button']) assert.match(html, new RegExp(`id="${id}"`));
+  const app = read('js/ui/app.js');
+  assert.match(app, /createCalls\(/);
+  assert.match(app, /calls\.onHint\(\)/);
+  assert.match(app, /callLine: callLineFor/);
+  const sw = read('sw.js');
+  assert.match(sw, /'\/js\/core\/calls\.js'/);
+  assert.match(sw, /'\/js\/ui\/calls-ui\.js'/);
+});

@@ -36,6 +36,7 @@ export const INGEST_RETRY_MS = Object.freeze([150, 300, 600, 1200, 2400]);
 // File ids and push subscription ids: 32 lowercase hex characters.
 const FILE_ID_RE = /^[0-9a-f]{32}$/;
 const PUSH_ID_RE = FILE_ID_RE;
+const CALL_ID_RE = FILE_ID_RE;
 // Custom emoji names (sidecar docs/API.md, "Custom emoji").
 const EMOJI_NAME_RE = /^[a-z0-9_-]{2,32}$/;
 
@@ -671,6 +672,42 @@ export function createApi({
     avatarBlob(account, avatarId) {
       if (!account || !FILE_ID_RE.test(String(avatarId))) return Promise.reject(new ApiError(400, 'bad avatar'));
       return request('GET', `/v1/profiles/${seg(account)}/avatar`, { query: { v: avatarId }, as: 'blob' });
+    },
+
+    // ---------------------------------------------------------------- calls (1:1 audio)
+    /** {enabled, ring_secs, turn}; 404 when the sidecar has no [calls]. */
+    callsConfig: () => get('/v1/calls/config'),
+    /** {calls: [...]}: live (ringing or active) calls the caller is a party of. */
+    calls: () => get('/v1/calls', { active: 1 }),
+    /** One call (also ended ones); 404 unless the caller is one of its two accounts. */
+    call(id) {
+      if (!CALL_ID_RE.test(String(id))) return Promise.reject(new ApiError(400, 'bad call id'));
+      return get(`/v1/calls/${id}`);
+    },
+    /** Ring `conv` (`@peer`). Returns {call, ice_servers}. */
+    startCall: (conv) => request('POST', '/v1/calls', { json: { conv: String(conv) } }),
+    answerCall(id) {
+      if (!CALL_ID_RE.test(String(id))) return Promise.reject(new ApiError(400, 'bad call id'));
+      return request('POST', `/v1/calls/${id}/answer`, { json: {} });
+    },
+    declineCall(id) {
+      if (!CALL_ID_RE.test(String(id))) return Promise.reject(new ApiError(400, 'bad call id'));
+      return request('POST', `/v1/calls/${id}/decline`, { json: {} });
+    },
+    /** Hang up; `reason: 'failed'` when the connection never came up. */
+    leaveCall(id, { reason } = {}) {
+      if (!CALL_ID_RE.test(String(id))) return Promise.reject(new ApiError(400, 'bad call id'));
+      return request('POST', `/v1/calls/${id}/leave`, { json: reason ? { reason } : {} });
+    },
+    /** Relay one WebRTC setup message to the other leg. */
+    sendCallSignal(id, type, data) {
+      if (!CALL_ID_RE.test(String(id))) return Promise.reject(new ApiError(400, 'bad call id'));
+      return request('POST', `/v1/calls/${id}/signal`, { json: { type: String(type), data } });
+    },
+    /** Long poll: {call, signals: [{seq, type, data}], cursor}. */
+    pollCallSignal(id, { after = 0, v, wait, signal } = {}) {
+      if (!CALL_ID_RE.test(String(id))) return Promise.reject(new ApiError(400, 'bad call id'));
+      return request('GET', `/v1/calls/${id}/signal`, { query: { after, v, wait }, signal });
     },
 
     // ---------------------------------------------------------------- Web Push

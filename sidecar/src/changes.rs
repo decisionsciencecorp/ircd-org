@@ -102,6 +102,8 @@ pub mod topic {
     pub const REMINDERS: &str = "reminders";
     /// Link previews of messages in a conversation (fetched or removed).
     pub const PREVIEWS: &str = "previews";
+    /// The account's calls (started, ringing, answered, or ended).
+    pub const CALLS: &str = "calls";
 }
 
 /// Every topic, in documentation order.
@@ -126,6 +128,7 @@ pub const TOPICS: &[&str] = &[
     topic::SCHEDULED,
     topic::REMINDERS,
     topic::PREVIEWS,
+    topic::CALLS,
 ];
 
 /// Who may see a change.
@@ -319,7 +322,9 @@ impl Hub {
     #[cfg(test)]
     pub(crate) fn topics_since(&self, since: u64) -> Vec<(&'static str, Scope)> {
         match self.read_since(since) {
-            Read::Batch { entries, .. } => entries.into_iter().map(|e| (e.topic, e.scope)).collect(),
+            Read::Batch { entries, .. } => {
+                entries.into_iter().map(|e| (e.topic, e.scope)).collect()
+            }
             Read::Reset => Vec::new(),
         }
     }
@@ -369,7 +374,8 @@ pub fn publish(hub: &Hub, topic: &'static str, scope: Scope) {
 pub fn valid_client_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_CLIENT_LEN
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn client_header(headers: &HeaderMap) -> Option<String> {
@@ -520,7 +526,9 @@ async fn changes_route(
                 continue;
             }
             if hints.len() > MAX_CHANGES {
-                return Ok(Json(json!({ "cursor": hub.format_cursor(head), "reset": true })));
+                return Ok(Json(
+                    json!({ "cursor": hub.format_cursor(head), "reset": true }),
+                ));
             }
             return Ok(Json(
                 json!({ "cursor": hub.format_cursor(head), "changes": hints }),
@@ -595,40 +603,152 @@ const PUT_DELETE: &[&str] = &["PUT", "DELETE"];
 /// Every mutating route that changes shared or per-account data.
 pub const RULES: &[Rule] = &[
     rule(&["PUT"], "/v1/profile", topic::PROFILES, Source::All),
-    rule(PUT_DELETE, "/v1/profile/status", topic::PROFILES, Source::All),
-    rule(PUT_DELETE, "/v1/profile/avatar", topic::PROFILES, Source::All),
+    rule(
+        PUT_DELETE,
+        "/v1/profile/status",
+        topic::PROFILES,
+        Source::All,
+    ),
+    rule(
+        PUT_DELETE,
+        "/v1/profile/avatar",
+        topic::PROFILES,
+        Source::All,
+    ),
     // Also `presence-dnd` (everybody) when DND or quiet hours changed.
-    rule(&["PUT"], "/v1/preferences/notifications", topic::PREFS, Source::Account),
-    rule(&["PUT"], "/v1/preferences/link-previews", topic::PREFS, Source::Account),
-    rule(PUT_DELETE, "/v1/mutes/{conv}", topic::MUTES, Source::Account),
-    rule(PUT_DELETE, "/v1/notify-levels/{conv}", topic::NOTIFY_LEVELS, Source::Account),
-    rule(PUT_DELETE, "/v1/threads/{msgid}/follow", topic::FOLLOWS, Source::Account),
-    rule(&["POST"], "/v1/threads/{msgid}/read", topic::READ, Source::Account),
+    rule(
+        &["PUT"],
+        "/v1/preferences/notifications",
+        topic::PREFS,
+        Source::Account,
+    ),
+    rule(
+        &["PUT"],
+        "/v1/preferences/link-previews",
+        topic::PREFS,
+        Source::Account,
+    ),
+    rule(
+        PUT_DELETE,
+        "/v1/mutes/{conv}",
+        topic::MUTES,
+        Source::Account,
+    ),
+    rule(
+        PUT_DELETE,
+        "/v1/notify-levels/{conv}",
+        topic::NOTIFY_LEVELS,
+        Source::Account,
+    ),
+    rule(
+        PUT_DELETE,
+        "/v1/threads/{msgid}/follow",
+        topic::FOLLOWS,
+        Source::Account,
+    ),
+    rule(
+        &["POST"],
+        "/v1/threads/{msgid}/read",
+        topic::READ,
+        Source::Account,
+    ),
     rule(PUT_DELETE, "/v1/drafts", topic::DRAFTS, Source::Account),
-    rule(PUT_DELETE, "/v1/saves/{msgid}", topic::SAVES, Source::Account),
-    rule(&["PUT"], "/v1/sidebar/sections", topic::SECTIONS, Source::Account),
+    rule(
+        PUT_DELETE,
+        "/v1/saves/{msgid}",
+        topic::SAVES,
+        Source::Account,
+    ),
+    rule(
+        &["PUT"],
+        "/v1/sidebar/sections",
+        topic::SECTIONS,
+        Source::Account,
+    ),
     rule(&["POST"], "/v1/read", topic::READ, Source::Account),
     rule(&["POST"], "/v1/unread", topic::READ, Source::Account),
     rule(&["POST"], "/v1/read/all", topic::READ, Source::Account),
     rule(&["POST"], "/v1/activity/read", topic::READ, Source::Account),
-    rule(&["POST"], "/v1/scheduled", topic::SCHEDULED, Source::Account),
-    rule(&["PATCH", "DELETE"], "/v1/scheduled/{id}", topic::SCHEDULED, Source::Account),
-    rule(&["POST"], "/v1/reminders", topic::REMINDERS, Source::Account),
-    rule(&["PATCH", "DELETE"], "/v1/reminders/{id}", topic::REMINDERS, Source::Account),
-    rule(PUT_DELETE, "/v1/pins/{msgid}", topic::PINS, Source::MsgidConv),
-    rule(&["DELETE"], "/v1/messages/{msgid}/previews", topic::PREVIEWS, Source::MsgidConv),
-    rule(&["POST"], "/v1/bookmarks", topic::BOOKMARKS, Source::ResponseConv),
-    rule(&["DELETE"], "/v1/bookmarks/{id}", topic::BOOKMARKS, Source::BookmarkConv),
-    rule(&["PUT"], "/v1/channels/{channel}/meta", topic::CHANNEL_META, Source::PathConv("channel")),
-    rule(&["POST"], "/v1/group-dms", topic::GROUP_DMS, Source::ResponseConv),
-    rule(&["PATCH"], "/v1/group-dms/{conv}", topic::GROUP_DMS, Source::PathConv("conv")),
-    rule(PUT_DELETE, "/v1/groups/{handle}", topic::GROUPS, Source::All),
+    rule(
+        &["POST"],
+        "/v1/scheduled",
+        topic::SCHEDULED,
+        Source::Account,
+    ),
+    rule(
+        &["PATCH", "DELETE"],
+        "/v1/scheduled/{id}",
+        topic::SCHEDULED,
+        Source::Account,
+    ),
+    rule(
+        &["POST"],
+        "/v1/reminders",
+        topic::REMINDERS,
+        Source::Account,
+    ),
+    rule(
+        &["PATCH", "DELETE"],
+        "/v1/reminders/{id}",
+        topic::REMINDERS,
+        Source::Account,
+    ),
+    rule(
+        PUT_DELETE,
+        "/v1/pins/{msgid}",
+        topic::PINS,
+        Source::MsgidConv,
+    ),
+    rule(
+        &["DELETE"],
+        "/v1/messages/{msgid}/previews",
+        topic::PREVIEWS,
+        Source::MsgidConv,
+    ),
+    rule(
+        &["POST"],
+        "/v1/bookmarks",
+        topic::BOOKMARKS,
+        Source::ResponseConv,
+    ),
+    rule(
+        &["DELETE"],
+        "/v1/bookmarks/{id}",
+        topic::BOOKMARKS,
+        Source::BookmarkConv,
+    ),
+    rule(
+        &["PUT"],
+        "/v1/channels/{channel}/meta",
+        topic::CHANNEL_META,
+        Source::PathConv("channel"),
+    ),
+    rule(
+        &["POST"],
+        "/v1/group-dms",
+        topic::GROUP_DMS,
+        Source::ResponseConv,
+    ),
+    rule(
+        &["PATCH"],
+        "/v1/group-dms/{conv}",
+        topic::GROUP_DMS,
+        Source::PathConv("conv"),
+    ),
+    rule(
+        PUT_DELETE,
+        "/v1/groups/{handle}",
+        topic::GROUPS,
+        Source::All,
+    ),
     rule(&["POST"], "/v1/emoji", topic::EMOJI, Source::All),
     rule(&["DELETE"], "/v1/emoji/{name}", topic::EMOJI, Source::All),
 ];
 
-/// Mutating routes that publish nothing: sessions, files (they reach
-/// clients as messages), and push subscriptions (one device's own).
+/// Mutating routes that publish nothing through [`hook`]: sessions, files
+/// (they reach clients as messages), push subscriptions (one device's own),
+/// and calls (`crate::calls` publishes `calls` to both parties itself;
+/// signals reach the other leg through the call's own long poll).
 pub const UNTRACKED: &[(&str, &str)] = &[
     ("POST", "/v1/session"),
     ("DELETE", "/v1/session"),
@@ -637,6 +757,11 @@ pub const UNTRACKED: &[(&str, &str)] = &[
     ("DELETE", "/v1/files/{id}"),
     ("POST", "/v1/push/subscribe"),
     ("DELETE", "/v1/push/subscribe/{id}"),
+    ("POST", "/v1/calls"),
+    ("POST", "/v1/calls/{id}/answer"),
+    ("POST", "/v1/calls/{id}/decline"),
+    ("POST", "/v1/calls/{id}/leave"),
+    ("POST", "/v1/calls/{id}/signal"),
 ];
 
 /// The rule for a matched route, if it publishes.
@@ -678,7 +803,12 @@ fn path_param(pattern: &str, path: &str, name: &str) -> Option<String> {
 }
 
 /// Do-not-disturb and quiet-hour settings, to see whether a PUT changed them.
-type DndSig = (Option<String>, Option<String>, Option<String>, Option<String>);
+type DndSig = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 async fn dnd_sig(st: &Shared, me: &str) -> Option<DndSig> {
     let me = me.to_string();
@@ -831,7 +961,14 @@ mod tests {
     /// alice (operator) and bob in #lab with message m1, a DM d1 from alice
     /// to bob; carol is not a member.
     fn lab(fx: &Fx) {
-        fx.feed(rec("j1", "JOIN", "alice", "#lab", "", json!({"dsc/op": "1"})));
+        fx.feed(rec(
+            "j1",
+            "JOIN",
+            "alice",
+            "#lab",
+            "",
+            json!({"dsc/op": "1"}),
+        ));
         fx.feed(rec("j2", "JOIN", "bob", "#lab", "", json!({})));
         fx.feed(rec("m1", "PRIVMSG", "alice", "#lab", "hello", json!({})));
         fx.feed(rec("d1", "PRIVMSG", "alice", "bob", "psst", json!({})));
@@ -848,7 +985,9 @@ mod tests {
         for bad in ["", "x", "-1", "abc-1", late.as_str(), plus.as_str()] {
             assert_eq!(hub.parse_cursor(bad), None, "{bad}");
         }
-        assert!(matches!(hub.read_since(0), Read::Batch { head: 0, ref entries } if entries.is_empty()));
+        assert!(
+            matches!(hub.read_since(0), Read::Batch { head: 0, ref entries } if entries.is_empty())
+        );
         assert!(matches!(hub.read_since(1), Read::Reset), "from the future");
         hub.publish(topic::EMOJI, Scope::All);
         publish(&hub, topic::DRAFTS, Scope::account("Alice"));
@@ -864,8 +1003,14 @@ mod tests {
         for _ in 0..LOG_CAPACITY {
             hub.publish(topic::EMOJI, Scope::All);
         }
-        assert!(matches!(hub.read_since(0), Read::Reset), "dropped from the log");
-        assert!(matches!(hub.read_since(2), Read::Batch { .. }), "oldest kept is 3");
+        assert!(
+            matches!(hub.read_since(0), Read::Reset),
+            "dropped from the log"
+        );
+        assert!(
+            matches!(hub.read_since(2), Read::Batch { .. }),
+            "oldest kept is 3"
+        );
         let head = (LOG_CAPACITY + 2) as u64;
         match hub.read_since(head) {
             Read::Batch { head: h, entries } => {
@@ -883,18 +1028,33 @@ mod tests {
         let mut slots: Vec<_> = (0..MAX_WAITERS_PER_ACCOUNT)
             .map(|_| hub.enter("Bob", None))
             .collect();
-        assert!(hub.enter("alice", None).evicted.try_recv().is_err(), "per account");
+        assert!(
+            hub.enter("alice", None).evicted.try_recv().is_err(),
+            "per account"
+        );
         assert_eq!(hub.waiting("bob"), MAX_WAITERS_PER_ACCOUNT);
         // Full: the newest gets in and the oldest ends.
         let newest = hub.enter("bob", Some("tab-a"));
         assert_eq!(hub.waiting("bob"), MAX_WAITERS_PER_ACCOUNT);
-        assert_eq!(slots[0].evicted.try_recv(), Err(oneshot::error::TryRecvError::Closed));
-        assert_eq!(slots[1].evicted.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(
+            slots[0].evicted.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(
+            slots[1].evicted.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
         // The same client replaces only its own earlier poll.
         let mut newest = newest;
         let again = hub.enter("bob", Some("tab-a"));
-        assert_eq!(newest.evicted.try_recv(), Err(oneshot::error::TryRecvError::Closed));
-        assert_eq!(slots[1].evicted.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(
+            newest.evicted.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(
+            slots[1].evicted.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
         drop(newest);
         assert_eq!(hub.waiting("bob"), MAX_WAITERS_PER_ACCOUNT);
         drop(slots);
@@ -911,10 +1071,18 @@ mod tests {
         assert_eq!(pct_decode("%zz"), None);
         assert_eq!(pct_decode("%ff"), None, "not UTF-8");
         assert_eq!(
-            path_param("/v1/channels/{channel}/meta", "/v1/channels/%23Lab/meta", "channel").as_deref(),
+            path_param(
+                "/v1/channels/{channel}/meta",
+                "/v1/channels/%23Lab/meta",
+                "channel"
+            )
+            .as_deref(),
             Some("#Lab")
         );
-        assert_eq!(path_param("/v1/pins/{msgid}", "/v1/pins/a/b", "msgid"), None);
+        assert_eq!(
+            path_param("/v1/pins/{msgid}", "/v1/pins/a/b", "msgid"),
+            None
+        );
         assert_eq!(path_param("/v1/pins/{msgid}", "/v1/pins/m1", "id"), None);
         assert!(valid_client_id("tab-1_A"));
         let long = "x".repeat(MAX_CLIENT_LEN + 1);
@@ -932,9 +1100,12 @@ mod tests {
         assert_eq!(parse_wait(Some("9")).unwrap(), 9);
         assert_eq!(parse_wait(Some("600")).unwrap(), MAX_WAIT_SECS);
         assert!(parse_wait(Some("-1")).is_err());
-        assert_eq!(rule_for("PUT", "/v1/pins/{msgid}").unwrap().topic, topic::PINS);
+        assert_eq!(
+            rule_for("PUT", "/v1/pins/{msgid}").unwrap().topic,
+            topic::PINS
+        );
         assert!(rule_for("GET", "/v1/pins/{msgid}").is_none());
-        assert_eq!(TOPICS.len(), 20);
+        assert_eq!(TOPICS.len(), 21);
     }
 
     /// Every mutating route in docs/API.md publishes or is listed as untracked.
@@ -951,11 +1122,18 @@ mod tests {
         let mut covered: HashSet<(String, String)> = HashSet::new();
         for r in RULES {
             for m in r.methods {
-                assert!(covered.insert((m.to_string(), norm(r.path))), "duplicate rule {m} {}", r.path);
+                assert!(
+                    covered.insert((m.to_string(), norm(r.path))),
+                    "duplicate rule {m} {}",
+                    r.path
+                );
             }
         }
         for (m, p) in UNTRACKED {
-            assert!(rule_for(m, p).is_none(), "{m} {p} both tracked and untracked");
+            assert!(
+                rule_for(m, p).is_none(),
+                "{m} {p} both tracked and untracked"
+            );
             covered.insert((m.to_string(), norm(p)));
         }
         let mut documented = HashSet::new();
@@ -977,7 +1155,10 @@ mod tests {
             assert!(documented.contains(key), "{key:?} is not documented");
         }
         for t in TOPICS {
-            assert!(doc.contains(&format!("`{t}`")), "topic {t} is not documented");
+            assert!(
+                doc.contains(&format!("`{t}`")),
+                "topic {t} is not documented"
+            );
         }
     }
 
@@ -988,9 +1169,13 @@ mod tests {
         assert_eq!(s, StatusCode::UNAUTHORIZED);
         let alice = fx.login("alice").await;
         let c = cursor(&fx, &alice).await;
-        let (s, _) = fx.get(&format!("/v1/changes?since={c}&wait=x"), Some(&alice)).await;
+        let (s, _) = fx
+            .get(&format!("/v1/changes?since={c}&wait=x"), Some(&alice))
+            .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
-        let (s, _) = fx.get(&format!("/v1/changes?since={c}&client=a.b"), Some(&alice)).await;
+        let (s, _) = fx
+            .get(&format!("/v1/changes?since={c}&client=a.b"), Some(&alice))
+            .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         let b = poll(&fx, &alice, &c).await;
         assert_eq!(b["changes"], json!([]));
@@ -1012,20 +1197,40 @@ mod tests {
         let c = cursor(&fx, &bob).await;
 
         let (s, _) = fx
-            .send("PUT", "/v1/profile", Some(&alice), Some(json!({"display_name": "Al"})))
+            .send(
+                "PUT",
+                "/v1/profile",
+                Some(&alice),
+                Some(json!({"display_name": "Al"})),
+            )
             .await;
         assert_eq!(s, StatusCode::OK);
         let (s, _) = fx
-            .send("PUT", "/v1/drafts", Some(&alice), Some(json!({"conv": "@bob", "text": "hi"})))
+            .send(
+                "PUT",
+                "/v1/drafts",
+                Some(&alice),
+                Some(json!({"conv": "@bob", "text": "hi"})),
+            )
             .await;
         assert_eq!(s, StatusCode::OK);
         let (s, _) = fx
-            .send("PUT", "/v1/drafts", Some(&alice), Some(json!({"conv": "@bob", "text": "hi again"})))
+            .send(
+                "PUT",
+                "/v1/drafts",
+                Some(&alice),
+                Some(json!({"conv": "@bob", "text": "hi again"})),
+            )
             .await;
         assert_eq!(s, StatusCode::OK);
         // A refused write publishes nothing.
         let (s, _) = fx
-            .send("PUT", "/v1/profile", Some(&alice), Some(json!({"display_name": "\u{0007}"})))
+            .send(
+                "PUT",
+                "/v1/profile",
+                Some(&alice),
+                Some(json!({"display_name": "\u{0007}"})),
+            )
             .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
 
@@ -1064,15 +1269,26 @@ mod tests {
             )
             .await;
         assert_eq!(s, StatusCode::CREATED, "{created}");
-        assert_eq!(created["conv"], "#lab", "the response body is passed through");
+        assert_eq!(
+            created["conv"], "#lab",
+            "the response body is passed through"
+        );
         let (s, _) = fx
-            .send("PUT", "/v1/channels/%23lab/meta", Some(&alice), Some(json!({"description": "Lab"})))
+            .send(
+                "PUT",
+                "/v1/channels/%23lab/meta",
+                Some(&alice),
+                Some(json!({"description": "Lab"})),
+            )
             .await;
         assert!(s.is_success(), "{s}");
 
         let b = poll(&fx, &bob, &c).await;
         assert!(has(&b, "pins", Some("#lab")), "{b}");
-        assert!(has(&b, "pins", Some("@alice")), "DMs are labelled for the viewer: {b}");
+        assert!(
+            has(&b, "pins", Some("@alice")),
+            "DMs are labelled for the viewer: {b}"
+        );
         assert!(has(&b, "bookmarks", Some("#lab")), "{b}");
         assert!(has(&b, "channel-meta", Some("#lab")), "{b}");
         let a = poll(&fx, &alice, &c).await;
@@ -1089,7 +1305,10 @@ mod tests {
             .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
         let a = poll(&fx, &alice, &c2).await;
-        assert_eq!(hints(&a), vec![json!({"topic": "bookmarks", "conv": "#lab"})]);
+        assert_eq!(
+            hints(&a),
+            vec![json!({"topic": "bookmarks", "conv": "#lab"})]
+        );
 
         // Visibility is checked when the hint is read: bob left #lab.
         let c3 = a["cursor"].as_str().unwrap().to_string();
@@ -1109,7 +1328,12 @@ mod tests {
         let bob = fx.login("bob").await;
         let c = cursor(&fx, &alice).await;
         let (s, g) = fx
-            .send("POST", "/v1/group-dms", Some(&alice), Some(json!({"members": ["bob", "carol"]})))
+            .send(
+                "POST",
+                "/v1/group-dms",
+                Some(&alice),
+                Some(json!({"members": ["bob", "carol"]})),
+            )
             .await;
         assert!(s.is_success(), "{g}");
         let conv = g["conv"].as_str().unwrap().to_string();
@@ -1131,12 +1355,18 @@ mod tests {
             .await;
         assert!(s.is_success());
         let b = poll(&fx, &bob, &c).await;
-        assert_eq!(hints(&b), vec![json!({"topic": "group-dms", "conv": conv.clone()})], "{b}");
+        assert_eq!(
+            hints(&b),
+            vec![json!({"topic": "group-dms", "conv": conv.clone()})],
+            "{b}"
+        );
         let a = poll(&fx, &alice, &c).await;
 
         // Push subscriptions and sessions publish nothing.
         let c2 = a["cursor"].as_str().unwrap().to_string();
-        let (s, _) = fx.send("DELETE", "/v1/push/subscribe/00", Some(&alice), None).await;
+        let (s, _) = fx
+            .send("DELETE", "/v1/push/subscribe/00", Some(&alice), None)
+            .await;
         assert!(!s.is_server_error());
         let a = poll(&fx, &alice, &c2).await;
         assert_eq!(a["changes"], json!([]));
@@ -1149,7 +1379,14 @@ mod tests {
         let alice = fx.login("alice").await;
         let bob = fx.login("bob").await;
         let c = cursor(&fx, &bob).await;
-        let put = |body: Value| fx.send("PUT", "/v1/preferences/notifications", Some(&alice), Some(body));
+        let put = |body: Value| {
+            fx.send(
+                "PUT",
+                "/v1/preferences/notifications",
+                Some(&alice),
+                Some(body),
+            )
+        };
         assert_eq!(put(json!({"desktop_mode": "none"})).await.0, StatusCode::OK);
         let b = poll(&fx, &bob, &c).await;
         assert_eq!(b["changes"], json!([]), "{b}");
@@ -1158,7 +1395,9 @@ mod tests {
 
         let c = b["cursor"].as_str().unwrap().to_string();
         assert_eq!(
-            put(json!({"quiet_start": "22:00", "quiet_end": "07:00"})).await.0,
+            put(json!({"quiet_start": "22:00", "quiet_end": "07:00"}))
+                .await
+                .0,
             StatusCode::OK
         );
         let b = poll(&fx, &bob, &c).await;
@@ -1166,7 +1405,9 @@ mod tests {
         // Same values again: no presence change.
         let c = b["cursor"].as_str().unwrap().to_string();
         assert_eq!(
-            put(json!({"quiet_start": "22:00", "quiet_end": "07:00"})).await.0,
+            put(json!({"quiet_start": "22:00", "quiet_end": "07:00"}))
+                .await
+                .0,
             StatusCode::OK
         );
         assert_eq!(poll(&fx, &bob, &c).await["changes"], json!([]));
@@ -1207,14 +1448,29 @@ mod tests {
         let (got, _) = tokio::join!(fx.get(&uri, Some(&bob)), async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             // Bob's own per-account change does not wake him for alice's.
-            fx.send("PUT", "/v1/drafts", Some(&alice), Some(json!({"conv": "@bob", "text": "x"})))
-                .await;
+            fx.send(
+                "PUT",
+                "/v1/drafts",
+                Some(&alice),
+                Some(json!({"conv": "@bob", "text": "x"})),
+            )
+            .await;
             tokio::time::sleep(Duration::from_millis(100)).await;
-            fx.send("PUT", "/v1/profile/status", Some(&alice), Some(json!({"emoji": "🌴", "text": "away"})))
-                .await
+            fx.send(
+                "PUT",
+                "/v1/profile/status",
+                Some(&alice),
+                Some(json!({"emoji": "🌴", "text": "away"})),
+            )
+            .await
         });
         assert_eq!(got.0, StatusCode::OK);
-        assert_eq!(hints(&got.1), vec![json!({"topic": "profiles"})], "{}", got.1);
+        assert_eq!(
+            hints(&got.1),
+            vec![json!({"topic": "profiles"})],
+            "{}",
+            got.1
+        );
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(fx.state.changes.waiting("bob"), 0, "slot released");
 
@@ -1227,7 +1483,10 @@ mod tests {
         });
         assert_eq!(got.0, StatusCode::OK);
         assert_eq!(got.1["changes"], json!([]));
-        assert!(started.elapsed() < Duration::from_secs(10), "shutdown is not held up");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "shutdown is not held up"
+        );
         // Closed: later polls answer at once.
         let (s, b) = fx.get(&uri, Some(&bob)).await;
         assert_eq!(s, StatusCode::OK);

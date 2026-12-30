@@ -28,6 +28,8 @@ For people who build, change, deploy, or run Toight. Users of the chat should re
 | [android.md](android.md) | Android app internals |
 | [configuration.md](configuration.md) | Every setting: sidecar, `/config.json`, gateway, Android |
 | [operations.md](operations.md) | systemd, TLS and proxies, accounts, backup and restore, upgrades, event log, monitoring |
+| [calls.md](calls.md) | 1:1 audio calls: how they work, coturn and TURN setup, operating them |
+| [calls-design.md](calls-design.md) | Design note for calls and later slices |
 | [security.md](security.md) | Security model and operator checklist |
 | [troubleshooting.md](troubleshooting.md) | Symptoms and fixes |
 | [limitations.md](limitations.md) | Known limitations |

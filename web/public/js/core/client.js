@@ -26,6 +26,7 @@ import {
 } from './irc.js';
 import { BROADCAST_TAG, isQuoteId, oldestSelector, QUOTE_TAG } from './messages.js';
 import { FORWARD_PLACEHOLDER, forwardBody } from './forward.js';
+import { CALL_LINE_TEXT, CALL_TAG, isCallId } from './calls.js';
 import { isGroupDmName, reactTag, replyTag, TAGS, unreactTag } from './meta.js';
 import {
   batchLines,
@@ -1431,6 +1432,20 @@ export function createClient({
         fileId: file.id,
       });
       sendLine(serializeLine('PRIVMSG', [target, url], tags, { trailing: true }));
+      return true;
+    },
+
+    /**
+     * The caller's one DM line for a call: `@+dsc/call=<id> PRIVMSG peer
+     * :started a call in Toight`. Call setup itself never goes over IRC.
+     */
+    sendCallLine(peer, callId) {
+      if (!peer || !isCallId(callId) || isChannelName(peer)) return false;
+      if (!ready() || !hasCap('message-tags')) return false;
+      const tags = { [CALL_TAG]: callId };
+      localSeq += 1;
+      dispatch({ type: 'localEcho', id: `local-${localSeq}`, target: peer, text: CALL_LINE_TEXT, time: now(), pending: hasCap('echo-message'), tags });
+      sendLine(serializeLine('PRIVMSG', [peer, CALL_LINE_TEXT], tags, { trailing: true }));
       return true;
     },
 

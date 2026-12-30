@@ -358,12 +358,16 @@ export function messageNode(msg, header, opts) {
 
   let textNode = null;
   let mentionsSelf = false;
+  // A call's DM line (`+dsc/call`): its state from the sidecar instead of the fallback text.
+  const callNode = kind === 'privmsg' && !msg.deleted && !editing && opts.callLine ? opts.callLine(msg) : null;
   if (kind === 'system') {
     textNode = h('div', { class: 'msg-text', dataset: { testid: 'message-text' } }, msg.text);
   } else if (msg.deleted) {
     textNode = h('div', { class: 'msg-text msg-deleted', dataset: { testid: 'message-deleted' } }, 'This message was deleted.');
   } else if (editing) {
     textNode = opts.editor;
+  } else if (callNode) {
+    textNode = callNode;
   } else if (!showsBody(msg)) {
     // A forward without a note: the quote card is the whole message.
     textNode = msg.edited ? h('span', { class: 'msg-edited', dataset: { testid: 'message-edited' } }, '(edited)') : null;

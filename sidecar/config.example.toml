@@ -123,6 +123,31 @@ max_upload_bytes = 20971520
 # members = ["alice", "bob"]
 # description = "Pager rota"
 
+# 1:1 audio calls in DMs (optional). Without this section calls are off and
+# every /v1/calls route answers 404. Audio goes browser to browser; a TURN
+# server (coturn) on this host relays it when two people cannot connect
+# directly. See docs/dev/calls.md for coturn, its firewall ports, and the
+# denied-peer-ip lines that keep TURN users off this host's loopback
+# services. Unknown keys in this table are an error.
+#
+# [calls]
+# enabled = true
+# Handed to browsers as ICE servers: turn: or turns: URLs only. No public
+# STUN server is ever added. Empty: calls work only on one LAN or VPN.
+# turn_urls = [
+#   "turn:chat.example.com:3478?transport=udp",
+#   "turn:chat.example.com:3478?transport=tcp",
+#   "turns:chat.example.com:5349?transport=tcp",
+# ]
+# File holding the secret shared with coturn (use-auth-secret). 0600, at
+# least 32 printable characters; a trailing newline is ignored. Never put
+# the secret itself in this file or a repository.
+# turn_secret_file = "/etc/toight/turn.secret"
+# How long one TURN login lasts (300..604800). It must cover a long call.
+# turn_credential_ttl_secs = 28800
+# How long an unanswered call rings, in seconds (10..300).
+# ring_secs = 45
+
 # Web Push (optional). Without this section push is off and the
 # /v1/push routes answer 404. Keep this table last: TOML keys after it
 # would belong to it.

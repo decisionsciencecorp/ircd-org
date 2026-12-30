@@ -14,6 +14,7 @@ What Toight protects, against whom, how, and where it relies on the operator. To
 - [Uploads and served content](#uploads-and-served-content)
 - [Outbound requests](#outbound-requests)
 - [Web Push privacy](#web-push-privacy)
+- [Calls](#calls)
 - [Android app](#android-app)
 - [What Toight does not protect against](#what-toight-does-not-protect-against)
 - [Operator checklist](#operator-checklist)
@@ -38,9 +39,11 @@ There is no end-to-end encryption between users. Messages are readable on the se
 | Bearer tokens | Browser memory, plus Web Storage in ticket mode | 256-bit random. Only their SHA-256 is kept server side. Revocable. |
 | IRC tickets | In flight only | Short lifetime (default 5 min), never stored. |
 | VAPID private key | `[push] vapid_key_file` | Created `0600`; a looser existing file is refused. |
+| TURN shared secret | `[calls] turn_secret_file`, and a copy in coturn's config | The sidecar refuses a file with group or other permission bits and never accepts the secret inline in its config. coturn's copy: `root:turnserver`, `0640`. |
+| TURN credentials | Handed to the two parties of a call | HMAC of the secret, valid for `turn_credential_ttl_secs` (default 8 h), never stored or logged. |
 | TLS keys | dsc-ircd and the TLS terminator | dsc-ircd refuses key files readable by group or others. |
 
-Passwords, tokens, tickets, the ticket secret, and push endpoint URLs are never logged by the sidecar. The gateway never logs query strings.
+Passwords, tokens, tickets, the ticket secret, push endpoint URLs, the TURN secret and credentials, and call signaling (SDP and ICE candidates) are never logged by the sidecar. The gateway never logs query strings.
 
 ## Transport
 
@@ -48,6 +51,7 @@ Passwords, tokens, tickets, the ticket secret, and push endpoint URLs are never 
 - **Browser to the sidecar:** HTTPS through a TLS terminator. The sidecar itself speaks plain HTTP and binds loopback by default.
 - **Gateway to dsc-ircd:** WSS, verified against the system CAs or a pinned CA file. `ws://` needs an explicit lab flag.
 - **Sidecar scheduled-send worker to dsc-ircd:** TLS (`ircs://`) or WSS, verified against public web roots plus an optional CA file. Plaintext is allowed only on loopback with an explicit test flag.
+- **Call audio:** WebRTC media between the two browsers, encrypted with DTLS-SRTP. When it goes through TURN, coturn relays the encrypted packets and cannot decrypt them. Signaling (SDP and ICE candidates) goes through the sidecar over HTTPS. See [Calls](#calls).
 - **Android app:** HTTPS only, system CAs only, no cleartext, no user-installed CAs.
 - **Origin checks:** dsc-ircd checks the WebSocket `Origin` against `allowed_origins` (an empty list denies every browser). The gateway forwards `Origin` unchanged and can add its own allowlist. The sidecar's CORS allows one exact origin and never `*`.
 
@@ -81,6 +85,7 @@ Details per resource: [sidecar.md](sidecar.md#authorization).
 |------|-------|------|
 | Event log (all messages, including DMs) | dsc-ircd data directory | `0600`, directory `0700`; dsc-ircd refuses looser |
 | Sidecar database (all messages, DMs, personal data) | `db` | `0600`, directory forced to `0700` |
+| Call records (who called whom, when, how long, how it ended) | `calls` table in `db` | As the database. No audio, SDP, or ICE candidates are stored. |
 | Uploads, emoji, avatars | Their directories | Directories `0700`, files `0600`, stored under random ids |
 
 Nothing is encrypted at rest by Toight. Use disk encryption if the threat model needs it, and encrypt backups.
@@ -127,12 +132,26 @@ Payloads are encrypted end to end to the browser (`aes128gcm`), but they pass th
 - The push bridge accepts messages only from the configured origin; the bearer token never crosses it.
 - `allowBackup="false"`.
 
+## Calls
+
+Slice 1 calls are 1:1 audio between the two accounts of a DM. Details: [calls.md](calls.md).
+
+- Every call route needs a bearer token. A call is visible only to its two accounts; anyone else gets `404`, the same as a missing call.
+- Each side of an active call is bound to the session (bearer token) that started or answered it. Signals and hang-ups from another session of the same account are refused with `403`.
+- TURN credentials are issued only to the session that started the call and the one that answered it, never to a third account and never before answering.
+- Signals are capped in size, count, and rate, and are dropped when the call ends. They are held in memory only.
+- The audio is encrypted between the two browsers (DTLS-SRTP). The sidecar and coturn never see it. This is not end-to-end encryption against the operator: the sidecar relays signaling, so a malicious operator could change the sidecar to intercept a call.
+- WebRTC reveals each side's IP addresses to the other through ICE candidates. Slice 1 has no relay-only mode that would hide them.
+- coturn must refuse relaying to private, loopback, and link-local addresses (`denied-peer-ip`), or a signed-in user could use it to reach internal services. The config in [calls.md](calls.md) does this.
+- The microphone is available only when the gateway runs with `--calls` (`Permissions-Policy: microphone=(self)`); otherwise the page cannot ask for it. The Android app grants audio capture only to the configured origin and never the camera.
+
 ## What Toight does not protect against
 
 - A compromised server host or a malicious operator.
 - A compromised browser or device of a signed-in user.
 - Reading of messages by members of a channel the message was sent to, including members who join later and read history.
 - Metadata visible to push services (timing, and that a notification was sent).
+- Call metadata: the operator, and coturn when relaying, see who called whom, when, and for how long. Each party sees the other's IP addresses.
 - Denial of service beyond the built-in caps and rate limits. Put the public endpoints behind whatever protection your network needs.
 
 ## Operator checklist
@@ -145,4 +164,6 @@ Payloads are encrypted end to end to the browser (`aes128gcm`), but they pass th
 - [ ] dsc-ircd config, accounts file, session secret, VAPID key, and data directories are owned by the dsc-ircd user with no group or other access.
 - [ ] No secrets in version control: configs with passwords, `session.key`, `vapid.pem`, `google-services.json`, keystores.
 - [ ] `link_previews.allow_private`, `irc_upstream_insecure`, and `push.allow_insecure_endpoints` are not set in production.
+- [ ] With calls: the TURN secret is a `0600` file referenced by `turn_secret_file`, never committed; coturn has `use-auth-secret`, the `denied-peer-ip` ranges from [calls.md](calls.md), and no `allow-loopback-peers`.
+- [ ] Without calls: the gateway runs without `--calls`, so `microphone=()` stays in `Permissions-Policy`.
 - [ ] Backups are encrypted and access-controlled.

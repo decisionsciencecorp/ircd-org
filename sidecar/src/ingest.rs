@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use crate::activity::{self, Event};
 use crate::edits::{self, DELETE_TAG, EDIT_TAG};
 use crate::store::{self, Conv, NewMessage};
-use crate::{changes, channel_meta, files, ops, push, quotes, renames, threads, unread};
+use crate::{calls, changes, channel_meta, files, ops, push, quotes, renames, threads, unread};
 
 /// Most bytes read from the log per poll. A record is far smaller.
 pub const MAX_CHUNK: usize = 4 * 1024 * 1024;
@@ -328,7 +328,15 @@ fn apply_message(
         // channel PRIVMSG only; a NOTICE never pages a whole channel.
         let broadcasts = command == "PRIVMSG";
         activity::on_message(conn, &event, &rec.text, reply_to.as_deref(), broadcasts)?;
-        if command == "PRIVMSG" {
+        // The DM line of a call (`+dsc/call`) by its caller: linked to the
+        // call, and not pushed as a DM, because the call itself rings.
+        let call_line = command == "PRIVMSG"
+            && matches!(conv, Conv::Dm(..))
+            && match tag(&rec.tags, &[calls::CALL_TAG]) {
+                Some(id) => calls::attach(conn, &rec.msgid, id, &conv_key, sender)?,
+                None => false,
+            };
+        if command == "PRIVMSG" && !call_line {
             push::on_message(
                 conn,
                 &conv,
@@ -869,7 +877,10 @@ mod tests {
         assert_eq!(apply(&conn, &b), Applied::Reply);
         apply(
             &conn,
-            &with_tags(rec("c3", "PRIVMSG", Some("bob"), "#lab"), json!({"+draft/reply": "c1"})),
+            &with_tags(
+                rec("c3", "PRIVMSG", Some("bob"), "#lab"),
+                json!({"+draft/reply": "c1"}),
+            ),
         );
         // On a top-level message the tag means nothing and is not kept.
         let top = with_tags(
@@ -892,7 +903,8 @@ mod tests {
             .unwrap();
         let ids: Vec<&str> = page.messages.iter().map(|m| m.msgid.as_str()).collect();
         assert_eq!(ids, ["c1", "c2", "c4"]);
-        let tags = store::channel_tags(&conn, "#lab", &["c2".into(), "c3".into()], "alice").unwrap();
+        let tags =
+            store::channel_tags(&conn, "#lab", &["c2".into(), "c3".into()], "alice").unwrap();
         assert!(tags[0].broadcast);
         assert!(!tags[1].broadcast);
 
@@ -904,7 +916,10 @@ mod tests {
         edit["text"] = Value::from("fixed");
         assert_eq!(apply(&conn, &edit), Applied::Edited);
         let got = store::get_message(&conn, "c2").unwrap().unwrap();
-        assert_eq!((got.text.as_str(), got.edited, got.broadcast), ("fixed", true, true));
+        assert_eq!(
+            (got.text.as_str(), got.edited, got.broadcast),
+            ("fixed", true, true)
+        );
     }
 
     #[test]
@@ -1184,9 +1199,14 @@ mod tests {
             .unwrap();
         assert_eq!(jobs, ["m1"], "fresh, with a link, once");
         // The worker was woken (a stored permit).
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(1), wake.notified()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), wake.notified())
+                .await
+                .unwrap();
         });
     }
 
@@ -1227,7 +1247,10 @@ mod tests {
         assert!(change_hints(Applied::Joined, b"not json").is_empty());
         assert!(change_hints(Applied::Joined, br#"{"target":"bob"}"#).is_empty());
         // Without a hub nothing is collected.
-        let mut quiet = Tailer::new(log.clone(), store::open(&dir.path().join("q").join("h.sqlite3")).unwrap());
+        let mut quiet = Tailer::new(
+            log.clone(),
+            store::open(&dir.path().join("q").join("h.sqlite3")).unwrap(),
+        );
         assert_eq!(quiet.poll_once().unwrap().lines, 6);
     }
 

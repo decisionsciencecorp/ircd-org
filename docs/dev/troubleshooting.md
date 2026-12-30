@@ -12,6 +12,7 @@ Symptoms, likely causes, and checks. Start with the browser's developer console 
 - [Notifications](#notifications)
 - [Scheduled send](#scheduled-send)
 - [Link previews](#link-previews)
+- [Calls](#calls)
 - [Gateway](#gateway)
 - [Android app](#android-app)
 
@@ -68,6 +69,8 @@ The reason is printed on stderr. Common ones:
 | `irc_upstream needs session_secret_file` | Scheduled send needs tickets. |
 | `cors_origin must be one exact origin` | Set a full origin such as `https://chat.example.com`, or remove the key. |
 | `push.subject must be a mailto: or https:// contact URL` | Fix `[push] subject`. |
+| `calls.` in the message | A `[calls]` key is wrong: unknown key, `turn_urls` not `turn:`/`turns:`, `turn_secret_file` missing while `turn_urls` is set, or a value out of range. See [configuration.md](configuration.md#calls). |
+| `calls.turn_secret_file ... group/world accessible` or `must hold at least 32 characters` | `chmod 600` the secret file (owned by the sidecar's user) and make sure it holds at least 32 printable characters, such as `openssl rand -hex 32`. The sidecar never changes it. |
 | VAPID key refused | An existing key file is readable by group or others. `chmod 600` it. |
 | `bind ...` | The address is in use or not allowed. |
 | `chmod 700` / `open db` errors | The sidecar user cannot create or own the database directory. |
@@ -113,6 +116,24 @@ A misspelled top-level key is not an error: it is ignored and the default applie
 | No previews at all | `[link_previews] enabled = false`, the person turned previews off for themselves, or the sidecar host cannot reach the sites (outbound firewall, DNS). |
 | No preview for an internal site | By design: only public addresses on ports 80 and 443 are fetched. |
 | No preview for a link | At most three links per message are previewed, links inside code are skipped, and a page with neither a title nor a description produces no card. Failures are cached for an hour. |
+
+## Calls
+
+See [calls.md](calls.md) for setup.
+
+| Symptom | Cause and fix |
+|---------|---------------|
+| No **Call** button in a DM | The sidecar has no `[calls]` table or `enabled = false` (`GET /v1/calls/config` answers `404`), the sidecar is older than the web client, or the conversation is a channel or group DM. Calls are 1:1 only. |
+| "Microphone blocked" or the browser never asks for the microphone | The gateway runs without `--calls`, so it sends `Permissions-Policy: microphone=()`. With a static host, its `Permissions-Policy` must allow `microphone=(self)`. The page must be on HTTPS. Otherwise the person denied the permission in the browser's site settings. |
+| The call rings and connects, but there is no audio, or it ends as **failed** | Media cannot flow. Without TURN, two people behind different NATs cannot connect. With TURN: check that UDP 3478 (and TCP 5349 for `turns:`) and coturn's relay port range are open, that `external-ip` is set when coturn is behind NAT, that coturn's secret equals the sidecar's `turn_secret_file`, and that the host and port in `turn_urls` are right. coturn's log shows `401` for a secret mismatch. |
+| Works on the office network, fails from phones on mobile data | The same TURN problem: on one LAN the peers connect directly. |
+| `turns:` fails, `turn:` works | coturn's certificate is missing, expired, or not readable by coturn. |
+| The other side shows **busy** | They are already in a call or ringing on another call. |
+| The call ended by itself after about 40 seconds of silence on one side | That side stopped polling (closed tab, sleeping phone, lost network). The call ends as **lost**. |
+| Calls end when the phone screen turns off or the app goes to the background | A known limit: calls need the page in the foreground on phones. |
+| Calls drop every time the sidecar restarts | Call state lives in memory. Open calls end with reason **restart**. |
+| No ring notification when the app is closed | Push is not configured, the person has notifications off or is in do-not-disturb, or the ring window passed before delivery. |
+| Signaling requests time out behind a proxy | `/api` must allow long polls over 25 s. See [operations.md](operations.md#tls-and-reverse-proxies). |
 
 ## Gateway
 

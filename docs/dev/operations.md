@@ -27,6 +27,7 @@ Running Toight in production: service units, TLS and reverse proxies, accounts, 
 | `toight-sidecar` | **The same user as dsc-ircd** | Read the event log (`0600`) and the session secret; write its own data directory |
 | Gateway (optional) | Any unprivileged user, for example `toight` | Read `web/public/` and the CA file for dsc-ircd |
 | TLS terminator (nginx or similar) | Its usual user | Public certificates |
+| coturn (only with [calls](calls.md)) | Its package's user, for example `turnserver` | Its config with the TURN secret, a public certificate for `turns:`, UDP 3478 and a relay port range open |
 
 The sidecar must share dsc-ircd's user because dsc-ircd creates the event log `0600` and refuses to start if it is group- or world-accessible.
 
@@ -44,6 +45,8 @@ The paths below are the ones used throughout these docs. Any layout works as lon
 | `/var/lib/toight-sidecar/` | `dsc-ircd` | `0700` | `history.sqlite3` (+ `-wal`, `-shm`), `files/`, `emoji/`, `avatars/`, `vapid.pem` |
 | `/srv/toight/public/` | root | readable | Copy of `web/public/` |
 | `/srv/toight/gateway/gateway.py` | root | readable | Copy of the gateway, if used |
+| `/etc/toight/turn.secret` | `dsc-ircd` | `0600` | TURN shared secret, only with [calls](calls.md) |
+| `/etc/turnserver.conf` | root, group `turnserver` | `0640` | coturn config holding a copy of the TURN secret, only with calls |
 
 ## systemd units
 
@@ -219,6 +222,7 @@ Back up both dsc-ircd and the sidecar. The sidecar database holds DMs and everyt
 | Sidecar database | All sidecar data | SQLite online backup (below). Do not copy the file alone while the sidecar runs: it uses WAL mode. |
 | `files_dir`, `emoji_dir`, `avatars_dir` | Uploads, custom emoji, avatars | File copy. Keep modes `0700` / `0600`. |
 | `vapid_key_file` | Losing it invalidates every push subscription | File copy |
+| TURN secret and coturn config | Calls need both to match | File copy. Secret: protect it like a password. |
 | Sidecar config | | File copy |
 | dsc-ircd config, certificates, `session.key` (and `.nonce`) | | File copy |
 | dsc-ircd `org.sqlite3`, `history.sqlite3` | Channels, members, operators, channel history | As the dsc-ircd docs describe (stop the daemon before copying `org.sqlite3`) |
@@ -295,6 +299,9 @@ There is no metrics endpoint. Log lines worth alerting on:
 | `push delivery pass failed`, `VAPID signing failed`, `push subscription keys unusable` | Web Push problems. |
 | `scheduled send pass failed`, `scheduled message failed` | Scheduled send problems. Failed rows also show their reason to the author. |
 | `scheduled messages interrupted by a restart` | Deliveries in progress at shutdown were marked failed. |
+| `calls are on without TURN` | `[calls]` has no `turn_urls`. Calls work only between people on networks that can reach each other directly. |
+| `call sweep failed` | The sidecar could not save call state. Check the database. |
+| `call ended` with `reason=failed` or `reason=lost` often | Media could not connect, or a leg stopped polling. Check coturn ([calls.md](calls.md)). |
 | `reminder pass failed`, `link preview job failed` | Worker errors. |
 | `session store write failed` | Persistent sessions could not be written; the in-memory table stays authoritative until restart. |
 | `query failed` | An API query failed; the client got `500`. |
@@ -309,4 +316,6 @@ There is no metrics endpoint. Log lines worth alerting on:
 | Sign everyone out of the sidecar | Restart the sidecar with `persist_sessions = false`, or stop it and run `DELETE FROM sessions` on its database. |
 | Rotate the VAPID key | Stop the sidecar, move the key file away, start it (a new key is generated). Existing subscriptions stop working. A web client that already has notification permission replaces its subscription with one for the new key the next time it syncs push, for example at the next sign-in. |
 | Turn link previews off | `[link_previews] enabled = false`, restart. Stored previews stay. |
+| Rotate the TURN secret | Write a new secret file, copy it into coturn's config, restart coturn and the sidecar. Calls in progress may drop; new calls get new credentials. See [calls.md](calls.md). |
+| Turn calls off | Remove `[calls]` or set `enabled = false`, restart the sidecar. Drop `--calls` from the gateway. |
 | Check disk use | The database grows with history (nothing is pruned), uploads grow until deleted, and the event log grows until rotated. |

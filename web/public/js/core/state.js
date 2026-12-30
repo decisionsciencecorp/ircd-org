@@ -520,6 +520,7 @@ export function reduce(state, action) {
         file: a.file,
         fileId: a.fileId,
         quoteId: a.quoteId,
+        tags: a.tags,
       });
       break;
     }

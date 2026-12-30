@@ -30,7 +30,11 @@ Current limits of Toight, as of this version. Each one follows from the code or 
 - **Pushes and previews are skipped for replayed history** (messages more than 10 minutes old when ingested).
 - **User group management** over the API is limited to accounts in `group_admins`; IRC channel operators get no extra rights there.
 - **Group DMs** hold 3 to 9 people (the creator plus 2 to 8 others).
-- **No voice, video, or screen sharing.**
+- **Calls are 1:1 audio only** ([calls.md](calls.md)): no video, group calls, calls in channels or group DMs, screen sharing, recording, or voicemail. One call per account at a time.
+- **No TURN on TCP 443.** A network that allows only HTTPS outbound cannot carry calls.
+- **Call state is in memory.** A sidecar restart ends every open call; one side silent for 40 s ends it as `lost`.
+- **Calls need the page in the foreground on phones.** No background audio service, no system call UI (Android `ConnectionService`, iOS CallKit).
+- **Call audio is not end-to-end encrypted against the operator.** It is DTLS-SRTP between browsers, but the sidecar relays signaling.
 - **No end-to-end encryption.**
 - **No native desktop or iOS app.** iOS users can install the PWA where the browser supports it.
 

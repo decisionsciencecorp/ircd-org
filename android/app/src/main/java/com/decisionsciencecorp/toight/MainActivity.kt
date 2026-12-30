@@ -5,12 +5,14 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Log
 import android.view.View
+import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -24,6 +26,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -44,6 +47,10 @@ import java.io.IOException
  *   notification tap on an open page is delivered to it instead of a reload.
  * - File inputs open the system picker, with the camera as an extra choice;
  *   the page uploads the picked files as it does in a browser.
+ * - Calls (1:1 audio): the page may capture the microphone, and nothing
+ *   else, after Android's own RECORD_AUDIO prompt ([MicPolicy]). Calls work
+ *   while the app is in front; Android silences the microphone of apps in
+ *   the background.
  */
 class MainActivity : ComponentActivity() {
     private var webView: WebView? = null
@@ -55,6 +62,8 @@ class MainActivity : ComponentActivity() {
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private var cameraUri: Uri? = null
     private var permissionDone: (() -> Unit)? = null
+    /** A page microphone request waiting for Android's RECORD_AUDIO prompt. */
+    private var pendingMic: PermissionRequest? = null
 
     private val pickConfig = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@registerForActivityResult
@@ -73,6 +82,12 @@ class MainActivity : ComponentActivity() {
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         permissionDone?.invoke()
         permissionDone = null
+    }
+
+    private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val request = pendingMic ?: return@registerForActivityResult
+        pendingMic = null
+        if (granted) request.grant(arrayOf(MicPolicy.AUDIO_CAPTURE)) else request.deny()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -133,6 +148,8 @@ class MainActivity : ComponentActivity() {
         if (PushHub.page === bridge?.page) PushHub.page = null
         fileCallback?.onReceiveValue(null)
         fileCallback = null
+        pendingMic?.deny()
+        pendingMic = null
         webView?.destroy()
         webView = null
         super.onDestroy()
@@ -279,6 +296,33 @@ class MainActivity : ComponentActivity() {
     // ------------------------------------------------------------ file inputs
 
     private inner class ChromeClient : WebChromeClient() {
+        /** The microphone for calls: the configured origin only, audio only. */
+        override fun onPermissionRequest(request: PermissionRequest) {
+            val cfg = config
+            val grant = if (cfg == null) {
+                emptyArray()
+            } else {
+                MicPolicy.grantable(cfg.origin, request.origin?.toString(), request.resources)
+            }
+            if (grant.isEmpty()) {
+                request.deny()
+                return
+            }
+            if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                request.grant(grant)
+                return
+            }
+            pendingMic?.deny()
+            pendingMic = request
+            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+
+        override fun onPermissionRequestCanceled(request: PermissionRequest) {
+            if (pendingMic === request) pendingMic = null
+        }
+
         override fun onShowFileChooser(
             view: WebView,
             callback: ValueCallback<Array<Uri>>,

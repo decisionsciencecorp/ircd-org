@@ -58,29 +58,39 @@ pub struct Fx {
 
 impl Fx {
     pub fn new() -> Self {
-        Self::build(ACCOUNTS, None, false, Default::default())
+        Self::build(ACCOUNTS, None, false, Default::default(), None)
     }
 
     /// Like [`Fx::new`], with Web Push configured.
     pub fn with_push(push: Arc<crate::push::Push>) -> Self {
-        Self::build(ACCOUNTS, Some(push), false, Default::default())
+        Self::build(ACCOUNTS, Some(push), false, Default::default(), None)
+    }
+
+    /// Like [`Fx::new`], with calls (`[calls]`) turned on, and optionally
+    /// Web Push.
+    pub fn with_calls(
+        settings: crate::calls::Settings,
+        push: Option<Arc<crate::push::Push>>,
+    ) -> Self {
+        let calls = Arc::new(crate::calls::Calls::new(settings));
+        Self::build(ACCOUNTS, push, false, Default::default(), Some(calls))
     }
 
     /// Like [`Fx::new`], with a different accounts file (passwords must be
     /// `<name>-pw` for [`Fx::login`]).
     pub fn with_accounts(accounts: &str) -> Self {
-        Self::build(accounts, None, false, Default::default())
+        Self::build(accounts, None, false, Default::default(), None)
     }
 
     /// Like [`Fx::new`], with scheduled send turned on (the routes answer;
     /// tests drive the worker themselves).
     pub fn with_scheduled() -> Self {
-        Self::build(ACCOUNTS, None, true, Default::default())
+        Self::build(ACCOUNTS, None, true, Default::default(), None)
     }
 
     /// Like [`Fx::new`], with user group settings (admins, threshold).
     pub fn with_groups(groups: crate::groups::Settings) -> Self {
-        Self::build(ACCOUNTS, None, false, groups)
+        Self::build(ACCOUNTS, None, false, groups, None)
     }
 
     /// The database file, for a second connection (a worker's).
@@ -93,6 +103,7 @@ impl Fx {
         push: Option<Arc<crate::push::Push>>,
         scheduled: bool,
         groups: crate::groups::Settings,
+        calls: Option<Arc<crate::calls::Calls>>,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let conn = store::open(&dir.path().join("db").join("h.sqlite3")).unwrap();
@@ -118,6 +129,7 @@ impl Fx {
             groups,
             changes: Arc::new(crate::changes::Hub::new()),
             link_previews: true,
+            calls,
         });
         Self {
             _dir: dir,

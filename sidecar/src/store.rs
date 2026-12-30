@@ -368,6 +368,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     crate::profiles::migrate(conn)?;
     crate::previews::migrate(conn)?;
     crate::renames::migrate(conn)?;
+    crate::calls::migrate(conn)?;
     sessions_migrate(conn)?;
     Ok(())
 }

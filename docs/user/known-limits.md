@@ -7,6 +7,7 @@ What Toight does not do, and the fixed limits you may run into. Limits marked "s
 - [Things Toight does not do](#things-toight-does-not-do)
 - [Accounts and devices](#accounts-and-devices)
 - [Phones and the Android app](#phones-and-the-android-app)
+- [Calls](#calls)
 - [Search](#search)
 - [Size and count limits](#size-and-count-limits)
 
@@ -16,7 +17,7 @@ What Toight does not do, and the fixed limits you may run into. Limits marked "s
 - No read receipts.
 - No automatic away: you are away only when you set it.
 - `@here` notifies everyone in the channel, not only people who are active.
-- No voice or video calls.
+- No video calls, group calls, calls in channels, or screen sharing. Calls are voice only, between two people, from a direct message, and only if your administrator turned them on.
 - Channels cannot be deleted (only archived), and cannot be switched between private and public after they are created.
 - There is no control to let everyone change a channel's topic.
 - You can edit and delete only your own messages.
@@ -36,6 +37,15 @@ What Toight does not do, and the fixed limits you may run into. Limits marked "s
 - The Android app needs Android 8.0 or later. On phones with an outdated built-in web component, the app works without notifications.
 - There is no iPhone app. Add Toight to the Home Screen from Safari instead.
 - On iPhone and iPad, web notifications work only for Toight added to the Home Screen.
+
+## Calls
+
+- One call at a time. Someone who calls you during a call is told you are on another call.
+- On phones, keep Toight on screen during a call. Switching apps or turning the screen off may end it.
+- A call ends if the server restarts, or if one side loses its connection for about 40 seconds.
+- Calls are not recorded, and there is no voicemail.
+- Some networks (for example guest Wi-Fi that allows only web browsing) block calls.
+- The audio is encrypted between the two of you, but the server operator can see who called whom, when, and for how long.
 
 ## Search
 
@@ -67,3 +77,4 @@ What Toight does not do, and the fixed limits you may run into. Limits marked "s
 | Link previews | Up to 3 per message |
 | `@channel` / `@everyone` confirmation | Asked in channels with 20 or more members (server) |
 | Away message | 200 characters |
+| Ringing before a call counts as missed | 45 seconds (server) |

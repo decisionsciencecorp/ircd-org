@@ -20,6 +20,7 @@ This guide is for people who use Toight. If you run a Toight server, see the [se
 | [Direct and group messages](direct-messages.md) | One-to-one messages, group messages, adding people, renaming, leaving |
 | [Writing messages](writing-messages.md) | The message box, formatting, line breaks, emoji, mentions, typing indicator, drafts, scheduled messages |
 | [Working with messages](working-with-messages.md) | Threads, following, reactions, editing, deleting, pins, saving, marking unread, links, forwarding, reminders |
+| [Calls](calls.md) | Voice calls from a direct message: calling, answering, mute, missed calls |
 | [Files and link previews](files-and-links.md) | Attaching files, images, downloads, the Files tab, link previews |
 | [Search](search.md) | The search box and every filter |
 | [Staying on top](staying-on-top.md) | Unread counts, Unreads and Catch up, Activity, Threads, Later, Drafts & sent, sidebar sections |
@@ -43,6 +44,7 @@ Your administrator decides which parts of Toight are turned on. If a feature in 
 | Message text inside push notifications | An administrator setting. By default a push notification shows only who sent the message and where. |
 | **Stay signed in**, and staying signed in after a page reload | Saved sign-in set up on the server. Without it, reloading the page returns you to the sign-in screen. |
 | **Schedule for later** (the clock button beside **Send**) | Scheduled sending set up on the server. |
+| Voice calls (the **Call** button in a direct message) | Calls set up on the server. Off unless your administrator turns them on. |
 | Link previews | On by default. Your administrator can turn them off. |
 | Largest file you can upload | Set by your administrator (20 MB unless they changed it). |
 | Group mentions such as `@oncall` | Groups defined by your administrator. |

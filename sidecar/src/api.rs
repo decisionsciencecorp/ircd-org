@@ -64,6 +64,8 @@ pub struct AppState {
     /// `[link_previews] enabled`: reported as `available` by
     /// `GET /v1/preferences/link-previews`.
     pub link_previews: bool,
+    /// Calls (`[calls]`); `None` means every `/v1/calls` route answers 404.
+    pub calls: Option<Arc<crate::calls::Calls>>,
 }
 
 /// A JSON error response: `{"error": "..."}`.
@@ -150,6 +152,7 @@ pub fn router(state: Shared) -> Router {
         .merge(crate::profiles::routes())
         .merge(crate::previews::routes())
         .merge(crate::renames::routes())
+        .merge(crate::calls::routes())
         .merge(crate::changes::routes())
         // After a successful mutating route: publish its change hint.
         .route_layer(middleware::from_fn_with_state(
@@ -211,7 +214,7 @@ async fn cors(State(st): State<Shared>, req: Request, next: Next) -> Response {
 }
 
 /// Bearer token from the `Authorization` header, if well formed.
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
@@ -334,8 +337,13 @@ async fn login(State(st): State<Shared>, body: Bytes) -> ApiResult<Json<Value>> 
     // Blocking pool: the password check is constant-time over every account
     // and a persistent session is written to SQLite.
     let result = tokio::task::spawn_blocking(move || {
-        st2.sessions
-            .login(&st2.accounts, &req.account, &req.password, req.remember, now)
+        st2.sessions.login(
+            &st2.accounts,
+            &req.account,
+            &req.password,
+            req.remember,
+            now,
+        )
     })
     .await
     .map_err(|_| ApiError::internal())?;
@@ -390,13 +398,12 @@ async fn irc_ticket(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<J
             "session tickets are not configured",
         ));
     }
-    let (ticket, ttl) =
-        mint_ticket(&st, &live.account, live.expires_at, now).ok_or_else(|| {
-            ApiError::new(
-                StatusCode::CONFLICT,
-                "this account cannot use session tickets",
-            )
-        })?;
+    let (ticket, ttl) = mint_ticket(&st, &live.account, live.expires_at, now).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "this account cannot use session tickets",
+        )
+    })?;
     Ok(Json(json!({
         "ticket": ticket,
         "account": live.account,
@@ -647,6 +654,7 @@ mod tests {
             groups: Default::default(),
             changes: Arc::new(crate::changes::Hub::new()),
             link_previews: true,
+            calls: None,
         });
         Fx {
             _dir: dir,
@@ -776,19 +784,30 @@ mod tests {
         let before = unix_now();
         let (s, _, b) = call(
             &fx.app,
-            post_json("/v1/session", None, json!({"account": "ALICE", "password": "a-pass"})),
+            post_json(
+                "/v1/session",
+                None,
+                json!({"account": "ALICE", "password": "a-pass"}),
+            ),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert_eq!(b["account"], "alice");
         assert_eq!(b["expires_in"], 60);
         let exp = check_ticket(b["irc_ticket"].as_str().unwrap(), "alice");
-        assert!(exp > before && exp <= unix_now() + 60, "short-lived, within the session");
+        assert!(
+            exp > before && exp <= unix_now() + 60,
+            "short-lived, within the session"
+        );
         assert!(b["irc_ticket_expires_in"].as_u64().unwrap() <= 60);
         let token = b["token"].as_str().unwrap().to_string();
 
         // A fresh ticket while the bearer token is valid.
-        let (s, _, t) = call(&fx.app, post_json("/v1/session/irc-ticket", Some(&token), json!({}))).await;
+        let (s, _, t) = call(
+            &fx.app,
+            post_json("/v1/session/irc-ticket", Some(&token), json!({})),
+        )
+        .await;
         assert_eq!(s, StatusCode::OK, "{t}");
         assert_eq!(t["account"], "alice");
         check_ticket(t["ticket"].as_str().unwrap(), "alice");
@@ -818,7 +837,11 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(call(&fx.app, del).await.0, StatusCode::NO_CONTENT);
-        let (s, _, _) = call(&fx.app, post_json("/v1/session/irc-ticket", Some(&token), json!({}))).await;
+        let (s, _, _) = call(
+            &fx.app,
+            post_json("/v1/session/irc-ticket", Some(&token), json!({})),
+        )
+        .await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "revoked");
         let (s, _, _) = call(&fx.app, get_req("/v1/dms", Some(&token))).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
@@ -826,7 +849,11 @@ mod tests {
         // A wrong password never yields a ticket.
         let (s, _, b) = call(
             &fx.app,
-            post_json("/v1/session", None, json!({"account": "bob", "password": "nope"})),
+            post_json(
+                "/v1/session",
+                None,
+                json!({"account": "bob", "password": "nope"}),
+            ),
         )
         .await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
@@ -838,16 +865,27 @@ mod tests {
         let fx = fixture(None);
         let (s, _, b) = call(
             &fx.app,
-            post_json("/v1/session", None, json!({"account": "bob", "password": "b-pass"})),
+            post_json(
+                "/v1/session",
+                None,
+                json!({"account": "bob", "password": "b-pass"}),
+            ),
         )
         .await;
         assert_eq!(s, StatusCode::OK);
-        assert!(b.get("irc_ticket").is_none(), "no ticket without a secret: {b}");
+        assert!(
+            b.get("irc_ticket").is_none(),
+            "no ticket without a secret: {b}"
+        );
         assert!(b.get("irc_ticket_expires_in").is_none());
         let token = b["token"].as_str().unwrap().to_string();
         let (s, _, _) = call(&fx.app, get_req("/v1/dms", Some(&token))).await;
         assert_eq!(s, StatusCode::OK);
-        let (s, _, b) = call(&fx.app, post_json("/v1/session/irc-ticket", Some(&token), json!({}))).await;
+        let (s, _, b) = call(
+            &fx.app,
+            post_json("/v1/session/irc-ticket", Some(&token), json!({})),
+        )
+        .await;
         assert_eq!(s, StatusCode::NOT_FOUND);
         assert_eq!(b["error"], "session tickets are not configured");
         // `remember` is accepted (and optional) either way.
@@ -885,17 +923,26 @@ mod tests {
             groups: Default::default(),
             changes: Arc::new(crate::changes::Hub::new()),
             link_previews: true,
+            calls: None,
         });
         let app = router(state);
         let (s, _, b) = call(
             &app,
-            post_json("/v1/session", None, json!({"account": "a.b", "password": "pw"})),
+            post_json(
+                "/v1/session",
+                None,
+                json!({"account": "a.b", "password": "pw"}),
+            ),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "the sidecar session still works");
         assert!(b.get("irc_ticket").is_none());
         let token = b["token"].as_str().unwrap();
-        let (s, _, _) = call(&app, post_json("/v1/session/irc-ticket", Some(token), json!({}))).await;
+        let (s, _, _) = call(
+            &app,
+            post_json("/v1/session/irc-ticket", Some(token), json!({})),
+        )
+        .await;
         assert_eq!(s, StatusCode::CONFLICT);
     }
 
@@ -1093,7 +1140,10 @@ mod tests {
         let (s, _, b) = call(&fx.app, get_req("/v1/threads/d1?limit=5", Some(&alice))).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["replies"][0]["msgid"], "d6");
-        assert_eq!(b["following"], true, "a party of the DM follows its threads");
+        assert_eq!(
+            b["following"], true,
+            "a party of the DM follows its threads"
+        );
         let (s, _, _) = call(&fx.app, get_req("/v1/threads/zz", Some(&alice))).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
     }

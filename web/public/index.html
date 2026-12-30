@@ -45,6 +45,9 @@
   <!-- Workspace shell -->
   <div id="app" class="app" data-testid="app-shell" hidden>
     <div id="status-bar" class="status-bar" data-testid="connection-status" role="status" hidden></div>
+    <!-- Calls: ringing banner and call bar (ui/calls-ui.js); remote audio plays here. -->
+    <div id="call-area" class="call-area" data-testid="call-area" hidden></div>
+    <audio id="call-audio" data-testid="call-audio" autoplay hidden></audio>
     <header id="topbar" class="topbar" data-testid="topbar" hidden>
       <form id="search-form" class="search-form" role="search" data-testid="search-form">
         <span class="search-glyph" data-icon="search" data-icon-size="16"></span>
@@ -191,6 +194,7 @@
           </div>
           <div class="conv-actions">
             <button id="header-search" class="icon-btn narrow-only" data-testid="header-search" title="Search" aria-label="Search" data-icon="search" hidden></button>
+            <button id="call-button" class="btn btn-small call-button" data-testid="call-button" title="Start an audio call" hidden><span data-icon="phone" data-icon-size="14"></span><span class="wide-only"> Call</span></button>
             <button id="rename-button" class="btn btn-small wide-only" data-testid="rename-button" hidden>Rename</button>
             <button id="invite-button" class="btn btn-small wide-only" data-testid="invite-button" hidden>Invite</button>
             <button id="notify-button" class="btn btn-small wide-only" data-testid="notify-button" aria-haspopup="menu" hidden>Notifications</button>

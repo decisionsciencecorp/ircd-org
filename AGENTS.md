@@ -42,6 +42,7 @@ Ask in one or two short rounds. Offer the default each time, and skip questions 
 | Notifications while the app is closed? Which contact address? | Yes on a real install | `[push]`. |
 | May the server fetch previews of posted links? | Yes | `[link_previews]`. |
 | Any mention groups such as `@oncall`? | None | `[[groups]]`. |
+| Voice calls between two people in a DM? This needs a TURN server (coturn) on the host and UDP 3478 plus a UDP port range open. | No | `[calls]`, gateway `--calls`, coturn. |
 | Largest file upload? | 20 MiB | `max_upload_bytes` and the proxy limits. |
 | Android app, installed web app, or browser only? Google push acceptable? | Installed web app | [Section 8](#8-android-app-optional). |
 | Will anyone also connect with an ordinary IRC client? | No | An extra TLS listener. |
@@ -53,7 +54,7 @@ If the user asks for any of these, say it is unavailable and ask whether to cont
 
 - Single sign-on, LDAP, self sign-up, password reset, or an admin screen. Accounts are entries in a config file with unhashed passwords, and changes need a restart.
 - One account connected on two devices at once. The newer connection replaces the older one.
-- Voice, video, screen sharing, or end-to-end encryption. The server operator can read messages.
+- Video, group calls, calls in channels, screen sharing, call recording, or end-to-end encryption. The server operator can read messages. Calls are 1:1 audio from a DM only, need TURN for most real networks, cannot use TCP 443 only networks, and stay in the foreground on phones.
 - Retention policies or automatic deletion. Deleted messages remain in the event log and dsc-ircd's history.
 - A native iOS or desktop app. Those users install the web app.
 - Importing history from another chat tool, or running several servers together.
@@ -65,7 +66,7 @@ Full list: https://github.com/decisionsciencecorp/ircd-org/blob/main/docs/dev/li
 | The user wants | Do this |
 |----------------|---------|
 | A typical small team | Monolith, session tickets, `persist_sessions = true`, scheduled send, push, link previews. |
-| Strict privacy, little outbound traffic | `[link_previews] enabled = false`. Leave `[push]` out, or keep `push_preview = false`. For Android, build with `-Ptoight.fcm=false`. |
+| Strict privacy, little outbound traffic | `[link_previews] enabled = false`. Leave `[push]` out, or keep `push_preview = false`. Leave `[calls]` out. For Android, build with `-Ptoight.fcm=false`. |
 | Shared or kiosk computers | Leave out `session_secret_file` and `irc_upstream`, so a reload signs out. Scheduled send is then unavailable. |
 | Shorter sessions | Lower `session_ttl_secs` (default 3600) and `remember_ttl_secs` (default 2592000). |
 | A network with no internet access | No `[push]`, link previews off. Browsers still need a certificate they trust. |
@@ -74,6 +75,7 @@ Full list: https://github.com/decisionsciencecorp/ircd-org/blob/main/docs/dev/li
 | Larger uploads | Raise `max_upload_bytes`, the gateway's `--max-body`, and the proxy's body limit together. |
 | More than about 30 people | Size `[limits]` as in section 5. |
 | Longer scrollback in channels | Raise `[history] max_per_channel` (default 1000). Search already covers everything. |
+| 1:1 voice calls | Install coturn and follow https://github.com/decisionsciencecorp/ircd-org/blob/main/docs/dev/calls.md, add `[calls]`, and add `--calls` to the gateway. |
 | Uploads on another disk | Set `files_dir` and add it to the sidecar unit's `ReadWritePaths`. |
 
 ## 3. Get and build the code
@@ -231,12 +233,17 @@ description = "People on call"
 vapid_key_file = "/var/lib/toight-sidecar/vapid.pem"
 subject = "mailto:admin@example.com"
 push_preview = false
+
+[calls]
+turn_urls = ["turn:chat.example.com:3478?transport=udp", "turn:chat.example.com:3478?transport=tcp", "turns:chat.example.com:5349?transport=tcp"]
+turn_secret_file = "/etc/toight/turn.secret"
 ```
 
 - The sidecar must run on the same host and as the same user as dsc-ircd. Keep `bind` on loopback.
 - Push needs outbound HTTPS to the browser vendors' push services. Use the user's real contact address. The key file is created on first start; back it up.
 - Define groups in `[[groups]]`. `group_admins` only grants access to the HTTP API for groups.
 - Each scheduled delivery briefly replaces the author's connection. The web client reconnects.
+- Calls are off unless `[calls]` is present. The TURN secret is never written in the config: create it on the host with `runuser -u dsc-ircd -- sh -c 'umask 077; openssl rand -hex 32 > /etc/toight/turn.secret'` and give coturn the same value without printing it. coturn must have `use-auth-secret` and the `denied-peer-ip` private and loopback ranges from calls.md, or signed-in users can reach loopback services through it. Some coturn versions have no `static-auth-secret-file`; write `static-auth-secret=` from the file as calls.md shows. Open UDP and TCP 3478, TCP 5349, and coturn's relay port range in the firewall.
 
 Every key: https://github.com/decisionsciencecorp/ircd-org/blob/main/docs/dev/configuration.md
 
@@ -325,7 +332,7 @@ ProtectSystem=strict
 WantedBy=multi-user.target
 ```
 
-Repeat `--default-channel` for more channels. Add `--max-body BYTES` (default 26214400) for larger uploads. For other client settings, pass `--client-config FILE` with a JSON object. Start it with `systemctl daemon-reload && systemctl enable --now toight-gateway`.
+Repeat `--default-channel` for more channels. Add `--calls` only if calls are on; it changes `Permissions-Policy` to `microphone=(self)` so the page may ask for the microphone. Add `--max-body BYTES` (default 26214400) for larger uploads. For other client settings, pass `--client-config FILE` with a JSON object. Start it with `systemctl daemon-reload && systemctl enable --now toight-gateway`.
 
 Put TLS in front. With Caddy, which obtains the certificate itself:
 
@@ -368,7 +375,7 @@ server {
 }
 ```
 
-Any other proxy works if it forwards WebSocket upgrades, keeps `Origin`, `Host`, and `Sec-WebSocket-Protocol` unchanged, holds `/irc` open for an hour, waits more than 40 seconds on `/api`, and accepts bodies as large as the upload limit. Do not add a second Content-Security-Policy. Only ports 80 and 443 need to be open.
+Any other proxy works if it forwards WebSocket upgrades, keeps `Origin`, `Host`, and `Sec-WebSocket-Protocol` unchanged, holds `/irc` open for an hour, waits more than 40 seconds on `/api`, and accepts bodies as large as the upload limit. Do not add a second Content-Security-Policy or Permissions-Policy. Only ports 80 and 443 need to be open, plus coturn's ports if calls are on.
 
 ### Split
 
@@ -391,10 +398,11 @@ Use this when the pages live on a separate static host, such as `chat.example.co
 2. On the backend host, keep dsc-ircd on loopback and publish `/irc` and `/api` through the gateway and a TLS proxy exactly as in the monolith, with the proxy's host name set to `irc.example.com` and `--allowed-origin https://chat.example.com`. This keeps both backends on port 443.
 3. Set dsc-ircd `allowed_origins` and the sidecar's `cors_origin` to `https://chat.example.com`. The sidecar accepts one origin. Do not add CORS headers in the proxy.
 4. If the static host sends a Content-Security-Policy, allow `blob:` in `img-src` and `wss://irc.example.com https://irc.example.com` in `connect-src`.
+5. With calls on, the static host must send `Permissions-Policy: camera=(), microphone=(self), geolocation=(), payment=()`.
 
 ## 8. Android app (optional)
 
-Most people can install the web app from their browser menu. Build the native app only if asked. It needs `[push]`, a publicly trusted certificate, and Android 8.0 or later. Tell the user that file downloads do not work inside it.
+Most people can install the web app from their browser menu. Build the native app only if asked. It needs `[push]`, a publicly trusted certificate, and Android 8.0 or later. Tell the user that file downloads do not work inside it. With calls on, the app asks for the microphone on the first call and grants it only to the configured origin; calls work only while the app is on screen.
 
 On a machine with JDK 17 or later and Android SDK platform 36:
 
@@ -502,6 +510,7 @@ print("info  session tickets:", "on" if "irc_ticket" in s else "off")
 print("info  scheduled send: ", "on" if http("GET", api + "/v1/scheduled", token=tok)[0] == 200 else "off")
 print("info  push:           ", "on" if http("GET", api + "/v1/push/vapid-public-key", token=tok)[0] == 200 else "off")
 print("info  link previews:  ", "on" if http("GET", api + "/v1/preferences/link-previews", token=tok)[1].get("available") else "off")
+print("info  calls:          ", "on" if http("GET", api + "/v1/calls/config", token=tok)[0] == 200 else "off")
 
 sock = ctx.wrap_socket(socket.create_connection((ws.hostname, ws.port or 443), 20), server_hostname=ws.hostname)
 f = sock.makefile("rb")

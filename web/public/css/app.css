@@ -1108,3 +1108,24 @@ mark.keyword-hit { background: var(--mention-self-bg); color: inherit; border-ra
   .link-previews { max-width: 100%; }
   .link-preview-thumb { width: 56px; height: 56px; }
 }
+
+/* ---------------------------------------------------------------- calls (1:1 audio) */
+.call-area { flex: 0 0 auto; display: flex; flex-direction: column; }
+.call-ring, .call-bar, .call-notice { display: flex; align-items: center; gap: 8px; padding: 6px 16px; font-size: 14px; }
+.call-ring { background: #e3f4ec; color: #0b5a40; border-bottom: 1px solid #b9e0cd; }
+.call-bar { background: #1d3b2f; color: #fff; }
+.call-bar.phase-reconnecting { background: #6b5200; }
+.call-bar .btn { background: transparent; border-color: rgba(255, 255, 255, 0.5); color: #fff; }
+.call-bar .btn.on { background: #fff; color: #1d3b2f; }
+.call-bar .btn-danger { background: var(--danger); border-color: var(--danger); }
+.call-notice { background: #f4f4f4; color: var(--muted); justify-content: center; }
+.call-icon { display: inline-flex; }
+.call-who { font-weight: 600; background: none; border: 0; padding: 0; color: inherit; text-decoration: underline; text-decoration-color: transparent; }
+.call-who:hover { text-decoration-color: currentColor; }
+.call-status { font-variant-numeric: tabular-nums; opacity: 0.9; }
+.call-spacer { flex: 1 1 auto; }
+.call-line { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 8px; background: #fafafa; }
+.call-line.live { border-color: #2bac76; }
+@media (max-width: 720px) {
+  .call-ring, .call-bar, .call-notice { padding: 6px 10px; font-size: 13px; }
+}

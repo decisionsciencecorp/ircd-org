@@ -47,6 +47,7 @@ export const TOPICS = Object.freeze([
   'scheduled',
   'reminders',
   'previews',
+  'calls',
 ]);
 const KNOWN = new Set(TOPICS);
 

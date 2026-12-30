@@ -20,7 +20,7 @@ The Toight Android app (`android/`, application id `com.decisionsciencecorp.toig
 | Target and compile SDK | 36 |
 | Language and JVM target | Kotlin 2.2.21, Java 17 bytecode |
 | Build | Android Gradle Plugin 8.13.2, Gradle 8.14.3 (wrapper committed, distribution checksum pinned) |
-| Permissions | `INTERNET`, `POST_NOTIFICATIONS` |
+| Permissions | `INTERNET`, `POST_NOTIFICATIONS`, `RECORD_AUDIO` and `MODIFY_AUDIO_SETTINGS` (calls) |
 | Push libraries | UnifiedPush connector 3.3.6; embedded FCM distributor 3.1.0 when `toight.fcm=true` (default) |
 | Version | `versionName` 0.1.0, `versionCode` 1 |
 
@@ -30,7 +30,8 @@ All in `android/app/src/main/java/com/decisionsciencecorp/toight/`.
 
 | File | Role | Pure JVM |
 |------|------|----------|
-| `MainActivity.kt` | The WebView, navigation policy (only the configured origin loads in the app; other links open in the browser), file inputs with a camera option, notification taps | no |
+| `MainActivity.kt` | The WebView, navigation policy (only the configured origin loads in the app; other links open in the browser), file inputs with a camera option, notification taps, the microphone for calls | no |
+| `MicPolicy.kt` | Which WebView permission requests are granted: microphone capture from the configured origin only | yes |
 | `ChatConfig.kt` | Parses the runtime config (Java properties, at most 16 KiB) and normalizes the origin | yes |
 | `ConfigFiles.kt` | Where the config file lives and importing it from the setup screen | no |
 | `DeepLink.kt` | Validates tap intents and builds start URLs and the `push-open` script | yes |
@@ -64,6 +65,16 @@ Each delivery mode has its own UnifiedPush instance (`fcm` for Standard, `defaul
 ## Notification taps
 
 A tap starts `MainActivity` with action `com.decisionsciencecorp.toight.action.OPEN_CONVERSATION` and extras `conv` and `msgid`. `DeepLink.kt` validates both; anything invalid, including intents from other apps, opens the start page. With the page already loaded, the app posts `{type: "push-open", conv, msgid}` to it, the same message the service worker sends; otherwise it loads `<origin>/?conv=<label>#/c/<label>/m/<msgid>`.
+
+## Calls
+
+1:1 audio calls run in the web client ([web-client.md, "Calls"](web-client.md#calls)); the app only lets the page use the microphone.
+
+- `WebChromeClient.onPermissionRequest` grants `RESOURCE_AUDIO_CAPTURE` only when the request comes from the configured origin and asks for nothing else (`MicPolicy`). Video capture, protected media ids, MIDI, and anything else are denied. There is no `CAMERA` permission; video calls are later work.
+- Android's runtime `RECORD_AUDIO` prompt comes first. If the person refuses, the page's request is denied and the web client shows its "can't use your microphone" message.
+- `MODIFY_AUDIO_SETTINGS` is a normal permission (no prompt) that WebView WebRTC needs for audio routing. The app does not change the audio mode itself.
+- A `call` push shows "<caller> is calling" (category `call`, one notification per call, removed after about a minute). A tap opens the DM, where the ringing banner shows while the call still rings. There is no full-screen incoming-call screen.
+- Calls work only while the app is in front. Android silences the microphone of apps in the background, and the WebView may be paused; keeping a call alive needs a foreground service of type `microphone`, which is later work.
 
 ## Security choices
 

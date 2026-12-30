@@ -43,6 +43,8 @@ const ICONS = {
   hash: [['path', { d: 'M9 4 7 20M17 4l-2 16M4 9h16M3 15h16' }]],
   plus: [['path', { d: 'M12 5v14M5 12h14' }]],
   lock: [['rect', { x: 5, y: 11, width: 14, height: 9, rx: 2 }], ['path', { d: 'M8 11V8a4 4 0 0 1 8 0v3' }]],
+  // A telephone handset (calls).
+  phone: [['path', { d: 'M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2z' }]],
   file: [['path', { d: 'M6 3h8l5 5v13H6z' }], ['path', { d: 'M14 3v5h5' }]],
   at: [['circle', { cx: 12, cy: 12, r: 4 }], ['path', { d: 'M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1' }]],
   megaphone: [['path', { d: 'M3 10v4h4l8 5V5L7 10z' }], ['path', { d: 'M18 9a4 4 0 0 1 0 6' }]],

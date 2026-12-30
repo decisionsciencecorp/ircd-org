@@ -39,6 +39,12 @@ PIPE_CHUNK = 64 * 1024
 # must outlast the wait even with a short upstream_timeout.
 LONG_POLL_PATHS = ("/v1/changes",)
 LONG_POLL_TIMEOUT = 40.0
+# Call signaling long polls: GET /v1/calls/{id}/signal (also up to 25 s).
+LONG_POLL_PREFIX = "/v1/calls/"
+LONG_POLL_SUFFIX = "/signal"
+# Permissions-Policy without and with --calls (microphone for 1:1 audio calls).
+PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=()"
+PERMISSIONS_POLICY_CALLS = "camera=(), microphone=(self), geolocation=(), payment=()"
 
 HOP_BY_HOP = {
     "connection",
@@ -119,6 +125,7 @@ class Settings:
     tls: bool = False
     upstream_timeout: float = 10.0
     quiet: bool = False
+    calls: bool = False
 
 
 def parse_upstream(url: str, schemes: tuple) -> Upstream:
@@ -165,6 +172,7 @@ def build_settings(
     tls: bool = False,
     upstream_timeout: float = 10.0,
     quiet: bool = False,
+    calls: bool = False,
 ) -> Settings:
     root = os.path.realpath(public_dir)
     if not os.path.isdir(root):
@@ -205,13 +213,16 @@ def build_settings(
         tls=tls,
         upstream_timeout=upstream_timeout,
         quiet=quiet,
+        calls=calls,
     )
 
 
 def api_read_timeout(settings: "Settings", path: str) -> float:
     """Socket timeout for one proxied API request (`path` without /api)."""
     base = settings.upstream_timeout * 3
-    if path in LONG_POLL_PATHS:
+    if path in LONG_POLL_PATHS or (
+        path.startswith(LONG_POLL_PREFIX) and path.endswith(LONG_POLL_SUFFIX)
+    ):
         return max(base, LONG_POLL_TIMEOUT)
     return base
 
@@ -319,7 +330,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
             ("X-Frame-Options", "DENY"),
             ("Cross-Origin-Opener-Policy", "same-origin"),
             ("Cross-Origin-Resource-Policy", "same-origin"),
-            ("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()"),
+            (
+                "Permissions-Policy",
+                PERMISSIONS_POLICY_CALLS if self.settings.calls else PERMISSIONS_POLICY,
+            ),
         ]
 
     def end_headers(self):
@@ -756,6 +770,9 @@ def main(argv=None) -> int:
                    help="let the client send credentials over ws:// (lab only)")
     p.add_argument("--allowed-origin", action="append", dest="allowed_origins",
                    help="if set, only these Origin values may open /irc (repeatable)")
+    p.add_argument("--calls", action="store_true",
+                   help="let the page use the microphone (Permissions-Policy microphone=(self)) "
+                        "for calls; needs [calls] in the sidecar")
     p.add_argument("--quiet", action="store_true", help="no request logging")
     args = p.parse_args(argv)
 
@@ -785,6 +802,7 @@ def main(argv=None) -> int:
             client_config=client_config,
             allowed_origins=args.allowed_origins,
             quiet=args.quiet,
+            calls=args.calls,
         )
         host, port = parse_listen(args.listen)
         server = make_server(settings, host, port, args.tls_cert, args.tls_key, args.insecure_public_http)

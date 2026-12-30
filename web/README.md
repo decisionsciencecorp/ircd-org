@@ -90,7 +90,7 @@ If the file is missing, the client falls back to same-origin `/irc` and `/api` a
 
 Without the sidecar (`apiEnabled` false, or the sidecar down), the client is an IRC client: sign-in, channels (create, join, browse, invite, topic, leave), direct messages to people who are online, channel history from dsc-ircd, mentions, away state, typing indicators, and the mobile layout.
 
-Everything else needs the sidecar: DM history and offline DMs, threads, reactions, edits and deletes, unread state, Activity, search, files, pins, bookmarks, saved messages, drafts sync, scheduled send, reminders, group DMs, user groups, profiles, custom emoji, link previews, notification preferences, Web Push, and live updates of all of these. Each feature hides itself when the sidecar is off or does not offer it.
+Everything else needs the sidecar: DM history and offline DMs, threads, reactions, edits and deletes, unread state, Activity, search, files, pins, bookmarks, saved messages, drafts sync, scheduled send, reminders, group DMs, user groups, profiles, custom emoji, link previews, notification preferences, Web Push, 1:1 audio calls (also needs the sidecar's `[calls]` and the gateway's `--calls`), and live updates of all of these. Each feature hides itself when the sidecar is off or does not offer it.
 
 Edits also need dsc-ircd's org mode, which keeps `+dsc/edit` lines out of channel history. Without it an edit replays as a separate message after a reload.
 

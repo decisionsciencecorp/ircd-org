@@ -15,6 +15,9 @@ conversation or thread. Notifications use Google push by default, with
 - Push is the sidecar's Web Push (`[push]`, [sidecar API, "Web Push"](../sidecar/docs/API.md#web-push)). The
   app's push endpoint is registered at `POST /v1/push/subscribe` by
   the page itself, with the page's own bearer token.
+- Calls (1:1 audio, when the sidecar has `[calls]`): the page may use the
+  microphone after Android's own prompt, on the configured origin only, and
+  only while the app is in front. No camera.
 - No native iOS, no TWA. (A TWA could not hand pushes to the app.)
 
 ## How push works

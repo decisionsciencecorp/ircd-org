@@ -23,6 +23,9 @@
 //! to the new name and keep the old names as aliases.
 //! Link previews are fetched by another background worker behind an SSRF
 //! guard and served from the sidecar, so browsers never contact linked sites.
+//! With `[calls]` it runs 1:1 audio calls in DMs: ringing, WebRTC signaling
+//! between the two browsers, timeouts, and TURN credentials (the media goes
+//! browser to browser, relayed by the operator's coturn when needed).
 //! It never writes to the event log and never reads dsc-ircd's own history
 //! database.
 
@@ -30,6 +33,7 @@ pub mod activity;
 pub mod api;
 pub mod auth;
 pub mod bookmarks;
+pub mod calls;
 pub mod changes;
 pub mod channel_meta;
 pub mod clock;
@@ -85,6 +89,7 @@ pub struct Running {
     reminders: reminders::Worker,
     previews: Option<previews::Worker>,
     changes: Arc<changes::Hub>,
+    calls: Option<(Arc<calls::Calls>, calls::Worker)>,
 }
 
 impl Running {
@@ -99,6 +104,10 @@ impl Running {
         // Answer every waiting change poll now so graceful shutdown is not
         // held up by long polls.
         self.changes.close();
+        if let Some((calls, _)) = &self.calls {
+            // Answer waiting signal polls too.
+            calls.close();
+        }
         let _ = self.shutdown.send(());
         let served = self.server.await.context("join http server")?;
         if let Some(worker) = self.push {
@@ -109,6 +118,9 @@ impl Running {
         }
         self.reminders.stop().await;
         if let Some(worker) = self.previews {
+            worker.stop().await;
+        }
+        if let Some((_, worker)) = self.calls {
             worker.stop().await;
         }
         let ingest = self.ingest;
@@ -194,6 +206,25 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         tracing::warn!("link_previews.allow_private is on: previews may fetch private addresses (testing only)");
     }
     let previews_wake = previews_on.then(|| Arc::new(tokio::sync::Notify::new()));
+    // Calls: live state is in memory, so a call the last run left open
+    // ended with it ("server restarted").
+    let interrupted = calls::recover(&api_conn)?;
+    if interrupted > 0 {
+        tracing::info!(interrupted, "calls ended by a restart");
+    }
+    let calls_state = match &cfg.calls {
+        Some(c) if c.enabled => {
+            let settings = calls::Settings::from_config(c)?;
+            if !settings.has_turn() {
+                tracing::warn!(
+                    "calls are on without TURN (calls.turn_urls is empty): calls between \
+                     different networks will fail"
+                );
+            }
+            Some(Arc::new(calls::Calls::new(settings)))
+        }
+        _ => None,
+    };
     let listener = TcpListener::bind(cfg.bind.as_str())
         .await
         .with_context(|| format!("bind {}", cfg.bind))?;
@@ -252,7 +283,9 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         groups: groups::Settings::from_config(cfg),
         changes: Arc::clone(&changes),
         link_previews: previews_on,
+        calls: calls_state.clone(),
     });
+    let calls = calls_state.map(|c| (c, calls::spawn_sweeper(Arc::clone(&state))));
     let state_tickets = state.tickets.is_some();
     let app = api::router(state);
     let (tx, rx) = oneshot::channel::<()>();
@@ -271,6 +304,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         scheduled = scheduled_worker.is_some(),
         persist_sessions = cfg.persist_sessions,
         link_previews = previews_worker.is_some(),
+        calls = calls.is_some(),
         "toight-sidecar listening"
     );
     Ok(Running {
@@ -283,6 +317,7 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         reminders: reminders_worker,
         previews: previews_worker,
         changes,
+        calls,
     })
 }
 
@@ -448,6 +483,45 @@ mod tests {
         cfg.irc_upstream = Some("ircs://127.0.0.1:9".into());
         cfg.irc_ca_file = Some(dir.path().join("missing.pem"));
         assert!(start(&cfg).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_with_calls_checks_the_turn_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg(dir.path());
+        // No TURN: starts, with a warning.
+        cfg.calls = Some(config::CallsConfig {
+            enabled: true,
+            turn_urls: Vec::new(),
+            turn_secret_file: None,
+            turn_credential_ttl_secs: config::DEFAULT_TURN_TTL,
+            ring_secs: config::DEFAULT_RING_SECS,
+        });
+        start(&cfg).await.unwrap().stop().await.unwrap();
+        let secret = dir.path().join("turn.secret");
+        cfg.calls = Some(config::CallsConfig {
+            enabled: true,
+            turn_urls: vec!["turn:chat.example.test:3478?transport=udp".into()],
+            turn_secret_file: Some(secret.clone()),
+            turn_credential_ttl_secs: config::DEFAULT_TURN_TTL,
+            ring_secs: config::DEFAULT_RING_SECS,
+        });
+        assert!(start(&cfg).await.is_err(), "missing secret file");
+        // Test-only bytes; never a real secret.
+        std::fs::write(&secret, b"test-only-turn-secret-0123456789abcdef\n").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let err = start(&cfg).await.err().expect("group-readable secret");
+        assert!(
+            !format!("{err:#}").contains("test-only-turn-secret"),
+            "never the value"
+        );
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let running = start(&cfg).await.unwrap();
+        // A call poll does not hold up shutdown either.
+        running.stop().await.unwrap();
+        std::fs::write(&secret, b"short").unwrap();
+        assert!(start(&cfg).await.is_err(), "short secret");
     }
 
     #[tokio::test(flavor = "multi_thread")]

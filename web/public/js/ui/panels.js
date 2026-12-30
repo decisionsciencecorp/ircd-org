@@ -57,8 +57,10 @@ const ACTIVITY_TEXT = {
   here: (it, title) => [`${it.actor} notified everyone here in `, h('strong', {}, title(it.conv))],
   // One of your notification keywords (Notification settings).
   keyword: (it, title) => [`${it.actor} used one of your keywords in `, h('strong', {}, title(it.conv))],
+  // A call that rang for you and was not answered (sidecar `[calls]`).
+  missed_call: (it) => [`Missed call from ${it.actor}`],
 };
-const ACTIVITY_ICON = { mention: 'at', reply: 'thread', reaction: 'smile', broadcast: 'megaphone', here: 'megaphone', keyword: 'search' };
+const ACTIVITY_ICON = { mention: 'at', reply: 'thread', reaction: 'smile', broadcast: 'megaphone', here: 'megaphone', keyword: 'search', missed_call: 'phone' };
 /** Short tag shown on broadcast and keyword items, so they stand apart from direct mentions. */
 const ACTIVITY_TAG = { broadcast: '@channel', here: '@here', keyword: 'Keyword' };
 

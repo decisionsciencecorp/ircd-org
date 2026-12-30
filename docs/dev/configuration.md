@@ -10,6 +10,7 @@ Every setting Toight reads, taken from the code that reads it. dsc-ircd's own se
   - [`[link_previews]`](#link_previews)
   - [`[[groups]]`](#groups)
   - [`[push]`](#push)
+  - [`[calls]`](#calls)
   - [Accounts file](#accounts-file)
   - [Validation and TOML layout](#validation-and-toml-layout)
 - [Web client `/config.json`](#web-client-configjson)
@@ -93,6 +94,20 @@ Web Push. Without this table push is off and the `/v1/push` routes answer `404`.
 | `push_preview` | boolean | `false` | Include the first 200 characters of the message text (plus `…` when cut) in the encrypted payload. Off: only sender, conversation, and ids. |
 | `allow_insecure_endpoints` | boolean | `false` | Testing only: accept `http://` and loopback or private push endpoints, and ignore proxy environment variables. |
 
+### `[calls]`
+
+1:1 audio calls in DMs ([calls.md](calls.md)). Without this table calls are off and every `/v1/calls` route answers `404`. Unknown keys in this table are an error. Every check below stops the sidecar with a message naming the key, never a value.
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `enabled` | boolean | `true` | `false` keeps the table but turns calls off, as if it were absent. |
+| `turn_urls` | list of strings | `[]` | TURN servers handed to browsers as ICE servers. Each must start with `turn:` or `turns:`, with no spaces; at most 8, each up to 512 characters. Empty: no relay (a startup warning; calls work only on one LAN or VPN). No public STUN server is ever added. |
+| `turn_secret_file` | path | unset | File holding the secret shared with coturn's `use-auth-secret`. **Required with `turn_urls`**, and not allowed without them. A regular file with no group or other permission bits, at least 32 printable characters without spaces; surrounding whitespace is ignored. Never put the secret itself in the config. |
+| `turn_credential_ttl_secs` | integer | `28800` (8 hours) | How long one TURN login lasts, 300 to 604800. coturn checks it again while a call runs, so it must cover the longest call. |
+| `ring_secs` | integer | `45` | How long an unanswered call rings before it becomes a missed call, 10 to 300. |
+
+Calls also need the page to be allowed the microphone: the gateway's `--calls` flag, or the same `Permissions-Policy` from a static host.
+
 ### Accounts file
 
 `accounts_file` is read once at startup. Only `[[accounts]]` entries with a non-empty `name` and `password` are used; every other key is ignored, so the dsc-ircd config works as is.
@@ -109,7 +124,8 @@ The sidecar warns at startup when the file is readable by group or others, and w
 
 - The sidecar refuses to start on a parse error or a failed check above, and prints the reason.
 - Unknown **top-level** keys are ignored without a warning. Check spelling: a misspelled key silently keeps its default.
-- In TOML, every key after a `[table]` header belongs to that table. Put plain keys first, then `[link_previews]`, `[[groups]]`, and `[push]`, as in the example file.
+- In TOML, every key after a `[table]` header belongs to that table. Put plain keys first, then `[link_previews]`, `[[groups]]`, `[calls]`, and `[push]`, as in the example file.
+- `[calls] turn_secret_file` is read and checked at startup.
 - `irc_upstream` is checked at startup: scheme, host, and (unless `irc_upstream_insecure`) TLS.
 
 ## Web client `/config.json`
@@ -154,6 +170,7 @@ python3 web/gateway/gateway.py --irc-upstream URL [options]
 | `--default-channel CHAN` | `#general` | Sets `defaultChannels`. Repeatable. |
 | `--allow-insecure-client` | off | Sets `allowInsecure: true`. Lab only. |
 | `--allowed-origin ORIGIN` | unset | Only these `Origin` values may open `/irc`. Repeatable. |
+| `--calls` | off | Send `Permissions-Policy` with `microphone=(self)` instead of `microphone=()`, so the page may ask for the microphone for [calls](calls.md). The camera stays off. Use it together with `[calls]` in the sidecar. |
 | `--quiet` | off | No request logging. |
 
 The gateway's `/config.json` starts from `{"workspace": "Toight", "ircUrl": "/irc", "apiUrl": "/api", "defaultChannels": ["#general"], "allowInsecure": false}`, merges `--client-config`, then applies `--workspace`, `--default-channel`, and `--allow-insecure-client`. If the result has no boolean `apiEnabled`, it is set to whether `--api-upstream` is given.

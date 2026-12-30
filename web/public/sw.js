@@ -1,6 +1,7 @@
 // Service worker: caches the app shell (HTML, CSS, JS, icons) so the
 // installed app opens offline and shows its reconnect banner, and shows Web
-// Push notifications (kinds `dm`, `mention`, `reply`, `message`, `reminder`).
+// Push notifications (kinds `dm`, `mention`, `reply`, `message`, `reminder`,
+// `call`).
 //
 // - Network first: a deploy shows up on the next load; the cache is only the
 //   offline fallback.
@@ -16,6 +17,8 @@
 // - Dead endpoints (404/410 from the push service) are dropped by the
 //   sidecar. When the browser replaces a subscription, open windows are told
 //   to register the new one (the bearer token lives only in the page).
+// - `call`: "<from> is calling", tagged per call; a click opens the DM,
+//   where the ringing banner shows while the call still rings.
 // - `reminder`: titled "Reminder", tagged per reminder; a click opens its
 //   message like the other kinds, or the Later view (/?view=later) for a
 //   reminder that is not about a message.
@@ -39,6 +42,7 @@ const SHELL = [
   '/js/core/api.js',
   '/js/core/bookmarks.js',
   '/js/core/caps.js',
+  '/js/core/calls.js',
   '/js/core/changes.js',
   '/js/core/client.js',
   '/js/core/config.js',
@@ -76,6 +80,7 @@ const SHELL = [
   '/js/core/triage.js',
   '/js/core/typing.js',
   '/js/ui/app.js',
+  '/js/ui/calls-ui.js',
   '/js/ui/composer.js',
   '/js/ui/dom.js',
   '/js/ui/emoji-picker.js',
@@ -148,6 +153,7 @@ const KIND_TEXT = {
   reply: 'Replied in a thread',
   message: 'New message',
   reminder: 'You asked to be reminded',
+  call: 'Incoming call',
 };
 
 /** A `reminder` push: "Reminder", the note or message (with previews on). */
@@ -174,9 +180,32 @@ function reminderNotificationFor(d) {
   };
 }
 
+// Call ids: 32 lowercase hex characters.
+const CALL_ID_RE = /^[0-9a-f]{32}$/;
+
+/** A `call` push: "<from> is calling"; a click opens the DM (`conv` is `@caller`). */
+function callNotificationFor(d) {
+  const conv = typeof d.conv === 'string' && d.conv.startsWith('@') ? d.conv : '';
+  const from = typeof d.from === 'string' && d.from ? d.from : conv ? conv.slice(1) : 'Someone';
+  const id = typeof d.call === 'string' && CALL_ID_RE.test(d.call) ? d.call : '';
+  return {
+    title: `${from} is calling`,
+    options: {
+      body: 'Open Toight to answer',
+      tag: id ? `call:${id}` : 'call',
+      renotify: true,
+      requireInteraction: true,
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      data: { conv, msgid: '', kind: 'call' },
+    },
+  };
+}
+
 function notificationFor(payload) {
   const d = payload && typeof payload === 'object' ? payload : {};
   if (d.kind === 'reminder') return reminderNotificationFor(d);
+  if (d.kind === 'call') return callNotificationFor(d);
   const conv = typeof d.conv === 'string' ? d.conv : '';
   const from = typeof d.from === 'string' && d.from ? d.from : 'Someone';
   const dm = d.kind === 'dm';

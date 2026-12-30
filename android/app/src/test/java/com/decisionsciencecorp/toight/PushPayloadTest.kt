@@ -122,4 +122,21 @@ class PushPayloadTest {
         // An unknown kind reads as a mention.
         assertEquals("Mentioned you", parse("""{"kind":"zap","conv":"#x","from":"a"}""")!!.text)
     }
+
+    @Test
+    fun incomingCall() {
+        val id = "c".repeat(32)
+        val p = parse("""{"v":1,"kind":"call","conv":"@alice","from":"alice","call":"$id","ts":"2026-12-30T12:00:00Z"}""")!!
+        assertEquals(true, p.isCall)
+        assertEquals("alice is calling", p.title)
+        assertEquals("Open Toight to answer", p.text)
+        assertEquals("one notification per call", "call:$id", p.tag)
+        assertEquals("@alice", p.conv)
+        assertEquals(id, p.call)
+        // Only a DM can ring, and only a well-formed call id is kept.
+        val odd = parse("""{"v":1,"kind":"call","conv":"#lab","from":"x","call":"../x"}""")!!
+        assertNull(odd.conv)
+        assertNull(odd.call)
+        assertEquals("call", odd.tag)
+    }
 }

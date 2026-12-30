@@ -3,6 +3,12 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Calls (1:1 audio): the page may use the microphone after Android's
+         prompt, only while the app is in front. WebView WebRTC also needs
+         MODIFY_AUDIO_SETTINGS (a normal permission, no prompt). No CAMERA:
+         video calls are later work. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
     <!-- Camera capture goes through the camera app (ACTION_IMAGE_CAPTURE), so
          the app itself needs no CAMERA permission. Google Play services is

@@ -35,9 +35,17 @@ Every response, including errors, carries:
 | `X-Frame-Options` | `DENY` |
 | `Cross-Origin-Opener-Policy` | `same-origin` |
 | `Cross-Origin-Resource-Policy` | `same-origin` |
-| `Permissions-Policy` | `camera=(), microphone=(), geolocation=(), payment=()` |
+| `Permissions-Policy` | `camera=(), microphone=(), geolocation=(), payment=()`; with `--calls`, `camera=(), microphone=(self), geolocation=(), payment=()` |
 
 `<host>` is the request's `Host` header (when it contains only host characters). When the gateway is not terminating TLS and the request did not arrive with `X-Forwarded-Proto: https`, `connect-src` also allows `ws://<host>` for lab use.
+
+### `--calls`
+
+Calls (1:1 audio, [calls.md](calls.md)) need the microphone. Without `--calls` the page cannot use it at all, whatever the browser's own prompt would say. `--calls` changes only the `microphone` entry to `(self)`, so the page's own origin may ask; frames and other origins still cannot. The camera stays off (`camera=()`): there is no video yet. Turn it on together with `[calls]` in the sidecar. Without `[calls]` the flag does nothing visible: the Call button stays hidden because `GET /v1/calls/config` answers `404`.
+
+In the split layout the static host serves the page, so it must send `Permissions-Policy: microphone=(self)` itself; the gateway's flag only affects pages the gateway serves.
+
+The call signaling long poll (`GET /api/v1/calls/{id}/signal`, up to 25 s) gets the same read timeout as the change feed (`LONG_POLL_TIMEOUT`, 40 s).
 
 Because `connect-src` allows only the page's own host, the gateway's CSP fits the monolith layout, where `/irc` and `/api` are same-origin. For a split layout, serve the pages from a static host with its own CSP that allows the IRC and sidecar origins (see [operations.md](operations.md#content-security-policy-on-a-static-host)).
 

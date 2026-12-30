@@ -177,10 +177,9 @@ pub fn nonce_path(secret: &Path) -> PathBuf {
 
 /// Refuse anything but a regular file with no group or other bits, like the
 /// daemon does. Never chmods.
-fn check_private_file(path: &Path, what: &str) -> Result<()> {
+pub(crate) fn check_private_file(path: &Path, what: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let meta =
-        std::fs::metadata(path).with_context(|| format!("{what} {}", path.display()))?;
+    let meta = std::fs::metadata(path).with_context(|| format!("{what} {}", path.display()))?;
     if !meta.is_file() {
         bail!("{what} {} is not a regular file", path.display());
     }
@@ -229,9 +228,7 @@ impl TicketKey {
                 Some(trimmed)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                return Err(e).with_context(|| format!("stat nonce {}", npath.display()))
-            }
+            Err(e) => return Err(e).with_context(|| format!("stat nonce {}", npath.display())),
         };
         Self::new(&secret, nonce.as_deref())
     }
@@ -644,7 +641,9 @@ password = "x"
     fn login_check_revoke_and_expiry() {
         let s = Sessions::new(Duration::from_secs(10));
         let now = T0;
-        let issued = s.login(&accounts(), "alice", "alice-pass", false, now).unwrap();
+        let issued = s
+            .login(&accounts(), "alice", "alice-pass", false, now)
+            .unwrap();
         assert_eq!(issued.account, "Alice");
         assert_eq!(issued.expires_in, 10);
         assert_eq!(issued.expires_at, now + 10);
@@ -671,22 +670,32 @@ password = "x"
 
     #[test]
     fn active_sessions_slide_and_remember_lasts_longer() {
-        let s = Sessions::new(Duration::from_secs(100)).with_remember_ttl(Duration::from_secs(1000));
+        let s =
+            Sessions::new(Duration::from_secs(100)).with_remember_ttl(Duration::from_secs(1000));
         let a = accounts();
         let short = s.login(&a, "bob", "bob-pass", false, T0).unwrap();
         let long = s.login(&a, "bob", "bob-pass", true, T0).unwrap();
         assert_eq!(short.expires_in, 100);
         assert_eq!(long.expires_in, 1000);
         // Before half the lifetime: no renewal.
-        assert_eq!(s.lookup(&short.token, T0 + 40).unwrap().expires_at, T0 + 100);
+        assert_eq!(
+            s.lookup(&short.token, T0 + 40).unwrap().expires_at,
+            T0 + 100
+        );
         // Past half: renewed by a full lifetime from now.
-        assert_eq!(s.lookup(&short.token, T0 + 60).unwrap().expires_at, T0 + 160);
+        assert_eq!(
+            s.lookup(&short.token, T0 + 60).unwrap().expires_at,
+            T0 + 160
+        );
         assert!(s.check(&short.token, T0 + 150).is_some(), "kept alive");
         assert!(s.check(&short.token, T0 + 400).is_none(), "idle too long");
         assert!(s.check(&long.token, T0 + 400).is_some());
         // A remember lifetime is never shorter than the normal one.
         let s = Sessions::new(Duration::from_secs(100)).with_remember_ttl(Duration::from_secs(5));
-        assert_eq!(s.login(&a, "bob", "bob-pass", true, T0).unwrap().expires_in, 100);
+        assert_eq!(
+            s.login(&a, "bob", "bob-pass", true, T0).unwrap().expires_in,
+            100
+        );
     }
 
     #[test]
@@ -758,11 +767,14 @@ password = "x"
             }
         }
         assert_eq!(
-            s.login(&accounts(), "bob", "bob-pass", false, now).unwrap_err(),
+            s.login(&accounts(), "bob", "bob-pass", false, now)
+                .unwrap_err(),
             LoginError::Full
         );
         // Once they expire, room is made.
-        assert!(s.login(&accounts(), "bob", "bob-pass", false, now + 6).is_ok());
+        assert!(s
+            .login(&accounts(), "bob", "bob-pass", false, now + 6)
+            .is_ok());
         assert_eq!(s.len(), 1);
     }
 
@@ -806,7 +818,9 @@ password = "x"
         drop(s);
 
         // "Restart": a new table loads the live session; the revoked one stays dead.
-        let s = Sessions::new(Duration::from_secs(100)).with_store(conn, T0 + 1).unwrap();
+        let s = Sessions::new(Duration::from_secs(100))
+            .with_store(conn, T0 + 1)
+            .unwrap();
         assert_eq!(s.check(&kept.token, T0 + 1).as_deref(), Some("Alice"));
         assert_eq!(s.check(&gone.token, T0 + 1), None);
 
@@ -822,7 +836,9 @@ password = "x"
 
         // Expired rows are dropped on load.
         let conn = store_conn(dir.path());
-        let s = Sessions::new(Duration::from_secs(100)).with_store(conn, T0 + 1000).unwrap();
+        let s = Sessions::new(Duration::from_secs(100))
+            .with_store(conn, T0 + 1000)
+            .unwrap();
         assert!(s.is_empty());
         let n: i64 = store_conn(dir.path())
             .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
@@ -852,8 +868,14 @@ password = "x"
 
     #[test]
     fn ticket_rules() {
-        assert!(TicketKey::new(&TEST_SECRET[..31], None).is_err(), "short secret");
-        assert!(TicketKey::new(TEST_SECRET, Some("")).is_err(), "empty nonce");
+        assert!(
+            TicketKey::new(&TEST_SECRET[..31], None).is_err(),
+            "short secret"
+        );
+        assert!(
+            TicketKey::new(TEST_SECRET, Some("")).is_err(),
+            "empty nonce"
+        );
         let k = TicketKey::new(TEST_SECRET, None).unwrap();
         for bad in ["", "a.b", "a b", "a\0b", "a\nb"] {
             assert!(k.mint(bad, T0).is_none(), "{bad:?}");
@@ -865,7 +887,9 @@ password = "x"
         assert_eq!(parts[1], "bob");
         assert_eq!(parts[2], "7", "plain decimal, no leading zeros");
         assert_eq!(parts[3].len(), 64);
-        assert!(parts[3].bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(parts[3]
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
     }
 
     #[test]
@@ -904,7 +928,9 @@ password = "x"
         let with_nonce = TicketKey::load(&path).unwrap();
         assert_eq!(
             with_nonce.sign("alice", T0),
-            TicketKey::new(&secret, Some("n1")).unwrap().sign("alice", T0)
+            TicketKey::new(&secret, Some("n1"))
+                .unwrap()
+                .sign("alice", T0)
         );
         mode(&npath, 0o640);
         assert!(TicketKey::load(&path).is_err(), "loose nonce");

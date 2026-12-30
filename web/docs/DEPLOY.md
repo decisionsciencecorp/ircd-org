@@ -78,6 +78,7 @@ python3 /srv/toight/gateway/gateway.py \
 | `--workspace`, `--default-channel` | Shortcuts for `/config.json` fields. `--default-channel` is repeatable. |
 | `--allow-insecure-client` | Sets `allowInsecure: true` (the client may send credentials over `ws:`). Lab only. |
 | `--allowed-origin ORIGIN` | Optional extra `Origin` allowlist for `/irc` at the gateway (repeatable). |
+| `--calls` | Let the page use the microphone for 1:1 audio calls (`Permissions-Policy: microphone=(self)`). Use with the sidecar's `[calls]`. Off by default. |
 | `--quiet` | No request logs. Logs never include query strings. |
 
 Every response carries:
@@ -93,6 +94,8 @@ Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Resource-Policy: same-origin
 Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()
 ```
+
+With `--calls`, the last header is `camera=(), microphone=(self), geolocation=(), payment=()`. A static host in the split layout must send that itself for calls to work.
 
 `<host>` is the request's `Host` header. Without TLS in the gateway and without `X-Forwarded-Proto: https` from the proxy, `connect-src` also allows `ws://<host>` for lab use; the nginx example below sets that header.
 

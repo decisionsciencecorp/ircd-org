@@ -96,6 +96,107 @@ pub struct Config {
     /// Link previews (`[link_previews]`). On by default.
     #[serde(default)]
     pub link_previews: LinkPreviewsConfig,
+    /// 1:1 audio calls (`[calls]`). Unset means calls are off and every
+    /// `/v1/calls` route answers 404.
+    #[serde(default)]
+    pub calls: Option<CallsConfig>,
+}
+
+/// `[calls]`: 1:1 audio calls in DMs (`crate::calls`). See
+/// `config.example.toml` and `docs/dev/calls.md`. Unknown keys are an
+/// error, so a misspelt TURN setting never silently turns TURN off.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallsConfig {
+    /// Turn calls on. `false` keeps the table but answers 404, as if it
+    /// were absent.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// TURN servers handed to browsers as ICE servers (`turn:` or
+    /// `turns:` URLs). Empty: no relay, so calls work only between people
+    /// who can reach each other directly (one LAN or VPN).
+    #[serde(default)]
+    pub turn_urls: Vec<String>,
+    /// File holding the secret shared with coturn's `use-auth-secret`
+    /// (`0600`, at least 32 printable characters, surrounding whitespace
+    /// ignored). Required with `turn_urls`. Never put the secret itself in
+    /// this config.
+    #[serde(default)]
+    pub turn_secret_file: Option<PathBuf>,
+    /// How long one TURN login lasts. It must cover a long call: coturn
+    /// checks it again while the call runs.
+    #[serde(default = "default_turn_ttl")]
+    pub turn_credential_ttl_secs: u64,
+    /// How long an unanswered call rings before it becomes a missed call.
+    #[serde(default = "default_ring_secs")]
+    pub ring_secs: u64,
+}
+
+/// Default TURN credential lifetime: 8 hours.
+pub const DEFAULT_TURN_TTL: u64 = 8 * 3600;
+/// Shortest and longest accepted TURN credential lifetime.
+pub const TURN_TTL_RANGE: (u64, u64) = (300, 7 * 24 * 3600);
+/// Default ring time: 45 seconds.
+pub const DEFAULT_RING_SECS: u64 = 45;
+/// Shortest and longest accepted ring time.
+pub const RING_SECS_RANGE: (u64, u64) = (10, 300);
+/// Most `turn_urls` entries.
+pub const MAX_TURN_URLS: usize = 8;
+/// Longest `turn_urls` entry.
+pub const MAX_TURN_URL_LEN: usize = 512;
+
+fn default_turn_ttl() -> u64 {
+    DEFAULT_TURN_TTL
+}
+
+fn default_ring_secs() -> u64 {
+    DEFAULT_RING_SECS
+}
+
+impl CallsConfig {
+    /// Errors name the key, never a value.
+    fn validate(&self) -> Result<()> {
+        let (lo, hi) = RING_SECS_RANGE;
+        if !(lo..=hi).contains(&self.ring_secs) {
+            bail!("calls.ring_secs must be between {lo} and {hi}");
+        }
+        let (lo, hi) = TURN_TTL_RANGE;
+        if !(lo..=hi).contains(&self.turn_credential_ttl_secs) {
+            bail!("calls.turn_credential_ttl_secs must be between {lo} and {hi}");
+        }
+        if self.turn_urls.len() > MAX_TURN_URLS {
+            bail!("calls.turn_urls holds at most {MAX_TURN_URLS} entries");
+        }
+        for url in &self.turn_urls {
+            let rest = url
+                .strip_prefix("turn:")
+                .or_else(|| url.strip_prefix("turns:"))
+                .unwrap_or("");
+            if rest.is_empty()
+                || url.len() > MAX_TURN_URL_LEN
+                || url
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || c == '"')
+            {
+                bail!("calls.turn_urls entries must be turn: or turns: URLs");
+            }
+        }
+        match &self.turn_secret_file {
+            Some(p) if p.as_os_str().is_empty() => {
+                bail!("calls.turn_secret_file must not be empty")
+            }
+            Some(_) if self.turn_urls.is_empty() => {
+                bail!("calls.turn_secret_file is set but calls.turn_urls is empty")
+            }
+            None if !self.turn_urls.is_empty() => {
+                bail!(
+                    "calls.turn_urls needs calls.turn_secret_file (the secret shared with coturn)"
+                )
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 /// `[link_previews]`: server-side link previews. See `config.example.toml`.
@@ -276,6 +377,9 @@ impl Config {
         if let Some(push) = &self.push {
             push.validate()?;
         }
+        if let Some(calls) = &self.calls {
+            calls.validate()?;
+        }
         if let Some(raw) = &self.irc_upstream {
             if self.session_secret_file.is_none() {
                 bail!(
@@ -297,7 +401,11 @@ impl Config {
             }
             handles.push(handle);
         }
-        if self.irc_ca_file.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+        if self
+            .irc_ca_file
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
             bail!("irc_ca_file must not be empty");
         }
         if self
@@ -347,11 +455,17 @@ mod tests {
         assert_eq!(cfg.emoji_dir(), PathBuf::from("emoji"));
         assert_eq!(cfg.avatars_dir(), PathBuf::from("avatars"));
         assert!(cfg.push.is_none(), "push is off unless configured");
-        assert!(cfg.session_secret_file.is_none(), "tickets are off unless configured");
+        assert!(
+            cfg.session_secret_file.is_none(),
+            "tickets are off unless configured"
+        );
         assert!(!cfg.persist_sessions, "sessions are memory-only by default");
         assert_eq!(cfg.remember_ttl_secs, DEFAULT_REMEMBER_TTL);
         assert_eq!(cfg.irc_ticket_ttl_secs, DEFAULT_IRC_TICKET_TTL);
-        assert!(cfg.irc_upstream.is_none(), "scheduled send is off unless configured");
+        assert!(
+            cfg.irc_upstream.is_none(),
+            "scheduled send is off unless configured"
+        );
         assert!(!cfg.irc_upstream_insecure);
         assert!(cfg.link_previews.enabled, "link previews are on by default");
         assert!(!cfg.link_previews.allow_private);
@@ -361,7 +475,8 @@ mod tests {
     fn link_preview_settings() {
         let cfg = Config::from_toml(&format!("{MIN}[link_previews]\nenabled = false\n")).unwrap();
         assert!(!cfg.link_previews.enabled);
-        let cfg = Config::from_toml(&format!("{MIN}[link_previews]\nallow_private = true\n")).unwrap();
+        let cfg =
+            Config::from_toml(&format!("{MIN}[link_previews]\nallow_private = true\n")).unwrap();
         assert!(cfg.link_previews.enabled && cfg.link_previews.allow_private);
         assert!(Config::from_toml(&format!("{MIN}[link_previews]\nproxy = \"x\"\n")).is_err());
     }
@@ -380,8 +495,10 @@ mod tests {
             Some(Path::new("/etc/dsc-ircd/certs/cert.pem"))
         );
         assert_eq!(cfg.irc_tls_name.as_deref(), Some("localhost"));
-        Config::from_toml(&format!("{MIN}{secret}irc_upstream = \"ircs://irc.example.com:6697\"\n"))
-            .unwrap();
+        Config::from_toml(&format!(
+            "{MIN}{secret}irc_upstream = \"ircs://irc.example.com:6697\"\n"
+        ))
+        .unwrap();
         Config::from_toml(&format!(
             "{MIN}{secret}irc_upstream = \"irc://127.0.0.1:6667\"\nirc_upstream_insecure = true\n"
         ))
@@ -390,7 +507,9 @@ mod tests {
             // Tickets are required: the worker never holds a password.
             "irc_upstream = \"ircs://irc.example.com\"\n".to_string(),
             format!("{secret}irc_upstream = \"irc://127.0.0.1:6667\"\n"),
-            format!("{secret}irc_upstream = \"irc://irc.example.com\"\nirc_upstream_insecure = true\n"),
+            format!(
+                "{secret}irc_upstream = \"irc://irc.example.com\"\nirc_upstream_insecure = true\n"
+            ),
             format!("{secret}irc_upstream = \"https://irc.example.com\"\n"),
             format!("{secret}irc_upstream = \"ircs://user:pw@irc.example.com\"\n"),
             format!("{secret}irc_upstream = \"\"\n"),
@@ -522,6 +641,63 @@ mod tests {
         ] {
             assert!(Config::from_toml(&format!("{MIN}{bad}")).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn calls_section() {
+        let cfg = Config::from_toml(MIN).unwrap();
+        assert!(cfg.calls.is_none(), "calls are off unless configured");
+
+        let cfg = Config::from_toml(&format!("{MIN}[calls]\n")).unwrap();
+        let c = cfg.calls.unwrap();
+        assert!(c.enabled, "a [calls] table turns calls on");
+        assert!(c.turn_urls.is_empty() && c.turn_secret_file.is_none());
+        assert_eq!(c.ring_secs, DEFAULT_RING_SECS);
+        assert_eq!(c.turn_credential_ttl_secs, DEFAULT_TURN_TTL);
+
+        let cfg = Config::from_toml(&format!(
+            "{MIN}[calls]\nturn_urls = [\"turn:chat.example.com:3478?transport=udp\", \
+             \"turns:chat.example.com:5349?transport=tcp\"]\n\
+             turn_secret_file = \"/etc/toight/turn.secret\"\n\
+             turn_credential_ttl_secs = 3600\nring_secs = 30\n"
+        ))
+        .unwrap();
+        let c = cfg.calls.unwrap();
+        assert_eq!(c.turn_urls.len(), 2);
+        assert_eq!(
+            c.turn_secret_file.as_deref(),
+            Some(Path::new("/etc/toight/turn.secret"))
+        );
+        assert_eq!((c.turn_credential_ttl_secs, c.ring_secs), (3600, 30));
+        let off = Config::from_toml(&format!("{MIN}[calls]\nenabled = false\n")).unwrap();
+        assert!(!off.calls.unwrap().enabled);
+
+        let secret = "turn_secret_file = \"/etc/toight/turn.secret\"\n";
+        for bad in [
+            // Unknown keys are an error, including a secret given inline.
+            "[calls]\nturn_secret = \"x\"\n".to_string(),
+            "[calls]\nstun_urls = []\n".to_string(),
+            "[calls]\nring_secs = 5\n".to_string(),
+            "[calls]\nring_secs = 301\n".to_string(),
+            format!("[calls]\n{secret}turn_urls = [\"turn:h\"]\nturn_credential_ttl_secs = 10\n"),
+            format!("[calls]\n{secret}turn_urls = [\"stun:h:3478\"]\n"),
+            format!("[calls]\n{secret}turn_urls = [\"https://h\"]\n"),
+            format!("[calls]\n{secret}turn_urls = [\"turn:\"]\n"),
+            format!("[calls]\n{secret}turn_urls = [\"turn:a b\"]\n"),
+            "[calls]\nturn_urls = [\"turn:h\"]\n".to_string(),
+            format!("[calls]\n{secret}"),
+            "[calls]\nturn_urls = [\"turn:h\"]\nturn_secret_file = \"\"\n".to_string(),
+        ] {
+            assert!(Config::from_toml(&format!("{MIN}{bad}")).is_err(), "{bad}");
+        }
+        let many: Vec<String> = (0..=MAX_TURN_URLS)
+            .map(|i| format!("\"turn:h{i}\""))
+            .collect();
+        assert!(Config::from_toml(&format!(
+            "{MIN}[calls]\n{secret}turn_urls = [{}]\n",
+            many.join(",")
+        ))
+        .is_err());
     }
 
     #[test]

@@ -274,6 +274,29 @@ class StaticTests(GatewayTestCase):
         self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
         self.assertEqual(r.getheader("Referrer-Policy"), "no-referrer")
         self.assertEqual(r.getheader("X-Frame-Options"), "DENY")
+        self.assertEqual(
+            r.getheader("Permissions-Policy"),
+            "camera=(), microphone=(), geolocation=(), payment=()",
+            "no microphone without --calls",
+        )
+
+    def test_calls_flag_allows_the_microphone_for_this_origin_only(self):
+        gw = self.start_gateway(calls=True)
+        for path in ("/", "/config.json", "/api/v1/dms"):
+            r, _ = self.get(path, server=gw)
+            policy = r.getheader("Permissions-Policy")
+            self.assertIn("microphone=(self)", policy, path)
+            self.assertIn("camera=()", policy, "no camera in slice 1")
+            self.assertNotIn("microphone=*", policy)
+
+    def test_calls_flag_parses(self):
+        # main() rejects a missing upstream before binding; only check the flag exists.
+        import contextlib
+        import io
+        out = io.StringIO()
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(out):
+            gateway.main(["--calls", "--help"])
+        self.assertIn("--calls", out.getvalue())
 
     def test_module_mime_type(self):
         r, body = self.get("/js/app.js")
@@ -389,6 +412,12 @@ class ApiTimeoutTests(unittest.TestCase):
         self.assertGreater(gateway.LONG_POLL_TIMEOUT, 25 + 5, "sidecar max wait plus slack")
         slow = gateway.build_settings(upstream_timeout=20.0, **common)
         self.assertEqual(gateway.api_read_timeout(slow, "/v1/changes"), 60.0)
+        # Call signaling polls wait as long as the change feed.
+        self.assertEqual(
+            gateway.api_read_timeout(short, "/v1/calls/abc123/signal"), gateway.LONG_POLL_TIMEOUT
+        )
+        self.assertEqual(gateway.api_read_timeout(short, "/v1/calls/abc123"), 6.0)
+        self.assertEqual(gateway.api_read_timeout(short, "/v1/calls"), 6.0)
 
 
 class ApiTests(GatewayTestCase):

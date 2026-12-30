@@ -79,6 +79,7 @@ The IRC connection is the source of live events. The features layer listens to t
 | `scheduled.js`, `reminders.js` | Scheduled send and reminders stores and time helpers |
 | `notify-prefs.js` | Mutes, do-not-disturb, notify levels, keywords, the alert rule for in-page notifications |
 | `push.js` | Web Push subscription for the signed-in account |
+| `calls.js` | 1:1 audio calls: feature detection, microphone, `RTCPeerConnection`, signal long poll, ringing and ended texts (see "Calls" below) |
 | `sections.js` | Custom sidebar sections |
 | `bookmarks.js`, `forward.js`, `permalink.js` | Bookmarks, forwarding and quote cards, message links (hash routes) |
 | `moderation.js`, `rename.js` | Kick, ban, operator actions, channel settings, archived channels; channel rename |
@@ -104,6 +105,7 @@ The IRC connection is the source of live events. The features layer listens to t
 | `emoji-picker.js` | Emoji picker |
 | `profile-ui.js` | Avatars, status badges, profile card, profile and status dialogs |
 | `notify-settings.js` | Notification settings dialog |
+| `calls-ui.js` | Ringing banner, call bar, the DM line of a call, the ring sound |
 | `schedule-dialog.js`, `remind-dialog.js` | Time pickers |
 | `switcher.js` | Quick switcher and shortcuts dialogs |
 | `mobile-shell.js` | Bottom nav, action sheet, viewport tracking, back-button sync, service worker registration |
@@ -170,6 +172,22 @@ Each feature checks whether the sidecar offers it. An older sidecar that answers
 - Keep decisions in `core/` and test them there; `ui/` should only draw what `core/` returns.
 - Mobile layout applies at 768 px wide and below, and on touch screens without hover for the action sheet. Decisions are in `core/mobile.js`.
 - Elements that tests use carry `data-testid` attributes.
+
+## Calls
+
+1:1 audio from a DM, when the sidecar has `[calls]` (operator setup: [calls.md](calls.md)).
+
+- `core/calls.js` owns the call; `ui/calls-ui.js` draws it. `app.js` passes in `navigator.mediaDevices.getUserMedia`, `RTCPeerConnection`, and `client.sendCallLine`.
+- Feature detection: `GET /v1/calls/config` once per sign-in. `404` hides the **Call** button in the DM header. A browser without `getUserMedia` or `RTCPeerConnection` (many in-app browsers) gets "Open Toight in your browser or the Toight app to make calls."
+- Start: the microphone first (`{audio: true, video: false}`), so a refusal never rings anyone; then `POST /v1/calls`; then the signal long poll. The caller sends one DM line over its own IRC connection, `@+dsc/call=<id> PRIVMSG <peer> :started a call in Toight`, only for a call it created. Call setup (offers, answers, ICE candidates) goes only through `/v1/calls/{id}/signal`, never over IRC.
+- The caller offers once the call is active; the callee answers. Candidates trickle; ones that arrive before the remote description wait. `iceServers` are exactly what the sidecar returned (the operator's TURN); there is no public STUN default.
+- ICE `disconnected`: "Reconnecting…", and the caller restarts ICE with a new offer. `failed` before ever connecting: leave with `reason: "failed"` ("Couldn't connect the call…"); after connecting: one more restart, then the sidecar ends the call when a leg stops polling.
+- Incoming: the account-scoped `calls` change hint refreshes `GET /v1/calls`. A ringing incoming call not held by this tab shows the ringing banner (Answer, Decline), changes the tab title, and plays a soft ring if the browser allows audio. It never takes focus from the composer. If another device of the account answers, the banner goes and "Answered on another device" shows briefly.
+- The call bar (peer, "Calling…" / timer, Mute, Hang up) sits above the app and stays while the person moves around. Remote audio plays in `<audio id="call-audio">`.
+- The DM line: a message with `+dsc/call` renders from `GET /v1/calls/{id}` (cached; live calls refetched on a `calls` hint): "Call · 12 min", "Missed call", "Declined", "Call failed". When the call cannot be read (calls off, or `404`), the plain text shows, as in IRC clients.
+- Activity: a `missed_call` item reads "Missed call from <caller>".
+- Sign-out hangs up and forgets every call.
+- Tests: `tests/calls.test.mjs` (fake `RTCPeerConnection`, microphone, sidecar, clock), `tests/calls-ui.test.mjs` (mini DOM).
 
 ## Service worker and PWA
 
