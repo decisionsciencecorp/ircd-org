@@ -4,6 +4,10 @@ Toight is self-hosted team chat. It runs on top of [dsc-ircd](https://github.com
 
 IRC carries the live messages. A companion service, the Toight sidecar, reads dsc-ircd's event log and stores and serves everything IRC does not keep. Everything runs on your own servers.
 
+## Let an AI agent set it up
+
+Give [AGENTS.md](AGENTS.md) to your coding agent. It asks about your team, your server, and the features you want, then installs, configures, and checks the result.
+
 ## Features
 
 | Area | What you get |
@@ -68,6 +72,7 @@ To try everything on one machine first, follow [docs/dev/development.md](docs/de
 | Guide | For |
 |-------|-----|
 | [User guide](docs/user/README.md) | People who use Toight |
+| [Agent setup guide](AGENTS.md) | An AI agent doing the full setup for you |
 | [Requirements](docs/REQUIREMENTS.md) | What you need before installing |
 | [Install](docs/INSTALL.md) | Installing on one host, or with the web client on a separate host |
 | [Developer and operator docs](docs/dev/README.md) | Architecture, configuration, operations, security, troubleshooting, development |

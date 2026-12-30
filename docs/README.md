@@ -10,6 +10,7 @@
 
 | Document | Contents |
 |----------|----------|
+| [../AGENTS.md](../AGENTS.md) | Instructions for an AI agent that installs and configures everything for one user |
 | [REQUIREMENTS.md](REQUIREMENTS.md) | What must be in place before you install: dsc-ircd settings, toolchains, TLS |
 | [INSTALL.md](INSTALL.md) | Monolith install (one host) and split install (web client on another host); optional session tickets, scheduled send, push, and the Android app |
 | [../web/docs/DEPLOY.md](../web/docs/DEPLOY.md) | The gateway behind nginx on one host |

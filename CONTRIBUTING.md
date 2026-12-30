@@ -91,7 +91,7 @@ There is no CI configuration in this repository yet, so state in your pull reque
 ## Documentation
 
 - Update [sidecar/docs/API.md](sidecar/docs/API.md) for any route change. Route headings use the exact form `` ### `METHOD /path` ``; a sidecar unit test reads them.
-- Update [docs/dev/configuration.md](docs/dev/configuration.md) and `sidecar/config.example.toml` for any new setting.
+- Update [docs/dev/configuration.md](docs/dev/configuration.md) and `sidecar/config.example.toml` for any new setting. Update [AGENTS.md](AGENTS.md) when setup changes, and keep the copy in dsc-ircd identical.
 - Update the [user guide](docs/user/README.md) for anything users see.
 - Keep the heading text of sections that code comments cite (search the code for `.md`).
 - Write plain, direct English. Use `example.com` in examples.
